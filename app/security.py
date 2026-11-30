@@ -28,16 +28,16 @@ def secret_digest(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
-def issue_key() -> tuple[str, str, str]:
+def issue_key(*, prefix="agk_") -> tuple[str, str, str]:
     key_id = new_id()
     secret = secrets.token_urlsafe(32)
-    return key_id, f"agk_{key_id}.{secret}", secret_digest(secret)
+    return key_id, f"{prefix}{key_id}.{secret}", secret_digest(secret)
 
 
-def split_key(token: str) -> tuple[str, str] | None:
-    if len(token) > 160 or not token.startswith("agk_") or token.count(".") != 1:
+def split_key(token: str, *, prefix="agk_") -> tuple[str, str] | None:
+    if len(token) > 160 or not token.startswith(prefix) or token.count(".") != 1:
         return None
-    key_id, secret = token[4:].split(".")
+    key_id, secret = token[len(prefix):].split(".")
     if len(key_id) != 32 or any(c not in "0123456789abcdef" for c in key_id) or len(secret) != 43:
         return None
     if any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" for c in secret):

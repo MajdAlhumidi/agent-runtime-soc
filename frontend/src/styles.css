@@ -148,11 +148,26 @@ footer{color:#697a90;font-size:10px;text-align:right;padding:10px 0 3px}
 .login-shell .primary{margin-top:16px;width:100%;display:flex;justify-content:space-between;padding:13px 15px;font-size:13px}
 .login-shell .error{margin:9px 0 0;font-size:12px}
 .login-note{font-size:11px;color:#8495ad;margin-top:20px;border-top:1px solid var(--border);padding-top:15px;line-height:1.6}
+.context-banner{display:flex;justify-content:space-between;align-items:flex-start;gap:22px;padding:18px 20px;margin-bottom:19px;border:1px solid #2a4b54;border-radius:9px;background:linear-gradient(125deg,#17333a,#172235 75%)}
+.context-banner .eyebrow{color:#89d9ce;font-size:10px}.context-banner h2{font-size:23px;margin:8px 0}.context-banner p{color:#bacbd8;font-size:12px;line-height:1.65;margin:0;max-width:800px}
+.context-banner>.small{white-space:nowrap;padding-top:4px}.control-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:13px;padding:17px}
+.control-card{display:flex;flex-direction:column;gap:8px;min-width:0;padding:15px;border:1px solid #2c3e53;border-radius:8px;background:linear-gradient(145deg,#172438,#14202f)}
+.pillar-number{font-family:'Cascadia Code',Consolas,monospace;font-size:18px;font-weight:600;color:#77d6c8}.control-card h3{font-size:15px;margin:5px 0 0}.control-card p{font-size:11px;color:#c0d0de;line-height:1.65;margin:0}.control-next{margin-top:auto;padding:12px 0 4px;border-top:1px solid #2e4052}.control-next p{margin-top:6px;color:#93a8bd}
+.evidence-links{display:flex;flex-wrap:wrap;gap:5px}.evidence-link{font-size:10px;color:#8fceca;font-family:Consolas,monospace;background:#183036;border:1px solid #32515a;border-radius:5px;padding:5px 7px}.evidence-link:hover{background:#24484e}
+.coverage-list,.change-list{padding:15px;display:flex;flex-direction:column;gap:12px}.coverage-card,.change-card{background:#152135;border:1px solid #2e3e53;border-radius:8px;padding:15px;min-width:0}.coverage-card h3{margin:0 0 5px;font-size:15px}.path-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px;margin-top:13px}.path-tile{border:1px solid #2b3b50;border-radius:6px;padding:11px;background:#101b2b;min-width:0}.path-tile .split{align-items:flex-start;flex-wrap:wrap;gap:5px}.path-tile strong{font-size:11px;color:#dae5ef}.path-tile p{font-size:10px;color:#8da3b9;margin:8px 0}.path-count{font-size:11px;color:#b4d5cf;font-weight:600}.warning-text{color:#f1c37c;margin:5px 0;overflow-wrap:anywhere}
+.security-two-column{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px;align-items:start}.security-body{padding:17px 19px;font-size:12px;line-height:1.6}.security-body>p{margin:12px 0 0}.security-body>.detail-card{overflow-wrap:anywhere}.response-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid #2d3950}.response-row:first-child{padding-top:0}.response-row:last-child{border-bottom:0;padding-bottom:0}.response-row p{margin:4px 0 0}
+.scope-notes{border:1px solid #2e3c50;border-radius:8px;background:#131e2e;padding:16px 19px;margin-bottom:17px}.scope-notes ul{font-size:11px;color:#9fb2c3;line-height:1.75;padding-left:18px;margin:7px 0 0}
+select,.security-body input,.policy-editor,.key-input input{font:inherit;color:#dce6ef;background:#0b1525;border:1px solid #3a4d62;border-radius:6px;padding:9px 11px;min-width:0;max-width:100%}select:focus-visible,.security-body input:focus-visible,.policy-editor:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.panel-head select{font-size:11px;max-width:50%}.policy-editor{font-family:'Cascadia Code',Consolas,monospace;display:block;min-height:250px;max-height:700px;width:100%;resize:vertical;margin:11px 0;line-height:1.65;font-size:12px}
+.change-card strong{font-size:13px}.change-card p{margin:8px 0;font-size:11px}.change-card details{margin-top:10px}.change-card summary{font-size:11px;color:#9edcd0;cursor:pointer}.change-card pre{max-height:360px;overflow:auto}.change-card .card-actions{margin-top:9px}
+.policy-diff{border:1px solid #2e4052;border-radius:6px;padding:10px;background:#101b2b}.diff-item{border-top:1px solid #25364b;margin-top:10px;padding-top:10px}.diff-columns{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px}.diff-columns>div{padding:8px;border:1px solid #304054;border-radius:5px;background:#152437}.rule-facts{display:flex;flex-direction:column;gap:4px;font-size:11px;color:#b6cbd9;margin-top:5px;overflow-wrap:anywhere}
+.form-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(100px,1fr) minmax(100px,1fr) auto;align-items:end;gap:12px}.form-grid label{display:flex;flex-direction:column;gap:6px;font-size:11px;color:#aebdd0}.form-grid button{min-height:36px}.issued-credential{border:1px solid #3a7770;background:#173333;border-radius:8px;padding:16px 19px;margin:0 0 17px;font-size:12px}.issued-credential p{color:#b1d4d0;margin:8px 0;line-height:1.6}.key-input{display:flex;gap:8px;margin:11px 0}.key-input input{flex:1;width:100%;font-family:Consolas,monospace;font-size:12px}.table-scroll .card-actions{margin:0}
+@media(max-width:1250px){.control-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.path-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.form-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:1100px){.app-shell{grid-template-columns:190px minmax(0,1fr)}
 .workspace{padding:23px 20px}
 .overview-grid{grid-template-columns:1fr}
 .metric-label{white-space:normal}
 .brand strong{font-size:13px}
+.security-two-column{grid-template-columns:1fr}
 }
 @media(max-width:750px){.app-shell{display:block}
 .sidebar{position:relative;height:auto;padding:12px;border-right:0;border-bottom:1px solid var(--border)}
@@ -173,4 +188,5 @@ nav{display:flex;overflow-x:auto;gap:5px}
 td,th{padding:10px}
 .drawer{padding:17px 17px 30px}
 .detail-list{grid-template-columns:105px minmax(0,1fr)}
+.control-grid,.form-grid{grid-template-columns:1fr}.context-banner{flex-direction:column;gap:9px}.context-banner h2{font-size:20px}.control-grid{padding:10px}.coverage-list,.change-list{padding:10px}.coverage-card{padding:13px}.path-grid{grid-template-columns:1fr}.panel-head select{max-width:45%}.key-input{flex-wrap:wrap}.key-input input{flex-basis:100%}
 }

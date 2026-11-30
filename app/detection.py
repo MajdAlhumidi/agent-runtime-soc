@@ -3,6 +3,7 @@ import json
 from dataclasses import dataclass
 from pydantic import ValidationError
 from .core import SecurityCore, SocError
+from .identity import require_capability
 from .schemas import SecurityEvent
 from .security import fingerprint, new_id, now
 from .ops_log import operational_error
@@ -34,6 +35,10 @@ def evaluate_event(event: SecurityEvent) -> Signal | None:
         return Signal("outcome_uncertainty", 30, 1.0, "A claimed operation has an uncertain recorded outcome. Review before retrying.")
     if event.event_type == "runtime.observation" and event.details.get("result") == "review_requested":
         return Signal("agent_reported_review", 15, 0.4, "The instrumented agent reported a concern. The signal has not been independently verified.")
+    if event.event_type == "data.guard_blocked" and event.source == "content_guard":
+        return Signal("protected_content", 30, 0.8, "A protected data boundary blocked a recognized credential category. Pattern recognition is not proof of compromise or intent.")
+    if event.event_type == "admin.action_rejected" and event.reason_code == "OPERATOR_PERMISSION_REQUIRED":
+        return Signal("operator_permission_review", 20, 1.0, "A trusted operator credential lacked the capability required for an administrative operation.")
     return None
 
 
@@ -44,6 +49,8 @@ class DetectionEngine:
         self.core = core
 
     def process_once(self, limit=250):
+        if self.core.db.integrity_fault.is_set():
+            return 0
         with self.core.db.read() as c:
             cursor = c.execute("SELECT cursor FROM detector_state WHERE name='review_rules'").fetchone()
             current = cursor[0] if cursor else 0
@@ -82,8 +89,11 @@ class DetectionEngine:
             weights = c.execute("SELECT MAX(contribution) AS weight, MAX(confidence) AS confidence FROM incident_evidence WHERE incident_id=? GROUP BY signal", (incident_id,)).fetchall()
             risk = min(100, sum(row["weight"] for row in weights))
             confidence = max(row["confidence"] for row in weights)
-            c.execute("UPDATE incidents SET risk_score=?,confidence=?,updated_at=?,response_policy='REVIEW_REQUIRED',status=CASE WHEN status='resolved' THEN 'open' ELSE status END WHERE incident_id=?",
-                      (risk, confidence, now(), incident_id))
+            contained = c.execute("""SELECT 1 FROM incident_evidence i JOIN response_actions r ON r.triggering_event_id=i.event_id
+                                      WHERE i.incident_id=? LIMIT 1""", (incident_id,)).fetchone()
+            response = "POLICY_CONTAINMENT_RECORDED" if contained else "REVIEW_REQUIRED"
+            c.execute("UPDATE incidents SET risk_score=?,confidence=?,updated_at=?,response_policy=?,status=CASE WHEN status='resolved' THEN 'open' ELSE status END WHERE incident_id=?",
+                      (risk, confidence, now(), response, incident_id))
 
     def incidents(self):
         self.process_once()
@@ -103,13 +113,14 @@ class DetectionEngine:
             return {**dict(row), "evidence": [{"seq": item["seq"], "event": json.loads(item["payload"]),
                 **{k:item[k] for k in ("signal","contribution","confidence","explanation")}} for item in evidence]}
 
-    def set_status(self, incident_id, status):
+    def set_status(self, incident_id, status, operator):
         with self.core.db.write() as c:
+            require_capability(c, operator, "triage")
             row = c.execute("SELECT * FROM incidents WHERE incident_id=?", (incident_id,)).fetchone()
             if not row:
                 raise SocError("INCIDENT_NOT_FOUND", 404)
             c.execute("UPDATE incidents SET status=?,updated_at=? WHERE incident_id=?", (status, now(), incident_id))
             self.core.events.append(c, event_type="incident.status_changed", source="response", actor_type="operator",
-                agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"],
+                actor_id=operator.operator_id, agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"],
                 details={"incident_id":incident_id, "status":status})
         return {"incident_id":incident_id, "status":status}

@@ -5,6 +5,7 @@ import time
 import httpx
 from ..actions import ChatRequest
 from ..core import SecurityCore, SocError
+from ..guardrails import inspect_for_core
 from ..schemas import ActionRequest, ToolOutcome
 from ..security import canonical_json, new_id
 
@@ -76,6 +77,7 @@ class LLMGateway:
                            409 if decision.decision == "ALLOW" else 403)
         start = time.monotonic()
         reply = None
+        guard_categories = []
         usage_source = "unavailable"
         reason, status = "MODEL_COMPLETED", "SUCCEEDED"
         with self.core.db.read() as c:
@@ -89,18 +91,33 @@ class LLMGateway:
             else:
                 reply = bounded_upstream(self.core.settings, body)
                 usage_source = "reported" if any(n is not None for n in _usage(reply)) else "unavailable"
+            if reply is not None:
+                guard_categories = inspect_for_core(self.core, reply)
         except (httpx.TimeoutException, httpx.RequestError):
             status, reason = "UNKNOWN", "UPSTREAM_OUTCOME_UNKNOWN"
         except (httpx.HTTPStatusError, ValueError, TypeError, json.JSONDecodeError):
             status, reason = "FAILED", "UPSTREAM_RESPONSE_FAILED"
         input_tokens, output_tokens = _usage(reply) if reply is not None else (None, None)
+        withheld = False
         with self.core.db.write() as c:
-            row, _ = self.core._claimed_row(c, principal, decision.decision_id)
+            row, still_active = self.core._claimed_row(c, principal, decision.decision_id)
+            if status == "SUCCEEDED" and guard_categories:
+                withheld, reason = True, "SENSITIVE_MODEL_OUTPUT_BLOCKED"
+                self.core.events.append(c,event_type="data.guard_blocked",source="content_guard",actor_type="service",
+                    agent_id=row["agent_id"],session_id=row["session_id"],task_id=row["task_id"],
+                    request_id=row["request_id"],decision_id=row["decision_id"],policy_version=row["policy_version"],reason_code=reason,
+                    details={"direction":"output","kind":"llm","categories":guard_categories})
+            elif status == "SUCCEEDED" and not still_active:
+                withheld, reason = True, "MODEL_RESULT_CONTEXT_CHANGED"
             outcome = ToolOutcome(decision_id=row["decision_id"], request_id=row["request_id"], status=status,
                 reason_code=reason, duration_ms=int((time.monotonic()-start)*1000),
                 output_bytes=len(canonical_json(reply).encode("utf-8")) if reply is not None else 0,
+                dlp_signal="BLOCKED" if guard_categories else "NONE_OBSERVED" if reply is not None else "NOT_INSPECTED",
+                release_status="withheld" if withheld else "permitted" if status == "SUCCEEDED" else "not_applicable",
                 usage_source=usage_source, input_tokens=input_tokens, output_tokens=output_tokens)
             self.core.finish(c, row, outcome)
+        if withheld:
+            raise SocError(reason, 403)
         if status != "SUCCEEDED":
             raise SocError(reason, 504 if status == "UNKNOWN" else 502)
         return reply, decision.decision_id

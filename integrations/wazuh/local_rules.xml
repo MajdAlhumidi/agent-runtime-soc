@@ -14,4 +14,14 @@
     <field name="outcome_status">^UNKNOWN$</field>
     <description>Agent Runtime SOC recorded uncertain execution outcome</description>
   </rule>
+  <rule id="110803" level="7">
+    <if_sid>110800</if_sid>
+    <field name="event_type">^data\.guard_blocked$</field>
+    <description>Agent Runtime SOC credential category blocked at a protected boundary</description>
+  </rule>
+  <rule id="110804" level="7">
+    <if_sid>110800</if_sid>
+    <field name="event_type">^response\.executed$</field>
+    <description>Agent Runtime SOC recorded policy-authorized session containment</description>
+  </rule>
 </group>

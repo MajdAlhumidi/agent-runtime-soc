@@ -2,7 +2,7 @@
 
 A standalone security operations center for AI agent runtimes. It connects a deterministic authorization decision to an independently recorded execution outcome, and correlates observable events into evidence-linked operator reviews. The local demonstration uses two different agent integrations and synthetic catalogue data.
 
-**Status:** local MVP, for authorized development and synthetic demonstrations. The default model is a deterministic fixture; the default analyst is an evidence-based deterministic summary. External model inference is explicitly opt-in.
+**Release 0.2.0 (V2):** local defensive SOC, for authorized development and synthetic demonstrations. V2 adds an evidence-backed posture view, scoped operator roles, credential rotation, reviewed policy lifecycle, conservative content guards, transactional session containment, local audit verification and verified backups. The default model is a deterministic fixture; the default analyst is an evidence-based deterministic summary. External model inference is explicitly opt-in.
 
 ## Architecture
 
@@ -17,14 +17,19 @@ flowchart TD
     L --> M["Configured model / fixture"]
     T --> F["Synthetic tools"]
     R --> P["Protected memory"]
-    C --> J["SQLite event journal"]
+    C --> J["SQLite journal + integrity chain"]
     L --> J
     T --> J
     R --> J
     J --> D["Detection and correlation"]
     D --> I["Incidents and evidence"]
     I --> O["Operator dashboard"]
-    O --> C
+    O --> B["Operator roles / policy review"]
+    B --> C
+    C --> S["Scoped response policy"]
+    S --> J
+    J --> P2["Security posture / verification"]
+    P2 --> O
     J --> W["Optional NDJSON export"]
 ```
 
@@ -44,6 +49,17 @@ Set-Location D:\agent\agent-runtime-soc
 
 Open **http://127.0.0.1:8765/**. The startup script creates `data/operator.key` if no operator key environment variable is configured. Open that local file in an editor and enter its value in the dashboard login. Keep it private. The key and database are excluded from version control. The service binds to loopback by default. Do not expose this local MVP directly to an untrusted network.
 
+**Upgrading from V1:** stop any old process writing to this database and retain a verified SQLite backup before starting V2. The additive migration creates new tables and baselines existing audit records without rewriting their payloads. The baseline is not retroactive proof of their authenticity. Do not run old and new writers against the same database or downgrade the writer after migration.
+
+Once V2 is running, these commands make and verify a new, non-overwriting local backup (no external upload or automatic restore):
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.backup
+.\.venv\Scripts\python.exe -m scripts.backup --verify-only
+```
+
+Backups contain the full database, including credential digests and protected memory values. Keep `data/backups` under trusted local access controls; neither the database nor backups are encrypted by this application.
+
 In another PowerShell terminal:
 
 ```powershell
@@ -59,17 +75,35 @@ Set-Location D:\agent\agent-runtime-soc
 
 For a non-interactive synthetic smoke demo, use `.\scripts\demo.ps1 -AutoApprove`. The optional switch explicitly performs the demo operator's approval; regular operation waits for the dashboard review.
 
+## V2 operator workflow
+
+1. **Security Posture:** seven evidence-linked control assessments, an agent-by-agent declaration/observation matrix, active/expiring keys, local journal status, response records, and a residual-risk register. Open any evidence link to inspect the original event. A configured path is not proof of interception; runtime SDK reports are observation only.
+2. **Identity:** log in as the bootstrap owner and issue a scoped, expiring operator key for each authorized operator. A new key is shown once and kept only in the current browser view. Use separate credentials for review and response; rotate/revoke agent keys through the same page. Rotation immediately revokes the old key in the same transaction as issuance and audit.
+3. **Governance:** as owner, select an agent, edit the candidate policy JSON, and create a draft against its active version. Review the before/after rule comparison, exact candidate and digest using a *different* authorized credential (for example an analyst in a separate browser profile). Return as owner to activate. A rollback proposes the old manifest as a new version and follows the same review. A stale candidate or changed digest cannot activate. The legacy owner-only `PUT /admin/agents/{id}/policy` remains a separately audited direct-update API; the UI uses staged review.
+4. **Response authorization:** manual review is the default. An owner may explicitly enable **budget freeze** for an individual agent and its current policy version. Only a new, core-generated `BUDGET_EXHAUSTED` denial can freeze that exact active session. The denial, containment, and linked response event commit together. A policy revision makes the playbook ineffective until reauthorized. A risk score, model, reported concern, or historical event cannot invoke this playbook.
+5. **Local audit integrity:** choose **Verify full journal**. The full local chain is scanned against a consistent SQLite snapshot. An inconsistency blocks protected writes in the service and makes its health state degraded. Full verification also occurs at startup; a damaged chain prevents startup. Preserve the database and investigate a verified backup rather than rewriting history.
+
+| Local operator role | Capabilities |
+|---|---|
+| Owner (including bootstrap) | Read, manage identities/agents/sessions, stage and activate policies, review another credential's draft, respond, triage, summarize |
+| Analyst | Read, review another credential's policy draft, triage, evidence summaries |
+| Responder | Read, exact action approval/rejection, scoped freeze/resume, triage |
+| Viewer | Read-only security records and posture |
+
+These are real server-side capability checks with revocation rechecked at mutation time and during event streaming. Separate credentials are not proof that two different humans performed review. No SSO, MFA, enterprise tenant isolation or identity provider is implemented.
+
 ## Supported interfaces and coverage
 
 | Interface | Integration | Enforces / observes |
 |---|---|---|
-| OpenAI-style model endpoint | `POST /v1/chat/completions`, bearer agent credential, `X-SOC-Session` and stable `X-SOC-Request-ID` headers | Non-streaming supported chat request subset, configured models, internal credits and usage provenance |
+| OpenAI-style model endpoint | `POST /v1/chat/completions`, bearer agent credential, `X-SOC-Session` and stable `X-SOC-Request-ID` headers | Non-streaming supported chat subset, configured models, internal credits, usage provenance, recognized credential guard at input and output |
 | MCP gateway | MCP Python SDK, stdio transport, `python -m app.gateways.mcp_stdio` with `SOC_BASE_URL`, `SOC_AGENT_TOKEN`, `SOC_SESSION_ID` | Filtered discovery and authorization of the two registered synthetic catalogue tools |
 | Protected tools | `POST /v1/tools/call` (used by MCP and runtime SDK) | Authenticated session, approved targets, policy, budget, approval, and outcome |
-| Memory adapters | `POST /v1/memory/read`, `POST /v1/memory/write` | Separate read/write policy, session-owned synthetic records and provenance |
-| Runtime reports | `POST /v1/runtime/observe` | Metadata observation only, explicitly marked agent-reported |
+| Memory adapters | `POST /v1/memory/read`, `POST /v1/memory/write` | Separate read/write policy, session-owned demo records, provenance and recognized credential guard |
+| Runtime reports | `POST /v1/runtime/observe` | Metadata observation only, optional bounded content origin, explicitly marked untrusted and agent-reported |
 | Decision core | `POST /v1/decisions`, `GET /v1/context/{session_id}` | Durable policy result/reservation; execution still requires a gateway claim |
-| Operator API | `/admin/*`, including `/admin/stream` | Separate operator bearer authentication, reviews, evidence, session freeze/resume, NDJSON export |
+| Operator API | `/admin/me`, `/admin/operators`, `/admin/agents/{id}/credentials`, `/admin/stream` and existing review routes | Separate local role-scoped bearer credentials, credential lifecycle, evidence, session responses, NDJSON export |
+| Posture / governance | `/admin/posture`, `/admin/audit/verify`, `/admin/agents/{id}/policies`, `/policy-drafts`, `/policy-rollbacks`, `/admin/policy-changes/{change_id}/review`, `/activate`, `/admin/agents/{id}/response-policy` | Evidence-backed assessment, local integrity verification, explicit version-bound review/activation/rollback and containment authorization |
 
 The discovery and execution routes support only registered handlers. Integration configuration is distinct from observed adapter activity. The system does not observe arbitrary agent network traffic, hidden model reasoning, uninstrumented local code, or direct memory access outside its adapter. It does not grant agent-supplied identities, permissions, budget overrides or approvals. Use stable opaque request IDs that contain no sensitive values.
 
@@ -81,7 +115,10 @@ The discovery and execution routes support only registered handlers. Integration
 - Budget credits are an internal accounting unit. Tool and memory costs come from policy; model reservation uses the normalized request size, a bounded requested output limit, and the policy cost. Actual upstream usage, when present, is reported separately. Offline fixture token counts are estimates. Credits are not an exact provider token quota or dollar estimate.
 - A decision-only allowance may reserve credits until a later execution claim or a denial that releases the unused reservation. Claimed credits remain consumed even on uncertain outcomes. A repeated completed model request receives an already-claimed error because raw model outputs are deliberately not cached in the audit store. A repeated memory read returns its recorded outcome and provenance metadata without caching the memory content.
 - Audit metadata includes server events, opaque IDs, policy versions, outcomes and reason codes. Raw bearer credentials, prompts, model replies and protected memory values are excluded from the event journal and SIEM export. The protected synthetic memory data itself is stored in the local database. The SQLite journal is durable application-level evidence, not proof against a privileged filesystem administrator.
-- Decisions, outcome status and review signals have separate semantics. Detection groups by agent, session, task and a 15-minute window. The heuristic score counts distinct signals; confidence describes certainty of the recorded signal, not a probability of compromise. An operator can freeze one session. A probabilistic report does not automatically contain a session.
+- V2's deterministic local content guard blocks recognized SOC-format or labeled bearer credentials, private-key markers, and explicitly configured long secrets before protected dispatch or memory storage. It inspects returned model/memory content before release. Only category codes and bounded metadata are journaled; it is not a general DLP engine or a prompt-injection classifier. New memory records are marked `demo_unverified`; the platform cannot verify the actual semantic classification of caller-provided text. SDK `content_origin` reports are untrusted metadata, not authorization.
+- An observed model execution may be successful while its output is withheld by the guard or a changed session/credential/policy. `release_status` is separate from the execution `status` and means permission to release, not proof that a client received the response. Containment blocks later protected operations; an already-dispatched external call cannot be guaranteed to stop or be rolled back.
+- The journal hash link and local checkpoint commit with each event. The tail is verified before append; a full chain scan is performed at startup or on explicit verification. A confirmed full-scan inconsistency latches off protected writes; inspect the health `status` and posture. The chain and checkpoint remain in the same SQLite database and are not an independent signed or remote audit anchor.
+- Decisions, outcome status, review signals, risk and response authorization have separate semantics. Detection groups by agent, session, task and a 15-minute window. The heuristic score counts distinct signals; confidence describes certainty of the recorded signal, not a probability of compromise. The authorized responder can freeze one session manually, and the optional playbook is explicit and budget-denial-only. A probabilistic report never automatically contains a session.
 
 ## Evaluation and verification
 
@@ -95,15 +132,16 @@ npm run build
 Pop-Location
 .\.venv\Scripts\python.exe -m scripts.evaluate
 .\.venv\Scripts\python.exe -m scripts.ui_smoke
+.\.venv\Scripts\python.exe -m scripts.backup --verify-only
 ```
 
-The last command uses locally installed Chrome and Playwright, an isolated database and synthetic credentials. Evaluation writes `docs/evaluation-results.json` with explicit case counts, fixture review errors, linked decisions/outcomes, and local HTTP latency. The evaluation is not a real-world attack-detection benchmark. See `docs/SECURITY_REVIEW.md` for the scope of the internal readiness assessment.
+The UI smoke command uses locally installed Chrome and Playwright, an isolated database and synthetic credentials. The backup verification command checks the local V2 database selected by `SOC_DB_PATH` (or the default path). Evaluation writes `docs/evaluation-results.json` with explicit case counts, fixture review errors, linked decisions/outcomes, and local HTTP latency. The evaluation is not a real-world attack-detection benchmark. See `docs/SECURITY_REVIEW.md` and `docs/V2_ARCHITECTURE.md` for scope and trust boundaries.
 
 ## Optional external model and analyst
 
 Default inference is offline. To enable a specific, authorized model provider, provide a dedicated operator-configured fixed HTTPS chat/completions URL, model name, separate upstream key, and `SOC_ENABLE_EXTERNAL_LLM=1`. Include that model in the agent's policy. The gateway never takes an upstream URL or provider credential from an agent request. TLS verification remains enabled and redirects are disabled. The supported request subset is intentionally limited; provider-specific tools, streaming, Responses API, and multimodal content are outside the current MVP.
 
-`SOC_ENABLE_EXTERNAL_ANALYST=1` enables the separate optional operator-requested evidence summarizer. It receives only bounded redacted event facts and is not an execution agent. The console labels the source of each summary and verifies its citations against the evidence supplied. A real provider has not been required for the offline demo.
+`SOC_ENABLE_EXTERNAL_ANALYST=1` enables the separate optional operator-requested evidence summarizer. It receives only bounded redacted event facts and is not an execution agent. The request is audited before inference, the role is rechecked before release, and the outcome is recorded. The console labels the source of each summary; invalid evidence citations or recognized credential contents cause a deterministic offline fallback. A real provider has not been required for the offline demo.
 
 ## Optional Wazuh integration
 
@@ -118,6 +156,8 @@ If Docker is installed, set `SOC_ADMIN_KEY` to a strong local operator credentia
 | Path | Purpose |
 |---|---|
 | `app/core.py`, `app/db.py`, `app/schemas.py` | Identity, trusted context, policy, durable claims, budgets, approvals and contracts |
+| `app/identity.py`, `app/governance.py`, `app/response.py` | Local RBAC, exact policy change lifecycle and one scoped preauthorized response |
+| `app/guardrails.py`, `app/audit.py`, `app/posture.py`, `scripts/backup.py` | Limited content protection, local integrity chain, evidence inventory and verified SQLite backups |
 | `app/gateways/` | Model, MCP, synthetic tools and memory execution adapters |
 | `app/events.py`, `app/detection.py`, `app/cases.py` | Normalized journal, review correlation and evidence views |
 | `app/analyst.py` | On-demand evidence summaries |

@@ -5,18 +5,15 @@ from pydantic import ValidationError
 from .actions import action_cost, normalize_action, review_details, TOOL_MODELS, tool_definition
 from .config import Settings
 from .db import Database
+from .errors import SocError
 from .events import EventCollector
+from .guardrails import inspect_for_core
+from .identity import authenticate_operator, require_capability, credential_status
+from .response import apply_budget_containment
 from .schemas import (ActionRequest, AgentCreate, AgentSecurityContext, PolicyDecision,
                       PolicyManifest, SessionCreate, ToolOutcome, RuntimeObservation)
-from .security import (bearer, canonical_json, equal_secret, fingerprint, issue_key,
+from .security import (bearer, canonical_json, fingerprint, issue_key,
                        new_id, now, secret_digest, split_key)
-
-
-class SocError(RuntimeError):
-    def __init__(self, code: str, status: int = 400):
-        super().__init__(code)
-        self.code = code
-        self.status = status
 
 
 @dataclass(frozen=True)
@@ -43,10 +40,7 @@ class SecurityCore:
             self.events.append(c, event_type=event_type, source="security_core", actor_type="unauthenticated", reason_code=reason)
 
     def authenticate_admin(self, header: str | None):
-        if not equal_secret(bearer(header), self.settings.admin_key):
-            self.audit_unauthenticated("ADMIN_AUTH_REQUIRED")
-            raise SocError("AUTH_REQUIRED", 401)
-        return "operator"
+        return authenticate_operator(self, header)
 
     def authenticate_agent(self, header: str | None) -> Principal:
         parts = split_key(bearer(header))
@@ -79,70 +73,105 @@ class SecurityCore:
                                     policy_digest=row["digest"], status="closed" if row["expires_at"] <= now() else row["status"], budget_limit=row["budget_limit"],
                                     budget_used=row["budget_used"], integrations=json.loads(row["integrations"]))
 
-    def _issue_credential(self, c, agent_id, ttl):
+    def _issue_credential(self, c, agent_id, ttl, operator):
         key_id, token, digest = issue_key()
         expiration = now() + ttl
         c.execute("INSERT INTO credentials(key_id,agent_id,secret_digest,created_at,expires_at) VALUES(?,?,?,?,?)",
                   (key_id, agent_id, digest, now(), expiration))
-        self.events.append(c, event_type="credential.issued", source="registry", actor_type="operator", agent_id=agent_id,
+        self.events.append(c, event_type="credential.issued", source="registry", actor_type="operator", actor_id=operator.operator_id, agent_id=agent_id,
                            details={"credential_id": key_id, "expires_at": expiration})
         return {"key_id": key_id, "agent_token": token, "expires_at": expiration}
 
-    def register(self, data: AgentCreate):
+    def register(self, data: AgentCreate, operator):
         agent_id = new_id()
         manifest = data.policy.model_dump(mode="json")
+        if inspect_for_core(self, data.model_dump(mode="json")):
+            raise SocError("SENSITIVE_METADATA_BLOCKED", 422)
         with self.db.write() as c:
+            require_capability(c, operator, "manage")
             c.execute("INSERT INTO agents VALUES(?,?,?,?,?,?,?)", (agent_id, data.name, data.framework,
                       canonical_json(sorted(set(data.integrations))), "active", 1, now()))
             c.execute("INSERT INTO policies VALUES(?,?,?,?,?)", (agent_id, 1, canonical_json(manifest), fingerprint(manifest), now()))
-            self.events.append(c, event_type="agent.registered", source="registry", actor_type="operator", agent_id=agent_id, policy_version=1)
-            credential = self._issue_credential(c, agent_id, data.credential_ttl_seconds)
+            self.events.append(c, event_type="agent.registered", source="registry", actor_type="operator", actor_id=operator.operator_id, agent_id=agent_id, policy_version=1)
+            credential = self._issue_credential(c, agent_id, data.credential_ttl_seconds, operator)
         return {"agent_id": agent_id, "name": data.name, "policy_version": 1, **credential}
 
-    def add_credential(self, agent_id: str, ttl: int):
+    def add_credential(self, agent_id: str, ttl: int, operator):
         with self.db.write() as c:
+            require_capability(c, operator, "manage")
             if not c.execute("SELECT 1 FROM agents WHERE agent_id=? AND status='active'", (agent_id,)).fetchone():
                 raise SocError("AGENT_NOT_FOUND", 404)
-            return self._issue_credential(c, agent_id, ttl)
+            return self._issue_credential(c, agent_id, ttl, operator)
 
-    def revoke(self, key_id: str):
+    def revoke(self, key_id: str, operator):
         with self.db.write() as c:
+            require_capability(c, operator, "manage")
             row = c.execute("SELECT agent_id,revoked_at FROM credentials WHERE key_id=?", (key_id,)).fetchone()
             if not row:
                 raise SocError("CREDENTIAL_NOT_FOUND", 404)
             if row["revoked_at"] is None:
                 c.execute("UPDATE credentials SET revoked_at=? WHERE key_id=?", (now(), key_id))
                 self.events.append(c, event_type="credential.revoked", source="registry", actor_type="operator",
-                                   agent_id=row["agent_id"], details={"credential_id": key_id})
+                                   actor_id=operator.operator_id, agent_id=row["agent_id"], details={"credential_id": key_id})
         return {"key_id": key_id, "revoked": True}
 
-    def set_policy(self, agent_id, policy: PolicyManifest):
-        manifest = policy.model_dump(mode="json")
+    def list_credentials(self, agent_id, operator):
+        with self.db.read() as c:
+            require_capability(c, operator, "manage")
+            if not c.execute("SELECT 1 FROM agents WHERE agent_id=?", (agent_id,)).fetchone():
+                raise SocError("AGENT_NOT_FOUND", 404)
+            rows = c.execute("SELECT key_id,agent_id,created_at,expires_at,revoked_at FROM credentials WHERE agent_id=? ORDER BY created_at DESC", (agent_id,)).fetchall()
+            return [credential_status(row) for row in rows]
+
+    def rotate_credential(self, key_id, ttl, operator):
         with self.db.write() as c:
+            require_capability(c, operator, "manage")
+            row = c.execute("""SELECT k.*,a.status FROM credentials k JOIN agents a USING(agent_id)
+                               WHERE key_id=?""", (key_id,)).fetchone()
+            if not row or row["revoked_at"] is not None or row["status"] != "active":
+                raise SocError("CREDENTIAL_NOT_AVAILABLE", 409)
+            c.execute("UPDATE credentials SET revoked_at=? WHERE key_id=?", (now(), key_id))
+            replacement = self._issue_credential(c, row["agent_id"], ttl, operator)
+            self.events.append(c, event_type="credential.rotated", source="registry", actor_type="operator",
+                actor_id=operator.operator_id, agent_id=row["agent_id"],
+                details={"old_credential_id":key_id,"new_credential_id":replacement["key_id"]})
+            return {**replacement, "agent_id":row["agent_id"], "revoked_key_id":key_id}
+
+    def set_policy(self, agent_id, policy: PolicyManifest, operator):
+        manifest = policy.model_dump(mode="json")
+        if inspect_for_core(self, manifest):
+            raise SocError("SENSITIVE_METADATA_BLOCKED", 422)
+        with self.db.write() as c:
+            require_capability(c, operator, "manage")
             row = c.execute("SELECT policy_version FROM agents WHERE agent_id=?", (agent_id,)).fetchone()
             if not row:
                 raise SocError("AGENT_NOT_FOUND", 404)
             version = row["policy_version"] + 1
             c.execute("INSERT INTO policies VALUES(?,?,?,?,?)", (agent_id, version, canonical_json(manifest), fingerprint(manifest), now()))
             c.execute("UPDATE agents SET policy_version=? WHERE agent_id=?", (version, agent_id))
-            self.events.append(c, event_type="policy.updated", source="registry", actor_type="operator", agent_id=agent_id, policy_version=version)
+            self.events.append(c, event_type="policy.updated", source="registry", actor_type="operator", actor_id=operator.operator_id,
+                               agent_id=agent_id, policy_version=version, reason_code="OWNER_DIRECT_UPDATE")
         return {"agent_id": agent_id, "policy_version": version}
 
-    def create_session(self, data: SessionCreate):
+    def create_session(self, data: SessionCreate, operator):
+        if inspect_for_core(self, data.model_dump(mode="json")):
+            raise SocError("SENSITIVE_METADATA_BLOCKED", 422)
         session_id, task_id = new_id(), new_id()
         with self.db.write() as c:
+            require_capability(c, operator, "manage")
             agent = c.execute("SELECT status FROM agents WHERE agent_id=?", (data.agent_id,)).fetchone()
             if not agent or agent["status"] != "active":
                 raise SocError("AGENT_NOT_FOUND", 404)
             c.execute("INSERT INTO sessions(session_id,agent_id,task_id,approved_task,status,budget_limit,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)",
                       (session_id, data.agent_id, task_id, data.approved_task, "active", data.budget_limit, now(), now() + data.ttl_seconds))
             self.events.append(c, event_type="session.created", source="registry", actor_type="operator",
-                               agent_id=data.agent_id, session_id=session_id, task_id=task_id,
+                               actor_id=operator.operator_id, agent_id=data.agent_id, session_id=session_id, task_id=task_id,
                                details={"budget_limit": data.budget_limit})
         return {"session_id": session_id, "task_id": task_id, "agent_id": data.agent_id, "status": "active"}
 
-    def change_session(self, session_id, state):
+    def change_session(self, session_id, state, operator):
         with self.db.write() as c:
+            require_capability(c, operator, "respond")
             row = c.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
             if not row:
                 raise SocError("SESSION_NOT_FOUND", 404)
@@ -151,7 +180,7 @@ class SecurityCore:
             if row["status"] != state:
                 c.execute("UPDATE sessions SET status=? WHERE session_id=?", (state, session_id))
                 self.events.append(c, event_type="session.state_changed", source="response", actor_type="operator",
-                    agent_id=row["agent_id"], session_id=session_id, task_id=row["task_id"], details={"state": state})
+                    actor_id=operator.operator_id, agent_id=row["agent_id"], session_id=session_id, task_id=row["task_id"], details={"state": state})
         return {"session_id": session_id, "status": state}
 
     @staticmethod
@@ -168,7 +197,7 @@ class SecurityCore:
                      and action.target in rule.targets and session["approved_task"] in rule.tasks), None)
 
     def _unbound_denial(self, c, action, reason, principal=None, session=None):
-        fields = {"agent_id": principal.agent_id} if principal else {}
+        fields = {"agent_id": principal.agent_id, "actor_id": principal.key_id} if principal else {}
         if session is not None:
             fields.update(session_id=session["session_id"], task_id=session["task_id"], policy_version=session["policy_version"])
         self.events.append(c, event_type="policy.decision", source="security_core",
@@ -183,8 +212,8 @@ class SecurityCore:
             action_fingerprint=row["fingerprint"], approval_id=row["approval_id"], cost_units=row["cost_units"],
             budget_remaining=session["budget_limit"] - session["budget_used"], replayed=replayed)
 
-    def _decision_event(self, c, row):
-        self.events.append(c, event_type="policy.decision", source="security_core", actor_type="agent",
+    def _decision_event(self, c, row, principal):
+        return self.events.append(c, event_type="policy.decision", source="security_core", actor_type="agent", actor_id=principal.key_id,
             agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"], request_id=row["request_id"],
             decision_id=row["decision_id"], policy_version=row["policy_version"], decision=row["decision"], reason_code=row["reason_code"],
             details={"kind": row["kind"], "action": row["name"], "target": row["target"], "state": row["state"],
@@ -199,7 +228,7 @@ class SecurityCore:
              canonical_json(review_details(action) if permitted else {}), decision, reason, state, now(), now()))
         return c.execute("SELECT * FROM decisions WHERE decision_id=?", (decision_id,)).fetchone()
 
-    def _deny(self, c, principal, session, action, digest, existing, reason):
+    def _deny(self, c, principal, session, action, digest, existing, reason, *, guard_categories=None):
         if existing is None:
             row = self._create_decision(c, principal, session, action, digest, decision="DENY", reason=reason, state="denied")
         else:
@@ -208,13 +237,25 @@ class SecurityCore:
             c.execute("UPDATE decisions SET decision='DENY',reason_code=?,state='denied',cost_units=0,updated_at=? WHERE decision_id=?",
                       (reason, now(), existing["decision_id"]))
             row = c.execute("SELECT * FROM decisions WHERE decision_id=?", (existing["decision_id"],)).fetchone()
-        self._decision_event(c, row)
+        event_id = self._decision_event(c, row, principal)
+        if guard_categories:
+            self.events.append(c, event_type="data.guard_blocked", source="content_guard", actor_type="service",
+                agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"], request_id=row["request_id"],
+                decision_id=row["decision_id"], policy_version=row["policy_version"], reason_code=reason,
+                details={"direction":"input", "kind":row["kind"], "categories":guard_categories, "decision_event_id":event_id})
+        if reason == "BUDGET_EXHAUSTED":
+            apply_budget_containment(self, c, row, event_id)
         return Authorization(self._response(c, row))
 
     def authorize(self, principal: Principal, action: ActionRequest, *, claim=False) -> Authorization:
         """An ALLOW is returned only after the write context commits successfully."""
         with self.db.write() as c:
-            if not self._principal_active(c, principal):
+            principal_active = self._principal_active(c, principal)
+            if inspect_for_core(self, [action.request_id, action.session_id, action.name, action.target]):
+                self.events.append(c, event_type="request.rejected", source="content_guard", actor_type="agent" if principal_active else "unauthenticated",
+                    actor_id=principal.key_id if principal_active else None, agent_id=principal.agent_id if principal_active else None, reason_code="SENSITIVE_METADATA_BLOCKED")
+                return Authorization(PolicyDecision(request_id="redacted", decision="DENY", state="denied", reason_code="SENSITIVE_METADATA_BLOCKED"))
+            if not principal_active:
                 return self._unbound_denial(c, action, "AUTH_REQUIRED")
             session = self._session(c, principal.agent_id, action.session_id)
             if session is None:
@@ -245,6 +286,9 @@ class SecurityCore:
                 return self._deny(c, principal, session, action, digest, existing, "SESSION_NOT_ACTIVE")
             if existing and existing["policy_version"] != session["policy_version"]:
                 return self._deny(c, principal, session, action, digest, existing, "POLICY_CHANGED")
+            categories = inspect_for_core(self, action.arguments)
+            if categories:
+                return self._deny(c, principal, session, action, digest, existing, "SENSITIVE_CONTENT_BLOCKED", guard_categories=categories)
             try:
                 rule = self._rule(session, action)
             except (ValidationError, ValueError):
@@ -270,7 +314,7 @@ class SecurityCore:
                     # Repeated pending checks return the durable decision without duplicating events.
                     seen = c.execute("SELECT 1 FROM events WHERE decision_id=? AND event_type='policy.decision'", (existing["decision_id"],)).fetchone()
                     if not seen:
-                        self._decision_event(c, existing)
+                        self._decision_event(c, existing, principal)
                     return Authorization(self._response(c, existing, replayed=bool(seen)))
             if existing["state"] == "reserved" and not claim:
                 return Authorization(self._response(c, existing, replayed=True))
@@ -296,11 +340,12 @@ class SecurityCore:
                 claimed_at=?,updated_at=? WHERE decision_id=?""",
                       (state, cost, approval_id, now() if claim else None, now(), existing["decision_id"]))
             row = c.execute("SELECT * FROM decisions WHERE decision_id=?", (existing["decision_id"],)).fetchone()
-            self._decision_event(c, row)
+            self._decision_event(c, row, principal)
             return Authorization(self._response(c, row), dispatch=claim)
 
-    def approve(self, decision_id: str, expected_fingerprint: str):
+    def approve(self, decision_id: str, expected_fingerprint: str, operator):
         with self.db.write() as c:
+            require_capability(c, operator, "respond")
             row = c.execute("SELECT * FROM decisions WHERE decision_id=?", (decision_id,)).fetchone()
             if not row or row["state"] != "pending" or row["decision"] != "REQUIRE_APPROVAL":
                 raise SocError("APPROVAL_NOT_PENDING", 409)
@@ -318,21 +363,22 @@ class SecurityCore:
                 return {"approval_id": previous["approval_id"], "decision_id": decision_id, "expires_at": previous["expires_at"], "replayed": True}
             approval_id, expires = new_id(), now() + self.settings.approval_ttl
             c.execute("INSERT INTO approvals(approval_id,decision_id,fingerprint,policy_version,approved_by,created_at,expires_at) VALUES(?,?,?,?,?,?,?)",
-                      (approval_id, decision_id, row["fingerprint"], row["policy_version"], "operator", now(), expires))
+                      (approval_id, decision_id, row["fingerprint"], row["policy_version"], operator.operator_id, now(), expires))
             self.events.append(c, event_type="approval.granted", source="response", actor_type="operator", agent_id=row["agent_id"],
-                session_id=row["session_id"], task_id=row["task_id"], request_id=row["request_id"], decision_id=decision_id,
+                actor_id=operator.operator_id, session_id=row["session_id"], task_id=row["task_id"], request_id=row["request_id"], decision_id=decision_id,
                 policy_version=row["policy_version"], details={"approval_id": approval_id, "expires_at": expires})
         return {"approval_id": approval_id, "decision_id": decision_id, "expires_at": expires, "replayed": False}
 
-    def reject(self, decision_id: str, expected_fingerprint: str):
+    def reject(self, decision_id: str, expected_fingerprint: str, operator):
         with self.db.write() as c:
+            require_capability(c, operator, "respond")
             row = c.execute("SELECT * FROM decisions WHERE decision_id=?", (decision_id,)).fetchone()
             if not row or row["state"] != "pending" or row["fingerprint"] != expected_fingerprint:
                 raise SocError("APPROVAL_NOT_PENDING", 409)
             c.execute("UPDATE decisions SET decision='DENY',reason_code='OPERATOR_REJECTED',state='denied',updated_at=? WHERE decision_id=?",
                       (now(), decision_id))
             self.events.append(c, event_type="approval.rejected", source="response", actor_type="operator",
-                agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"], request_id=row["request_id"],
+                actor_id=operator.operator_id, agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"], request_id=row["request_id"],
                 decision_id=decision_id, policy_version=row["policy_version"], decision="DENY", reason_code="OPERATOR_REJECTED")
         return {"decision_id":decision_id, "decision":"DENY", "reason_code":"OPERATOR_REJECTED"}
 
@@ -401,8 +447,11 @@ class SecurityCore:
             session = self._session(c, principal.agent_id, data.session_id)
             if not self._principal_active(c, principal) or not session or session["status"] != "active" or session["expires_at"] <= now():
                 raise SocError("SESSION_NOT_AVAILABLE", 403)
+            if inspect_for_core(self, data.observation_id):
+                raise SocError("SENSITIVE_METADATA_BLOCKED", 422)
             event_id = self.events.append(c, event_type="runtime.observation", source="runtime_sdk", actor_type="agent",
-                agent_id=principal.agent_id, session_id=session["session_id"], task_id=session["task_id"], policy_version=session["policy_version"],
+                actor_id=principal.key_id, agent_id=principal.agent_id, session_id=session["session_id"], task_id=session["task_id"], policy_version=session["policy_version"],
                 dedup_key=f"observation:{principal.agent_id}:{data.session_id}:{data.observation_id}",
-                details={"category": data.category, "result": data.result, "byte_count": data.byte_count, "provenance": "agent_reported"})
+                details={"category": data.category, "result": data.result, "byte_count": data.byte_count, "provenance": "agent_reported",
+                         "content_origin":data.content_origin or "unknown", "content_trust":"agent_reported_untrusted"})
         return {"event_id": event_id, "provenance": "agent_reported"}

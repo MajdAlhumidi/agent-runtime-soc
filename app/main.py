@@ -14,7 +14,8 @@ from .db import StoreUnavailable
 from .ops_log import operational_error
 from .schemas import (ActionRequest, AgentCreate, ApprovalRequest, CredentialCreate, PolicyManifest,
                       SessionCreate, SessionStateRequest, ToolCall, Identifier, IncidentStatusRequest,
-                      MemoryReadRequest, MemoryWriteRequest, RuntimeObservation, AnalystRequest)
+                      MemoryReadRequest, MemoryWriteRequest, RuntimeObservation, AnalystRequest, OperatorCreate,
+                      PolicyDraftRequest, PolicyRollbackRequest, PolicyReviewRequest, PolicyActivateRequest, ResponsePolicyRequest)
 from .actions import ChatRequest
 from .gateways.tools import ToolGateway
 from .gateways.llm import LLMGateway
@@ -24,6 +25,10 @@ from .cases import list_decisions, timeline
 from .analyst import summarize
 from .integrations.wazuh import export_events
 from .security import canonical_json, now
+from .identity import OperatorPrincipal, operator_active, list_operators, issue_operator, revoke_operator
+from .governance import policy_history, create_draft, review_draft, activate_draft
+from .response import set_response_policy
+from .posture import build_posture
 import json
 
 
@@ -43,8 +48,23 @@ def require_agent(request: Request):
     return principal
 
 
-Admin = Annotated[str, Depends(require_admin)]
+Admin = Annotated[OperatorPrincipal, Depends(require_admin)]
 Agent = Annotated[Principal, Depends(require_agent)]
+
+
+def capability(required):
+    def dependency(operator: Admin):
+        if required not in operator.capabilities:
+            raise SocError("OPERATOR_PERMISSION_REQUIRED", 403)
+        return operator
+    return dependency
+
+
+Owner = Annotated[OperatorPrincipal, Depends(capability("manage"))]
+Responder = Annotated[OperatorPrincipal, Depends(capability("respond"))]
+Reviewer = Annotated[OperatorPrincipal, Depends(capability("review_policy"))]
+Analyst = Annotated[OperatorPrincipal, Depends(capability("analyze"))]
+Triage = Annotated[OperatorPrincipal, Depends(capability("triage"))]
 
 
 class RequestBounds:
@@ -100,7 +120,7 @@ def create_app(settings: Settings | None = None):
         finally:
             stop.set()
             await task
-    app = FastAPI(title="Agent Runtime SOC", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="Agent Runtime SOC", version="0.2.0", lifespan=lifespan)
     app.state.core = SecurityCore(settings)
     app.state.settings = settings
     app.state.tool_gateway = ToolGateway(app.state.core)
@@ -125,11 +145,14 @@ def create_app(settings: Settings | None = None):
 
     @app.exception_handler(SocError)
     async def soc_error(request, exc):
-        if getattr(request.state,"operator",None) and request.method in {"POST","PUT","PATCH","DELETE"}:
+        operator = getattr(request.state,"operator",None)
+        if operator and (request.method in {"POST","PUT","PATCH","DELETE"} or exc.code == "OPERATOR_PERMISSION_REQUIRED"):
             try:
                 core = core_for(request)
                 with core.db.write() as c:
-                    core.events.append(c,event_type="admin.action_rejected",source="security_core",actor_type="operator",reason_code=exc.code)
+                    core.events.append(c,event_type="admin.action_rejected",source="security_core",
+                        actor_type="operator" if exc.code != "AUTH_REQUIRED" else "unauthenticated",
+                        actor_id=operator.operator_id if exc.code != "AUTH_REQUIRED" else None,reason_code=exc.code)
             except StoreUnavailable:
                 return JSONResponse({"error":{"code":"AUDIT_WRITE_FAILED","decision":"DENY"}},status_code=503)
         return JSONResponse({"error": {"code": exc.code, "decision": "DENY"}}, status_code=exc.status)
@@ -144,9 +167,11 @@ def create_app(settings: Settings | None = None):
         try:
             core=core_for(request)
             principal=getattr(request.state,"principal",None)
-            actor="agent" if principal else "operator" if getattr(request.state,"operator",None) else "unauthenticated"
+            operator=getattr(request.state,"operator",None)
+            actor="agent" if principal else "operator" if operator else "unauthenticated"
             with core.db.write() as c:
                 core.events.append(c,event_type="request.rejected",source="security_core",actor_type=actor,
+                    actor_id=principal.key_id if principal else operator.operator_id if operator else None,
                     agent_id=principal.agent_id if principal else None,reason_code="INVALID_REQUEST")
         except StoreUnavailable:
             return JSONResponse({"error": {"code": "AUDIT_WRITE_FAILED", "decision": "DENY"}}, status_code=503)
@@ -154,14 +179,43 @@ def create_app(settings: Settings | None = None):
 
     @app.get("/health")
     def health(request: Request):
-        with core_for(request).db.read() as c:
+        db = core_for(request).db
+        with db.read() as c:
             c.execute("SELECT 1").fetchone()
-        return {"status": "ready", "schema_version": 1, "mode": "external_enabled" if settings.enable_external_llm else "offline_fixture",
+        return {"status": "degraded" if db.integrity_fault.is_set() else "ready", "schema_version": 1, "release":"0.2.0", "mode": "external_enabled" if settings.enable_external_llm else "offline_fixture",
                 "external_analyst":settings.enable_external_analyst}
 
+    @app.get("/admin/me")
+    def identity(operator: Admin):
+        return operator.public()
+
+    @app.get("/admin/operators")
+    def operators(request: Request, operator: Owner):
+        return list_operators(core_for(request), operator)
+
+    @app.post("/admin/operators", status_code=201)
+    def new_operator(data: OperatorCreate, request: Request, operator: Owner):
+        return issue_operator(core_for(request), operator, data)
+
+    @app.post("/admin/operators/{operator_id}/revoke")
+    def revoke_operator_access(operator_id: str, request: Request, operator: Owner):
+        return revoke_operator(core_for(request), operator, operator_id)
+
+    @app.get("/admin/posture")
+    def posture(request: Request, operator: Admin):
+        return build_posture(core_for(request), operator)
+
+    @app.get("/admin/audit/verify")
+    def audit_integrity(request: Request, operator: Admin):
+        db = core_for(request).db
+        with db.read() as c:
+            if not operator_active(c, operator):
+                raise SocError("AUTH_REQUIRED", 401)
+        return db.verify_integrity()
+
     @app.post("/admin/agents", status_code=201)
-    def register_agent(data: AgentCreate, request: Request, operator: Admin):
-        return core_for(request).register(data)
+    def register_agent(data: AgentCreate, request: Request, operator: Owner):
+        return core_for(request).register(data, operator)
 
     @app.get("/admin/agents")
     def list_agents(request: Request, operator: Admin):
@@ -175,20 +229,52 @@ def create_app(settings: Settings | None = None):
             return [{**dict(row), "integrations": json.loads(row["integrations"]), "observed_paths": sorted(paths.get(row["agent_id"], set()))} for row in rows]
 
     @app.post("/admin/agents/{agent_id}/credentials", status_code=201)
-    def credentials(agent_id: str, data: CredentialCreate, request: Request, operator: Admin):
-        return core_for(request).add_credential(agent_id, data.ttl_seconds)
+    def credentials(agent_id: str, data: CredentialCreate, request: Request, operator: Owner):
+        return core_for(request).add_credential(agent_id, data.ttl_seconds, operator)
+
+    @app.get("/admin/agents/{agent_id}/credentials")
+    def agent_credentials(agent_id: str, request: Request, operator: Owner):
+        return core_for(request).list_credentials(agent_id, operator)
+
+    @app.post("/admin/credentials/{key_id}/rotate", status_code=201)
+    def rotate(key_id: str, data: CredentialCreate, request: Request, operator: Owner):
+        return core_for(request).rotate_credential(key_id, data.ttl_seconds, operator)
 
     @app.post("/admin/credentials/{key_id}/revoke")
-    def revoke(key_id: str, request: Request, operator: Admin):
-        return core_for(request).revoke(key_id)
+    def revoke(key_id: str, request: Request, operator: Owner):
+        return core_for(request).revoke(key_id, operator)
 
     @app.put("/admin/agents/{agent_id}/policy")
-    def replace_policy(agent_id: str, data: PolicyManifest, request: Request, operator: Admin):
-        return core_for(request).set_policy(agent_id, data)
+    def replace_policy(agent_id: str, data: PolicyManifest, request: Request, operator: Owner):
+        return core_for(request).set_policy(agent_id, data, operator)
+
+    @app.get("/admin/agents/{agent_id}/policies")
+    def policies(agent_id: str, request: Request, operator: Admin):
+        return policy_history(core_for(request), operator, agent_id)
+
+    @app.post("/admin/agents/{agent_id}/policy-drafts", status_code=201)
+    def policy_draft(agent_id: str, data: PolicyDraftRequest, request: Request, operator: Owner):
+        return create_draft(core_for(request), operator, agent_id, data)
+
+    @app.post("/admin/agents/{agent_id}/policy-rollbacks", status_code=201)
+    def rollback_draft(agent_id: str, data: PolicyRollbackRequest, request: Request, operator: Owner):
+        return create_draft(core_for(request), operator, agent_id, data, rollback=True)
+
+    @app.post("/admin/policy-changes/{change_id}/review")
+    def review_policy_change(change_id: str, data: PolicyReviewRequest, request: Request, operator: Reviewer):
+        return review_draft(core_for(request), operator, change_id, data)
+
+    @app.post("/admin/policy-changes/{change_id}/activate")
+    def activate_policy_change(change_id: str, data: PolicyActivateRequest, request: Request, operator: Owner):
+        return activate_draft(core_for(request), operator, change_id, data)
+
+    @app.post("/admin/agents/{agent_id}/response-policy")
+    def response_policy(agent_id: str, data: ResponsePolicyRequest, request: Request, operator: Owner):
+        return set_response_policy(core_for(request), operator, agent_id, data)
 
     @app.post("/admin/sessions", status_code=201)
-    def make_session(data: SessionCreate, request: Request, operator: Admin):
-        return core_for(request).create_session(data)
+    def make_session(data: SessionCreate, request: Request, operator: Owner):
+        return core_for(request).create_session(data, operator)
 
     @app.get("/admin/sessions")
     def list_sessions(request: Request, operator: Admin):
@@ -200,8 +286,8 @@ def create_app(settings: Settings | None = None):
             return [{**dict(row),"status":"closed" if row["expires_at"]<=now() else row["status"]} for row in rows]
 
     @app.post("/admin/sessions/{session_id}/state")
-    def session_state(session_id: str, data: SessionStateRequest, request: Request, operator: Admin):
-        return core_for(request).change_session(session_id, data.state)
+    def session_state(session_id: str, data: SessionStateRequest, request: Request, operator: Responder):
+        return core_for(request).change_session(session_id, data.state, operator)
 
     @app.get("/admin/approvals/pending")
     def pending_approvals(request: Request, operator: Admin):
@@ -213,12 +299,12 @@ def create_app(settings: Settings | None = None):
                      "action_fingerprint": row["fingerprint"], "arguments": json.loads(row["review_json"])} for row in rows]
 
     @app.post("/admin/decisions/{decision_id}/approve")
-    def approve(decision_id: str, data: ApprovalRequest, request: Request, operator: Admin):
-        return core_for(request).approve(decision_id, data.action_fingerprint)
+    def approve(decision_id: str, data: ApprovalRequest, request: Request, operator: Responder):
+        return core_for(request).approve(decision_id, data.action_fingerprint, operator)
 
     @app.post("/admin/decisions/{decision_id}/reject")
-    def reject(decision_id: str, data: ApprovalRequest, request: Request, operator: Admin):
-        return core_for(request).reject(decision_id, data.action_fingerprint)
+    def reject(decision_id: str, data: ApprovalRequest, request: Request, operator: Responder):
+        return core_for(request).reject(decision_id, data.action_fingerprint, operator)
 
     @app.get("/admin/events")
     def events(request: Request, operator: Admin, after: int = Query(default=0, ge=0),
@@ -226,6 +312,14 @@ def create_app(settings: Settings | None = None):
         core = core_for(request)
         with core.db.read() as c:
             return core.events.page(c, after=after, limit=limit, latest=latest)
+
+    @app.get("/admin/events/{event_id}")
+    def event_detail(event_id: str, request: Request, operator: Admin):
+        with core_for(request).db.read() as c:
+            row = c.execute("SELECT seq,payload FROM events WHERE event_id=?", (event_id,)).fetchone()
+            if not row:
+                raise SocError("EVENT_NOT_FOUND", 404)
+            return {"seq":row["seq"], **json.loads(row["payload"])}
 
     @app.get("/admin/export.ndjson")
     def export_ndjson(request: Request, operator: Admin, after: int = Query(default=0, ge=0), limit: int = Query(default=500, ge=1, le=5000)):
@@ -289,8 +383,8 @@ def create_app(settings: Settings | None = None):
         return request.app.state.detector.detail(incident_id)
 
     @app.post("/admin/incidents/{incident_id}/status")
-    def incident_status(incident_id: str, data: IncidentStatusRequest, request: Request, operator: Admin):
-        return request.app.state.detector.set_status(incident_id, data.status)
+    def incident_status(incident_id: str, data: IncidentStatusRequest, request: Request, operator: Triage):
+        return request.app.state.detector.set_status(incident_id, data.status, operator)
 
     @app.get("/admin/decisions")
     def decisions(request: Request, operator: Admin, limit: int = Query(default=200, ge=1, le=500)):
@@ -301,8 +395,8 @@ def create_app(settings: Settings | None = None):
         return timeline(core_for(request), decision_id)
 
     @app.post("/admin/incidents/{incident_id}/summary")
-    def analyst_summary(incident_id: str, data: AnalystRequest, request: Request, operator: Admin):
-        return summarize(core_for(request), request.app.state.detector, incident_id, external=data.external)
+    def analyst_summary(incident_id: str, data: AnalystRequest, request: Request, operator: Analyst):
+        return summarize(core_for(request), request.app.state.detector, incident_id, operator, external=data.external)
 
     @app.get("/admin/stream")
     async def event_stream(request: Request, operator: Admin, after: int = Query(default=0, ge=0), once: bool = False):
@@ -312,9 +406,15 @@ def create_app(settings: Settings | None = None):
             while time.monotonic() < deadline and not await request.is_disconnected():
                 def page():
                     with core.db.read() as c:
+                        c.execute("BEGIN")
+                        if not operator_active(c, operator):
+                            raise SocError("AUTH_REQUIRED", 401)
                         return core.events.page(c, after=cursor, limit=100)
                 try:
                     rows = await asyncio.to_thread(page)
+                except SocError:
+                    yield "event: health\ndata: {\"status\":\"authorization_expired\"}\n\n"
+                    break
                 except StoreUnavailable:
                     yield "event: health\ndata: {\"status\":\"unavailable\"}\n\n"
                     break

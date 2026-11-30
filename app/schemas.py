@@ -1,9 +1,10 @@
 from typing import Annotated, Literal
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, model_validator
 from .security import canonical_json
+from .guardrails import validate_identifier
 
 
-Identifier = Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")]
+Identifier = Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$"), AfterValidator(validate_identifier)]
 NonNegative = Annotated[int, Field(strict=True, ge=0, le=1_000_000_000)]
 Budget = Annotated[int, Field(strict=True, ge=1, le=1_000_000_000)]
 Kind = Literal["tool", "llm", "memory"]
@@ -46,6 +47,37 @@ class AgentCreate(Contract):
 
 class CredentialCreate(Contract):
     ttl_seconds: Annotated[int, Field(strict=True, ge=60, le=31_536_000)] = 86400
+
+
+class OperatorCreate(Contract):
+    label: Identifier
+    role: Literal["owner", "analyst", "responder", "viewer"]
+    ttl_seconds: Annotated[int, Field(strict=True, ge=60, le=2_592_000)] = 86400
+
+
+class PolicyDraftRequest(Contract):
+    expected_version: Annotated[int, Field(strict=True, ge=1)]
+    policy: PolicyManifest
+
+
+class PolicyRollbackRequest(Contract):
+    expected_version: Annotated[int, Field(strict=True, ge=1)]
+    source_version: Annotated[int, Field(strict=True, ge=1)]
+
+
+class PolicyReviewRequest(Contract):
+    candidate_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    verdict: Literal["approve", "reject"]
+
+
+class PolicyActivateRequest(Contract):
+    candidate_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class ResponsePolicyRequest(Contract):
+    mode: Literal["manual_review", "freeze_on_budget_exhaustion"]
+    expected_policy_version: Annotated[int, Field(strict=True, ge=1)]
+    expected_response_version: NonNegative = 0
 
 
 class SessionCreate(Contract):
@@ -115,6 +147,7 @@ class SecurityEvent(Contract):
     event_type: str
     source: str
     actor_type: Literal["agent", "operator", "service", "unauthenticated"]
+    actor_id: str | None = None
     agent_id: str | None = None
     session_id: str | None = None
     task_id: str | None = None
@@ -133,7 +166,8 @@ class ToolOutcome(Contract):
     reason_code: str
     duration_ms: NonNegative
     output_bytes: NonNegative = 0
-    dlp_signal: Literal["NONE_OBSERVED", "REDACTED", "NOT_INSPECTED"] = "NOT_INSPECTED"
+    dlp_signal: Literal["NONE_OBSERVED", "REDACTED", "NOT_INSPECTED", "BLOCKED"] = "NOT_INSPECTED"
+    release_status: Literal["permitted", "withheld", "not_applicable"] = "not_applicable"
     usage_source: Literal["reported", "estimated", "unavailable"] = "unavailable"
     input_tokens: NonNegative | None = None
     output_tokens: NonNegative | None = None
@@ -176,6 +210,7 @@ class RuntimeObservation(Contract):
     category: Literal["local_tool", "memory_read", "memory_write", "input_review"]
     result: Literal["completed", "failed", "review_requested"]
     byte_count: NonNegative = 0
+    content_origin: Literal["user_message", "file", "web", "tool_output", "memory", "unknown"] | None = None
 
 
 class MemoryReadRequest(Contract):

@@ -79,15 +79,28 @@
   },
   "discount_exactly_once": true,
   "framework_total_ms": {
-    "python": 4258.31,
-    "langchain": 4270.38
+    "python": 5751.36,
+    "langchain": 4846.3
+  },
+  "v2_controls": {
+    "scope": "Separate deterministic local control fixture; not an attack-detection benchmark",
+    "posture_pillars": 7,
+    "credential_category_blocks_expected": 1,
+    "credential_category_blocks_recorded": 1,
+    "viewer_read_permitted": true,
+    "viewer_containment_denied": true,
+    "reviewed_policy_activated_version": 2,
+    "expected_scoped_containments": 1,
+    "recorded_scoped_containments": 1,
+    "unrelated_session_active": true,
+    "local_journal_verified_events": 126
   },
   "latency": {
     "operation": "Loopback HTTP mock catalogue call, including policy, SQLite, and outcome journal",
     "samples": 30,
-    "p50_ms": 23.87,
-    "p95_ms": 29.84,
-    "min_ms": 21.88,
-    "max_ms": 37.49
+    "p50_ms": 29.16,
+    "p95_ms": 38.63,
+    "min_ms": 24.77,
+    "max_ms": 46.12
   }
 }

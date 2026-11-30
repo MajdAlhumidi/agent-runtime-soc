@@ -5,6 +5,8 @@ from .core import SocError
 from .gateways.llm import bounded_upstream
 from .ops_log import operational_error
 from .security import canonical_json
+from .guardrails import inspect_for_core
+from .identity import require_capability
 
 
 def offline_summary(incident, *, source="offline_deterministic"):
@@ -16,10 +18,19 @@ def offline_summary(incident, *, source="offline_deterministic"):
             "citations":[item["event"]["event_id"] for item in evidence]}
 
 
-def summarize(core, detector, incident_id, external=False):
+def summarize(core, detector, incident_id, operator, external=False):
+    with core.db.read() as c:
+        require_capability(c, operator, "analyze")
     incident = detector.detail(incident_id)
     if external and not core.settings.enable_external_analyst:
         raise SocError("EXTERNAL_ANALYST_DISABLED", 403)
+    # Persist intent before any optional external inference. No prompts or keys
+    # are journaled; the analyst has no execution tools or response capability.
+    with core.db.write() as c:
+        require_capability(c, operator, "analyze")
+        core.events.append(c, event_type="analyst.summary_started", source="analyst", actor_type="operator",
+            actor_id=operator.operator_id, agent_id=incident["agent_id"], session_id=incident["session_id"], task_id=incident["task_id"],
+            details={"incident_id":incident_id,"external":external})
     result = offline_summary(incident)
     if external:
         safe_evidence = [{"event_id":item["event"]["event_id"], "event_type":item["event"]["event_type"],
@@ -38,14 +49,15 @@ def summarize(core, detector, incident_id, external=False):
             citations = parsed.get("citations")
             if (not isinstance(parsed.get("summary"), str) or not isinstance(parsed.get("uncertainty"), str)
                     or not isinstance(citations, list) or not citations or any(not isinstance(x,str) or x not in ids for x in citations)
-                    or len(parsed["summary"])>3000 or len(parsed["uncertainty"])>1500):
+                    or len(parsed["summary"])>3000 or len(parsed["uncertainty"])>1500 or inspect_for_core(core, parsed)):
                 raise ValueError("Invalid evidence citations")
             result = {"source":"external_model", "summary":parsed["summary"], "uncertainty":parsed["uncertainty"], "citations":citations}
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError):
             operational_error("ANALYST_RESPONSE_UNAVAILABLE")
             result = offline_summary(incident, source="offline_fallback")
     with core.db.write() as c:
+        require_capability(c, operator, "analyze")
         core.events.append(c, event_type="analyst.summary_requested", source="analyst", actor_type="operator",
-            agent_id=incident["agent_id"], session_id=incident["session_id"], task_id=incident["task_id"],
+            actor_id=operator.operator_id, agent_id=incident["agent_id"], session_id=incident["session_id"], task_id=incident["task_id"],
             details={"incident_id":incident_id, "summary_source":result["source"], "evidence_count":len(result["citations"])})
     return result

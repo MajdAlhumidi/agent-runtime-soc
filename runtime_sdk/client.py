@@ -29,6 +29,6 @@ class RuntimeClient:
     def read_memory(self, key, *, request_id=None):
         return self._post("/v1/memory/read", {"request_id":request_id or new_id(), "key":key})
 
-    def observe(self, category, result, *, byte_count=0, observation_id=None):
+    def observe(self, category, result, *, byte_count=0, observation_id=None, content_origin=None):
         return self._post("/v1/runtime/observe", {"observation_id":observation_id or new_id(), "category":category,
-                                                "result":result, "byte_count":byte_count})
+                                                "result":result, "byte_count":byte_count, "content_origin":content_origin})

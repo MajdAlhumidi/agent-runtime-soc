@@ -1,0 +1,89 @@
+# V2 security control plane
+
+**Scope:** the local, standalone Agent Runtime SOC. This is a defensive runtime control plane for supported adapters, not a network-wide security product or a general detector of malicious intent.
+
+## The seven pillars translated into product controls
+
+| Pillar | Implemented in V2 | Evidence in the console | Remaining boundary |
+|---|---|---|---|
+| Threat model | Trust-boundary inventory, per-agent coverage and residual risks | Declared vs. observed paths, linked event IDs | Uninstrumented code and direct external calls remain outside the SOC |
+| Attack surface reduction | Explicit action/task/target policy, server-side budgets, exact human approval, credential expiry | Policy validation, denial and approval events | Arbitrary third-party adapters require explicit implementation |
+| AI in the SOC | Role-restricted, evidence-only analyst with preflight audit | Source, cited event IDs, uncertainty | Unrecognized content and unsupported conclusions still require review |
+| Identity and resilience | Local role capabilities, digest-only scoped keys, rotation, WAL, hash chain, copy verification | Identity registry, public actor IDs, integrity result | IdP/MFA, TLS deployment, encrypted storage and independent audit anchor |
+| Machine-speed response | Owner-authorized budget-denial playbook, transactionally scoped to one session | Trigger, denied decision, executed response | Cannot cancel calls already dispatched outside the database |
+| Secure defensive AI | Limited deterministic credential material guard, redacted metadata, agent-reported origin | Content-guard events, release status and provenance | No broad DLP, prompt-injection classification or full data-flow tracing |
+| Dynamic governance | Versioned draft, exact digest review, independent credential, activation and rollback proposal | Review actor, candidate fingerprint, history and active version | An explicitly audited owner-direct compatibility path still exists |
+
+## Trust boundaries and authority
+
+Agent and operator bearer formats are independent. Agent keys authenticate the agent registry only. The operator bootstrap key is the local recovery owner; scoped `opk_` credentials authenticate against their own digest, role, expiry and revocation. Capability checks are enforced at the API and repeated within the transaction for mutations. The event stream rechecks the operator before each page. Public actor IDs, not credentials, identify new events. A rejected authentication has no attributed trusted identity. The application cannot establish that holders of two operator keys are two different humans.
+
+```mermaid
+flowchart TD
+    O["Operator credential"] --> I["Role capability check"]
+    I --> V["Read-only evidence"]
+    I --> M["Identity / governance mutation"]
+    I --> R["Scoped response / approval"]
+    M --> W["Transaction-time recheck"]
+    R --> W
+    W --> J["State + event + hash link"]
+```
+
+All input content and reported provenance are untrusted. The protected action is normalized against its explicit adapter schema. Recognized credential material is blocked before budget reservation or outbound inference/retained memory. A protected model response is inspected before release, and its session, credential and policy version are rechecked. The model has no permission to change policy, grant approvals or invoke administrative operations. A reported concern can contribute review evidence only.
+
+## Policy lifecycle
+
+The candidate is validated against supported actions and configured model/memory adapters. A proposal stores the active base version and digest, the canonical candidate digest, and the author credential. Review requires a distinct credential with `review_policy`. Activation requires `manage` and rechecks the exact candidate, independent review, supported adapters and active base. The existing policy version is never overwritten. A rollback copies a prior valid manifest to a new candidate and ultimately creates a new monotonic version. Pending approvals remain bound to their original policy version. A budget freeze authorization also becomes ineffective after a policy revision.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Draft
+    Draft --> Reviewed: Exact independent review
+    Draft --> Rejected: Reviewer rejection
+    Reviewed --> Activated: Owner rechecks base and digest
+    Draft --> Stale: Active base changes
+    Reviewed --> Stale: Active base changes
+    Activated --> [*]
+    Rejected --> [*]
+    Stale --> [*]
+```
+
+`Stale` is a computed state for a prior draft/review whose base is no longer active. The compatibility direct-update endpoint is owner-only and audited with `OWNER_DIRECT_UPDATE`; it is intentionally not represented as a reviewed change.
+
+## Scoped containment
+
+The only automatic response is **freeze the precise session of a confirmed core budget denial**. Its default is manual review; an owner must configure it for one agent and the active policy version. The core creates and audits a denied decision, checks the current response authorization, freezes the still-active matching session, and writes the linked response record and event in one transaction. A repeated request cannot dispatch or register the same containment again. The detector links this recorded response to the incident; it does not choose or perform a response. Risk, confidence and response authorization remain independent.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant C as Policy core
+    participant D as SQLite
+    participant S as SOC journal
+    A->>C: Protected request
+    C->>D: Check scoped budget and policy
+    D-->>C: Budget denial
+    C->>S: Record DENY
+    alt Explicit current playbook
+        C->>D: Freeze exact active session
+        C->>S: Record linked response
+    else Manual review
+        Note over C,S: No containment action
+    end
+    C->>D: Commit changes and audit together
+    C-->>A: DENY
+```
+
+## Integrity and recovery
+
+The new `audit_integrity` and `audit_checkpoint` tables hash the stored event envelope and serialized payload into a local chain. Event append, link and head advance are one transaction. The newest record is checked before append; startup and explicit verification scan the entire chain. Verification uses a consistent SQLite snapshot. A detected full-scan inconsistency latches off protected writes, and `/health` reports `status: degraded`. Read-only diagnosis may remain available. A startup against inconsistent history fails closed.
+
+An additive V1-to-V2 migration records the highest existing sequence as the baseline. Old payloads are preserved; historic actor IDs are not invented. Keep a pre-upgrade backup, stop old writers before migration, and do not mix V1 and V2 writers. A verified backup uses SQLite's online backup API and checks the copy's database structure, foreign keys and journal chain. It never overwrites an existing destination and does not restore or upload automatically. The database, backup and chain remain under local administrator trust; no independent storage anchor or encryption is provided.
+
+## Operational data contracts
+
+The existing version-1 API/event contracts remain compatible: `SecurityEvent.actor_id`, `ToolOutcome.release_status`, and `RuntimeObservation.content_origin` are additive fields. `ToolOutcome.status` records the observed operation result; `release_status` records permission to return data and does not prove delivery. A model can finish successfully while the gateway withholds output. Pre-dispatch denials have no execution outcome. Previously recorded V1 outcomes and events remain readable. The optional NDJSON exporter allowlists actor IDs and non-sensitive status metadata in addition to its earlier fields.
+
+## Production prerequisites
+
+This release is independently runnable with SQLite and offline fixtures. Before a real customer deployment: set up an authorized production identity provider with MFA, tenant boundaries, TLS and service account controls; use encrypted memory and backups; independently anchor/retain audit records; validate each actual connector and provider; and assess detection and content-guard performance on approved, representative datasets. No real external provider, SIEM collector or container deployment is established by the local fixture results.

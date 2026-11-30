@@ -112,5 +112,5 @@ def review_details(action: ActionRequest):
         return dict(action.arguments)
     if action.kind == "memory":
         value = action.arguments.get("value", "")
-        return {"classification": "synthetic", "content_bytes": len(value.encode("utf-8"))}
+        return {"classification": "demo_unverified", "content_bytes": len(value.encode("utf-8"))}
     return {"model": action.target, "request_bytes": len(canonical_json(action.arguments).encode("utf-8"))}

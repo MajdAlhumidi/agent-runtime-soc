@@ -11,7 +11,7 @@ from demo_agents.python_sales import run as python_run
 from demo_agents.langchain_sales import run as langchain_run
 from runtime_sdk import RuntimeClient
 from tests.live_support import live_server
-from app.security import new_id
+from app.security import new_id, issue_key
 
 
 def evaluate(base, client, admin):
@@ -80,6 +80,44 @@ def evaluate(base, client, admin):
         result=tool(latency_agent,"catalog_lookup",{"sku":"SKU-100"},new_id())
         assert result["outcome"]["status"]=="SUCCEEDED"
         delays.append((time.perf_counter()-start)*1000)
+    # V2 checks are a separate local control fixture, not part of the original
+    # eight-case review classification sample or latency sample.
+    protected=provision(client,admin,base,"V2 control fixture","python",1,demo_policy())
+    context=client.get(f"/v1/context/{protected.session_id}",headers=protected.headers()).json()
+    agent_id=context["agent_id"]
+    _,fixture,_=issue_key()  # Recognizable test value; never registered or usable.
+    with RuntimeClient(base_url=base,agent_token=protected.token,session_id=protected.session_id) as sdk:
+        guarded=sdk.write_memory("demo-value",fixture)
+    assert guarded["decision"]["reason_code"]=="SENSITIVE_CONTENT_BLOCKED" and guarded["outcome"] is None
+    assert client.get(f"/v1/context/{protected.session_id}",headers=protected.headers()).json()["budget_used"]==0
+    viewer=client.post("/admin/operators",headers=admin,json={"label":"evaluation-viewer","role":"viewer"})
+    viewer.raise_for_status()
+    view={"Authorization":f"Bearer {viewer.json()['operator_token']}"}
+    assert client.get("/admin/posture",headers=view).status_code==200
+    assert client.post(f"/admin/sessions/{protected.session_id}/state",headers=view,json={"state":"frozen"}).status_code==403
+    reviewer=client.post("/admin/operators",headers=admin,json={"label":"evaluation-analyst","role":"analyst"})
+    reviewer.raise_for_status()
+    review_headers={"Authorization":f"Bearer {reviewer.json()['operator_token']}"}
+    draft=client.post(f"/admin/agents/{agent_id}/policy-drafts",headers=admin,json={"expected_version":1,"policy":demo_policy()})
+    draft.raise_for_status(); draft=draft.json()
+    change_url=f"/admin/policy-changes/{draft['change_id']}"
+    candidate={"candidate_digest":draft["candidate_digest"]}
+    client.post(change_url+"/review",headers=review_headers,json={**candidate,"verdict":"approve"}).raise_for_status()
+    activation=client.post(change_url+"/activate",headers=admin,json=candidate)
+    activation.raise_for_status(); assert activation.json()["activated_version"]==2
+    client.post(f"/admin/agents/{agent_id}/response-policy",headers=admin,json={"mode":"freeze_on_budget_exhaustion",
+        "expected_policy_version":2,"expected_response_version":0}).raise_for_status()
+    assert tool(protected,"catalog_lookup",{"sku":"SKU-100"},new_id())["outcome"]["status"]=="SUCCEEDED"
+    denial_id=new_id()
+    denied=tool(protected,"catalog_lookup",{"sku":"SKU-100"},denial_id)["decision"]
+    assert denied["reason_code"]=="BUDGET_EXHAUSTED"
+    assert tool(protected,"catalog_lookup",{"sku":"SKU-100"},denial_id)["decision"]["replayed"]
+    assert client.get(f"/v1/context/{protected.session_id}",headers=protected.headers()).json()["status"]=="frozen"
+    assert client.get(f"/v1/context/{latency_agent.session_id}",headers=latency_agent.headers()).json()["status"]=="active"
+    posture=client.get("/admin/posture",headers=admin).json()
+    integrity=client.get("/admin/audit/verify",headers=admin).json()
+    assert len(posture["controls"])==7 and posture["summary"]["executed_responses"]==1
+    assert integrity["status"]=="verified"
     return {"measurement_scope":"Synthetic cases, actual loopback HTTP service, SQLite WAL, no external inference",
             "review_evaluation":{"cases":labels,"routine_count":routine_count,"review_count":review_count,
               "false_positives":fp,"false_positive_rate":fp/routine_count,"missed_reviews":fn},
@@ -87,6 +125,11 @@ def evaluate(base, client, admin):
              "expected_dispatch_outcomes":8,"recorded_dispatch_outcomes":sum(bool(r["outcome_status"]) for r in decision_records),
              "expected_observations":2,"recorded_observations":observations,"by_adapter":coverage},
             "discount_exactly_once":exactly_once,"framework_total_ms":framework_times,
+            "v2_controls":{"scope":"Separate deterministic local control fixture; not an attack-detection benchmark",
+                "posture_pillars":len(posture["controls"]),"credential_category_blocks_expected":1,"credential_category_blocks_recorded":posture["summary"]["content_blocks"],
+                "viewer_read_permitted":True,"viewer_containment_denied":True,"reviewed_policy_activated_version":activation.json()["activated_version"],
+                "expected_scoped_containments":1,"recorded_scoped_containments":posture["summary"]["executed_responses"],
+                "unrelated_session_active":True,"local_journal_verified_events":integrity["checked_events"]},
             "latency":{"operation":"Loopback HTTP mock catalogue call, including policy, SQLite, and outcome journal",
              "samples":len(delays),"p50_ms":round(statistics.median(delays),2),"p95_ms":round(sorted(delays)[math.ceil(.95*len(delays))-1],2),
              "min_ms":round(min(delays),2),"max_ms":round(max(delays),2)}}

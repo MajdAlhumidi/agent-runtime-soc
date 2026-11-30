@@ -23,7 +23,7 @@ def main():
                         "category":"input_review","result":"review_requested","byte_count":10}).raise_for_status()
             env=dict(os.environ,SOC_SMOKE_BASE=base,SOC_SMOKE_ADMIN_KEY=admin["Authorization"].split(" ",1)[1],
                      SOC_SMOKE_AGENT_TOKEN=a.token,SOC_SMOKE_SESSION=a.session_id,SOC_SMOKE_REQUEST=request_id,SOC_SMOKE_OUTPUT=str(artifacts))
-            subprocess.run(["node",str(root/"frontend"/"scripts"/"ui-smoke.mjs")],cwd=root,env=env,check=True,timeout=90)
+            subprocess.run(["node",str(root/"frontend"/"scripts"/"ui-smoke.mjs")],cwd=root,env=env,check=True,timeout=150)
 
 
 if __name__=="__main__":
