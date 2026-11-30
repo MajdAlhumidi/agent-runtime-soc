@@ -1,0 +1,19 @@
+services:
+  soc:
+    build: .
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      SOC_ADMIN_KEY: ${SOC_ADMIN_KEY:?Set a strong local operator key}
+      SOC_DB_PATH: /app/data/soc.sqlite3
+      SOC_ENABLE_EXTERNAL_LLM: "0"
+      SOC_ENABLE_EXTERNAL_ANALYST: "0"
+    volumes:
+      - soc-data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+volumes:
+  soc-data:

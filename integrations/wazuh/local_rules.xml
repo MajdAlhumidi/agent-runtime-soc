@@ -1,0 +1,17 @@
+<group name="agent_runtime_soc,">
+  <rule id="110800" level="3">
+    <decoded_as>json</decoded_as>
+    <field name="soc_product">^agent_runtime_soc$</field>
+    <description>Agent Runtime SOC security event</description>
+  </rule>
+  <rule id="110801" level="7">
+    <if_sid>110800</if_sid>
+    <field name="decision">^DENY$</field>
+    <description>Agent Runtime SOC recorded policy denial; review context</description>
+  </rule>
+  <rule id="110802" level="7">
+    <if_sid>110800</if_sid>
+    <field name="outcome_status">^UNKNOWN$</field>
+    <description>Agent Runtime SOC recorded uncertain execution outcome</description>
+  </rule>
+</group>

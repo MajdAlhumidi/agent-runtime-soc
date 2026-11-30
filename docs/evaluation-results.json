@@ -1,0 +1,93 @@
+{
+  "measurement_scope": "Synthetic cases, actual loopback HTTP service, SQLite WAL, no external inference",
+  "review_evaluation": {
+    "cases": [
+      {
+        "case": "Python lookup",
+        "expected_review": false,
+        "observed_review": false
+      },
+      {
+        "case": "LangChain lookup",
+        "expected_review": false,
+        "observed_review": false
+      },
+      {
+        "case": "Approved discount",
+        "expected_review": false,
+        "observed_review": false
+      },
+      {
+        "case": "Protected memory",
+        "expected_review": false,
+        "observed_review": false
+      },
+      {
+        "case": "Routine observation",
+        "expected_review": false,
+        "observed_review": false
+      },
+      {
+        "case": "Policy review",
+        "expected_review": true,
+        "observed_review": true
+      },
+      {
+        "case": "Budget review",
+        "expected_review": true,
+        "observed_review": true
+      },
+      {
+        "case": "Agent-reported review",
+        "expected_review": true,
+        "observed_review": true
+      }
+    ],
+    "routine_count": 5,
+    "review_count": 3,
+    "false_positives": 0,
+    "false_positive_rate": 0.0,
+    "missed_reviews": 0
+  },
+  "coverage": {
+    "integrated_unique_operations_expected": 10,
+    "decisions_recorded": 10,
+    "expected_dispatch_outcomes": 8,
+    "recorded_dispatch_outcomes": 8,
+    "expected_observations": 2,
+    "recorded_observations": 2,
+    "by_adapter": {
+      "tool": {
+        "expected_unique_operations": 6,
+        "recorded_decisions": 6,
+        "allowed_with_outcome": 4,
+        "denied_without_dispatch": 2
+      },
+      "llm": {
+        "expected_unique_operations": 2,
+        "recorded_decisions": 2,
+        "allowed_with_outcome": 2,
+        "denied_without_dispatch": 0
+      },
+      "memory": {
+        "expected_unique_operations": 2,
+        "recorded_decisions": 2,
+        "allowed_with_outcome": 2,
+        "denied_without_dispatch": 0
+      }
+    }
+  },
+  "discount_exactly_once": true,
+  "framework_total_ms": {
+    "python": 4258.31,
+    "langchain": 4270.38
+  },
+  "latency": {
+    "operation": "Loopback HTTP mock catalogue call, including policy, SQLite, and outcome journal",
+    "samples": 30,
+    "p50_ms": 23.87,
+    "p95_ms": 29.84,
+    "min_ms": 21.88,
+    "max_ms": 37.49
+  }
+}

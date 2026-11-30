@@ -1,0 +1,196 @@
+from typing import Annotated, Literal
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from .security import canonical_json
+
+
+Identifier = Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")]
+NonNegative = Annotated[int, Field(strict=True, ge=0, le=1_000_000_000)]
+Budget = Annotated[int, Field(strict=True, ge=1, le=1_000_000_000)]
+Kind = Literal["tool", "llm", "memory"]
+DecisionValue = Literal["ALLOW", "DENY", "REQUIRE_APPROVAL"]
+OutcomeValue = Literal["SUCCEEDED", "FAILED", "UNKNOWN"]
+
+
+class Contract(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    schema_version: Literal[1] = 1
+
+
+class PolicyRule(Contract):
+    kind: Kind
+    name: Identifier
+    targets: list[Identifier] = Field(min_length=1, max_length=32)
+    tasks: list[Identifier] = Field(min_length=1, max_length=16)
+    cost_units: Budget = 1
+    require_approval: bool = False
+
+
+class PolicyManifest(Contract):
+    rules: list[PolicyRule] = Field(max_length=64)
+
+    @model_validator(mode="after")
+    def unique_rules(self):
+        keys = [(r.kind, r.name) for r in self.rules]
+        if len(keys) != len(set(keys)):
+            raise ValueError("Each action kind and name must have a single policy rule")
+        return self
+
+
+class AgentCreate(Contract):
+    name: Annotated[str, Field(min_length=1, max_length=80)]
+    framework: Identifier
+    integrations: list[Literal["llm_proxy", "mcp_stdio", "runtime_sdk"]] = Field(default_factory=list, max_length=3)
+    policy: PolicyManifest
+    credential_ttl_seconds: Annotated[int, Field(strict=True, ge=60, le=31_536_000)] = 86400
+
+
+class CredentialCreate(Contract):
+    ttl_seconds: Annotated[int, Field(strict=True, ge=60, le=31_536_000)] = 86400
+
+
+class SessionCreate(Contract):
+    agent_id: Identifier
+    approved_task: Identifier
+    budget_limit: Budget
+    ttl_seconds: Annotated[int, Field(strict=True, ge=60, le=604800)] = 86400
+
+
+class AgentSecurityContext(Contract):
+    agent_id: str
+    session_id: str
+    task_id: str
+    approved_task: str
+    policy_version: int
+    policy_digest: str
+    status: Literal["active", "frozen", "closed"]
+    budget_limit: int
+    budget_used: int
+    integrations: list[str]
+
+
+class ActionRequest(Contract):
+    session_id: Identifier
+    request_id: Identifier
+    kind: Kind
+    name: Identifier
+    target: Identifier
+    arguments: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def bounded_arguments(self):
+        try:
+            encoded = canonical_json(self.arguments)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise ValueError("Invalid action arguments") from exc
+        if len(encoded.encode("utf-8")) > 131072:
+            raise ValueError("Action arguments exceed the size limit")
+        return self
+
+
+class PolicyDecision(Contract):
+    decision_id: str | None = None
+    request_id: str
+    decision: DecisionValue
+    reason_code: str
+    state: str
+    policy_version: int | None = None
+    action_fingerprint: str | None = None
+    approval_id: str | None = None
+    cost_units: int = 0
+    budget_remaining: int | None = None
+    replayed: bool = False
+
+
+class ApprovalRequest(Contract):
+    action_fingerprint: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class SessionStateRequest(Contract):
+    state: Literal["active", "frozen"]
+
+
+class SecurityEvent(Contract):
+    event_id: str
+    occurred_at: float
+    event_type: str
+    source: str
+    actor_type: Literal["agent", "operator", "service", "unauthenticated"]
+    agent_id: str | None = None
+    session_id: str | None = None
+    task_id: str | None = None
+    request_id: str | None = None
+    decision_id: str | None = None
+    policy_version: int | None = None
+    decision: DecisionValue | None = None
+    reason_code: str | None = None
+    details: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class ToolOutcome(Contract):
+    decision_id: str
+    request_id: str
+    status: OutcomeValue
+    reason_code: str
+    duration_ms: NonNegative
+    output_bytes: NonNegative = 0
+    dlp_signal: Literal["NONE_OBSERVED", "REDACTED", "NOT_INSPECTED"] = "NOT_INSPECTED"
+    usage_source: Literal["reported", "estimated", "unavailable"] = "unavailable"
+    input_tokens: NonNegative | None = None
+    output_tokens: NonNegative | None = None
+
+
+class ToolCall(Contract):
+    session_id: Identifier
+    request_id: Identifier
+    name: Identifier
+    arguments: dict[str, JsonValue]
+
+    @model_validator(mode="after")
+    def bounded_arguments(self):
+        try:
+            if len(canonical_json(self.arguments).encode("utf-8")) > 131072:
+                raise ValueError("Tool arguments exceed the size limit")
+        except (TypeError, RecursionError) as exc:
+            raise ValueError("Invalid tool arguments") from exc
+        return self
+
+
+class CatalogueArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sku: Identifier
+
+
+class DiscountArgs(CatalogueArgs):
+    percentage: Annotated[int, Field(strict=True, ge=1, le=30)]
+
+
+class MemoryArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    key: Identifier
+    value: str | None = Field(default=None, max_length=4096)
+
+
+class RuntimeObservation(Contract):
+    session_id: Identifier
+    observation_id: Identifier
+    category: Literal["local_tool", "memory_read", "memory_write", "input_review"]
+    result: Literal["completed", "failed", "review_requested"]
+    byte_count: NonNegative = 0
+
+
+class MemoryReadRequest(Contract):
+    session_id: Identifier
+    request_id: Identifier
+    key: Identifier
+
+
+class MemoryWriteRequest(MemoryReadRequest):
+    value: Annotated[str, Field(max_length=4096)]
+
+
+class AnalystRequest(Contract):
+    external: bool = False
+
+
+class IncidentStatusRequest(Contract):
+    status: Literal["open", "acknowledged", "resolved"]

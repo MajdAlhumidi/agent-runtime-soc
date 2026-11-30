@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+
+const base = process.env.SOC_SMOKE_BASE;
+const admin = process.env.SOC_SMOKE_ADMIN_KEY;
+const agent = process.env.SOC_SMOKE_AGENT_TOKEN;
+const session = process.env.SOC_SMOKE_SESSION;
+const requestId = process.env.SOC_SMOKE_REQUEST;
+const output = process.env.SOC_SMOKE_OUTPUT;
+const browser = await chromium.launch({channel:'chrome',headless:true});
+try {
+  const page = await browser.newPage({viewport:{width:1440,height:900}});
+  const pageErrors=[];
+  page.on('pageerror',()=>pageErrors.push('Browser page error'));
+  await page.goto(base);
+  await page.getByTestId('admin-key').fill(admin);
+  await page.getByRole('button',{name:'Open security console'}).click();
+  await page.getByTestId('nav-overview').waitFor();
+  await page.getByText('Event stream connected',{exact:true}).waitFor();
+  await page.getByText('Browser demo agent',{exact:true}).first().waitFor();
+  await page.screenshot({path:`${output}/overview.png`,fullPage:true});
+  await page.getByTestId('nav-approvals').click();
+  const approval=page.getByTestId('pending-approval').filter({hasText:requestId});
+  await approval.waitFor();
+  assert.match(await approval.innerText(),/SKU-100/);
+  assert.match(await approval.innerText(),/percentage/);
+  await approval.getByTestId('approve-action').click();
+  const trace=page.getByTestId('decision-timeline');
+  await trace.waitFor();
+  assert.equal((await page.getByTestId('execution-count').innerText()).trim(),'0');
+  assert.match(await trace.innerText(),/approval · granted/);
+  const body=JSON.stringify({session_id:session,request_id:requestId,name:'discount_apply',arguments:{sku:'SKU-100',percentage:12}});
+  async function call() {
+    const r=await fetch(`${base}/v1/tools/call`,{method:'POST',headers:{Authorization:`Bearer ${agent}`,'Content-Type':'application/json'},body});
+    assert.equal(r.status,200);return r.json();
+  }
+  const first=await call(); assert.equal(first.outcome.status,'SUCCEEDED');
+  const retry=await call(); assert.equal(retry.decision.replayed,true);assert.deepEqual(retry.outcome,first.outcome);
+  await page.getByRole('button',{name:'Refresh trace'}).click();
+  await page.getByTestId('observed-outcome').waitFor();
+  assert.equal((await page.getByTestId('execution-count').innerText()).trim(),'1');
+  assert.match(await trace.innerText(),/SUCCEEDED/i);
+  assert.match(await trace.innerText(),/approval · consumed/);
+  assert.match(await trace.innerText(),/tool · outcome/);
+  assert.match(await trace.innerText(),new RegExp(requestId));
+  await page.locator('.drawer').evaluate(el=>{el.scrollTop=0;});
+  await page.screenshot({path:`${output}/approved-trace.png`,fullPage:true});
+  await page.getByRole('button',{name:'Close ×'}).click();
+  await page.getByTestId('nav-agents').click();
+  const sessionRow=page.getByRole('row').filter({hasText:'Browser demo agent'}).filter({hasText:'Freeze session'});
+  await sessionRow.getByRole('button',{name:'Freeze session'}).click();
+  const resume=page.getByRole('row').filter({hasText:'Browser demo agent'}).getByRole('button',{name:'Resume session'});
+  await resume.waitFor();await resume.click();
+  await page.getByRole('row').filter({hasText:'Browser demo agent'}).getByRole('button',{name:'Freeze session'}).waitFor();
+  await page.getByTestId('nav-events').click();
+  const liveResponse=await fetch(`${base}/v1/runtime/observe`,{method:'POST',headers:{Authorization:`Bearer ${agent}`,'Content-Type':'application/json'},body:JSON.stringify({session_id:session,observation_id:'browser-live-observation',category:'local_tool',result:'completed',byte_count:8})});
+  assert.equal(liveResponse.status,200);
+  const liveEvent=await liveResponse.json();
+  await page.getByRole('textbox',{name:'Filter events'}).fill(liveEvent.event_id);
+  await page.getByRole('button',{name:'runtime · observation',exact:true}).waitFor();
+  await page.getByTestId('nav-incidents').click();
+  await page.locator('.incident-row').first().click();
+  await page.getByRole('button',{name:'Summarize evidence'}).click();
+  await page.getByText('offline deterministic',{exact:true}).waitFor();
+  assert.equal(pageErrors.length,0);
+  console.log('Chrome smoke passed: login, SSE, exact approval, one execution, trace, freeze/resume, evidence summary.');
+} finally { await browser.close(); }
