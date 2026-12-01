@@ -1,0 +1,48 @@
+import type {OperatorIdentity} from './api';
+
+export type Agent = {
+  agent_id: string; name: string; framework: string; integrations: string[];
+  observed_paths: string[]; status: string; policy_version: number;
+};
+export type Session = {
+  session_id: string; agent_id: string; agent_name: string; task_id: string; approved_task: string;
+  status: string; budget_used: number; budget_limit: number; risk_score: number; confidence: number;
+};
+export type EventRecord = {
+  seq: number; event_id: string; occurred_at: number; event_type: string; source: string;
+  actor_type: string; actor_id?: string | null; agent_id: string | null; session_id: string | null;
+  task_id: string | null; request_id: string | null; decision_id: string | null;
+  decision: string | null; reason_code: string | null; policy_version: number | null;
+  details: Record<string, unknown>;
+};
+export type Pending = {
+  decision_id: string; request_id: string; agent_name: string; session_id: string; name: string;
+  target: string; policy_version: number; active_approval_id: string | null; created_at: number;
+  arguments: Record<string, unknown>; action_fingerprint: string;
+};
+export type Incident = {
+  incident_id: string; agent_name: string | null; session_id: string | null; risk_score: number;
+  confidence: number; status: string; response_policy: string; evidence_count: number; updated_at: number;
+};
+export type Evidence = {seq: number; event: EventRecord; signal: string; contribution: number; confidence: number; explanation: string};
+export type IncidentDetail = Incident & {evidence: Evidence[]};
+export type Decision = {
+  decision_id: string; request_id: string; agent_name?: string; agent_id: string; session_id: string;
+  task_id: string; name: string; kind: string; target: string; decision: string; state: string;
+  reason_code: string; updated_at: number; policy_version: number; cost_units: number;
+  approval_id: string | null; outcome_status?: string | null; arguments: Record<string, unknown>; action_fingerprint: string;
+};
+export type Approval = {approval_id: string; expires_at: number; consumed_at: number | null; approved_by: string};
+export type Outcome = {
+  status: string; reason_code: string; duration_ms: number; output_bytes: number; usage_source: string;
+  input_tokens: number | null; output_tokens: number | null; dlp_signal: string; release_status?: string;
+};
+export type Timeline = {decision: Decision; approvals: Approval[]; outcome: Outcome | null; events: EventRecord[]; confirmed_mock_executions: number | null};
+export type Summary = {source: string; summary: string; uncertainty: string; citations: string[]};
+export type Health = {status: string; mode: string; external_analyst: boolean; release: string};
+export type ConsoleData = {
+  agents: Agent[]; sessions: Session[]; events: EventRecord[]; pending: Pending[];
+  incidents: Incident[]; decisions: Decision[]; health: Health | null; me: OperatorIdentity | null;
+};
+export type Tab = 'Overview' | 'Security Posture' | 'Agents' | 'Governance' | 'Identity' | 'Events' | 'Incidents' | 'Approvals' | 'Decisions';
+export type Drawer = {kind: 'timeline'; value: Timeline} | {kind: 'incident'; value: IncidentDetail} | {kind: 'event'; value: EventRecord};

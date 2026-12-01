@@ -4,6 +4,8 @@ A standalone security operations center for AI agent runtimes. It connects a det
 
 **Release 0.2.0 (V2):** local defensive SOC, for authorized development and synthetic demonstrations. V2 adds an evidence-backed posture view, scoped operator roles, credential rotation, reviewed policy lifecycle, conservative content guards, transactional session containment, local audit verification and verified backups. The default model is a deterministic fixture; the default analyst is an evidence-based deterministic summary. External model inference is explicitly opt-in.
 
+The redesigned operator console groups operations, protection and administration. The overview charts are derived from the loaded journal and decision records; the selected time window is not a full historical aggregate. Search, filtering, pagination and the investigation drawer preserve separate authorization and execution evidence. The UI includes keyboard navigation, responsive mobile layouts, and authenticated sanitized NDJSON export.
+
 ## Architecture
 
 ```mermaid
@@ -48,6 +50,17 @@ Set-Location D:\agent\agent-runtime-soc
 ```
 
 Open **http://127.0.0.1:8765/**. The startup script creates `data/operator.key` if no operator key environment variable is configured. Open that local file in an editor and enter its value in the dashboard login. Keep it private. The key and database are excluded from version control. The service binds to loopback by default. Do not expose this local MVP directly to an untrusted network.
+
+### Publish vetted commits to the existing GitHub repository
+
+On the owner's **normal interactive Windows PowerShell**, configure the official Git Credential Manager sign-in once and push:
+
+```powershell
+Set-Location D:\agent\agent-runtime-soc
+.\scripts\publish.ps1 -Connect
+```
+
+After the successful secure sign-in, subsequent verified, clean commits can be pushed with `.\scripts\publish.ps1`. The script accepts only the established `MajdAlhumidi/agent-runtime-soc` GitHub origin and the `main` branch. It uses GCM with Windows Credential Manager or encrypted DPAPI storage, keeps TLS verification enabled, never stages files or force-pushes, and checks the actual remote main SHA after a successful push. Use `-VerifyOnly` to check the remote without pushing, or `-Check` for a non-network configuration check. An explicit `-Store dpapi` is available when supported by the Windows user profile. In a restricted or non-interactive execution session, Windows credential access may be unavailable; do not replace secure storage with a plaintext token or disable TLS. The owner's normal Windows session must complete authentication if the managed session cannot access it. Never share a token or password in chat.
 
 **Upgrading from V1:** stop any old process writing to this database and retain a verified SQLite backup before starting V2. The additive migration creates new tables and baselines existing audit records without rewriting their payloads. The baseline is not retroactive proof of their authenticity. Do not run old and new writers against the same database or downgrade the writer after migration.
 

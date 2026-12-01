@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
+import { readFile } from 'node:fs/promises';
 
 const base = process.env.SOC_SMOKE_BASE;
 const admin = process.env.SOC_SMOKE_ADMIN_KEY;
@@ -7,17 +8,37 @@ const agent = process.env.SOC_SMOKE_AGENT_TOKEN;
 const session = process.env.SOC_SMOKE_SESSION;
 const requestId = process.env.SOC_SMOKE_REQUEST;
 const output = process.env.SOC_SMOKE_OUTPUT;
-const browser = await chromium.launch({channel:'chrome',headless:true});
+// This is a local-only integration test. Reject any non-loopback service
+// origin, suppress browser background networking, and block off-origin page
+// requests. The unroutable local proxy is a second guard for background traffic.
+assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(base),'The smoke service must be a loopback origin');
+const browser = await chromium.launch({channel:'chrome',headless:true,proxy:{server:'http://127.0.0.1:9',bypass:'127.0.0.1,localhost'},args:[
+  '--disable-background-networking','--disable-component-update','--disable-sync','--disable-domain-reliability','--metrics-recording-only','--no-pings','--no-first-run','--disable-default-apps',
+  '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1','--disable-features=MediaRouter,OptimizationHints,AutofillServerCommunication,Translate,NetworkTimeServiceQuerying',
+]});
+async function localPage(options) {
+  const page=await browser.newPage({...options,serviceWorkers:'block'});
+  await page.context().route('**/*',route=>new URL(route.request().url()).origin===base?route.continue():route.abort('blockedbyclient'));
+  return page;
+}
 try {
-  const page = await browser.newPage({viewport:{width:1440,height:900}});
+  const page = await localPage({viewport:{width:1440,height:900}});
   const pageErrors=[];
   page.on('pageerror',()=>pageErrors.push('Browser page error'));
   await page.goto(base);
+  await page.screenshot({path:`${output}/login-redesign.png`});
   await page.getByTestId('admin-key').fill(admin);
+  assert.equal(await page.getByTestId('admin-key').getAttribute('type'),'password');
   await page.getByRole('button',{name:'Open security console'}).click();
   await page.getByTestId('nav-overview').waitFor();
   await page.getByText('Event stream connected',{exact:true}).waitFor();
   await page.getByText('Browser demo agent',{exact:true}).first().waitFor();
+  await page.getByTestId('activity-chart').waitFor();
+  await page.getByTestId('decision-distribution').waitFor();
+  for (const range of ['24h','7d','Recent']) {
+    const button=page.getByRole('group',{name:'Activity chart time range'}).getByRole('button',{name:range,exact:true});
+    await button.click(); assert.equal(await button.getAttribute('aria-pressed'),'true');
+  }
   await page.screenshot({path:`${output}/overview.png`,fullPage:true});
   await page.getByTestId('nav-approvals').click();
   const approval=page.getByTestId('pending-approval').filter({hasText:requestId});
@@ -45,7 +66,7 @@ try {
   assert.match(await trace.innerText(),new RegExp(requestId));
   await page.locator('.drawer').evaluate(el=>{el.scrollTop=0;});
   await page.screenshot({path:`${output}/approved-trace.png`,fullPage:true});
-  await page.getByRole('button',{name:'Close ×'}).click();
+  await page.getByRole('button',{name:'Close details'}).click();
   await page.getByTestId('nav-agents').click();
   const sessionRow=page.getByRole('row').filter({hasText:'Browser demo agent'}).filter({hasText:'Freeze session'});
   await sessionRow.getByRole('button',{name:'Freeze session'}).click();
@@ -62,7 +83,7 @@ try {
   await page.locator('.incident-row').first().click();
   await page.getByRole('button',{name:'Summarize evidence'}).click();
   await page.getByText('offline deterministic',{exact:true}).waitFor();
-  await page.getByRole('button',{name:'Close ×'}).click();
+  await page.getByRole('button',{name:'Close details'}).click();
   await page.getByTestId('nav-security-posture').click();
   await page.getByTestId('posture-view').waitFor();
   assert.equal(await page.getByTestId('posture-control').count(),7);
@@ -74,7 +95,7 @@ try {
   await page.screenshot({path:`${output}/security-posture-preview.png`});
   await page.locator('.evidence-link').first().click();
   await page.getByRole('dialog',{name:'Evidence details'}).waitFor();
-  await page.getByRole('button',{name:'Close ×'}).click();
+  await page.getByRole('button',{name:'Close details'}).click();
 
   await page.getByTestId('nav-governance').click();
   await page.getByTestId('policy-editor').waitFor();
@@ -87,9 +108,14 @@ try {
   await change.getByText('Rule changes (1)',{exact:true}).waitFor();
   assert.match(await change.innerText(),/memory write/i);
   await page.getByTestId('nav-identity').click();
+  await page.getByTestId('identity-view').waitFor();
   await page.getByLabel('Operator label').fill('browser-analyst');
   await page.getByLabel('Operator role').selectOption('analyst');
+  assert.equal(await page.getByLabel('Operator label').inputValue(),'browser-analyst');
+  assert.ok(await page.locator('form').evaluate(form=>form.checkValidity()),'Scoped operator form is invalid');
+  const issuedResponse=page.waitForResponse(response=>response.url()===`${base}/admin/operators`&&response.request().method()==='POST');
   await page.getByTestId('issue-operator').click();
+  assert.equal((await issuedResponse).status(),201,'Operator issuance did not succeed');
   await page.getByTestId('issued-credential').waitFor();
   const analystKey=await page.getByLabel('New credential',{exact:true}).inputValue();
   assert.ok(analystKey.startsWith('opk_'));
@@ -98,7 +124,7 @@ try {
   await page.evaluate(()=>window.scrollTo(0,0));
   await page.screenshot({path:`${output}/identity-v2.png`,fullPage:true});
 
-  const reviewer=await browser.newPage({viewport:{width:1280,height:850}});
+  const reviewer=await localPage({viewport:{width:1280,height:850}});
   reviewer.on('pageerror',()=>pageErrors.push('Reviewer page error'));
   await reviewer.goto(base);
   await reviewer.getByTestId('admin-key').fill(analystKey);
@@ -135,6 +161,94 @@ try {
   assert.equal(remaining.status,'active');
   const contained=await (await fetch(`${base}/v1/context/${limited}`,{headers:{Authorization:`Bearer ${agent}`}})).json();
   assert.equal(contained.status,'frozen');
+
+  // The visual redesign is exercised with additional authorized synthetic demo
+  // traffic, never with the user's database or actual customer records.
+  const adminHeaders={Authorization:`Bearer ${admin}`,'Content-Type':'application/json'};
+  async function get(path,headers=adminHeaders){const response=await fetch(`${base}${path}`,{headers});assert.equal(response.status,200);return response.json();}
+  async function send(path,body,headers=adminHeaders,expected=200){const response=await fetch(`${base}${path}`,{method:'POST',headers,body:JSON.stringify(body)});assert.equal(response.status,expected);return response.json();}
+  const policyHistory=await get(`/admin/agents/${agentContext.agent_id}/policies`);
+  const manifest=policyHistory.versions.find(v=>v.version===policyHistory.active_version).policy;
+  for (const [name,framework] of [['Sales assistant · Demo','langchain'],['Support agent · Demo','python'],['Inventory agent · Demo','python']]) {
+    const created=await send('/admin/agents',{name,framework,integrations:['mcp_stdio','llm_proxy','runtime_sdk'],policy:manifest},adminHeaders,201);
+    const ctx=await send('/admin/sessions',{agent_id:created.agent_id,approved_task:'sales',budget_limit:100},adminHeaders,201);
+    const headers={Authorization:`Bearer ${created.agent_token}`,'Content-Type':'application/json'};
+    for(let n=0;n<4;n++){const value=await send('/v1/tools/call',{session_id:ctx.session_id,request_id:`design-lookup-${n}`,name:'catalog_lookup',arguments:{sku:'SKU-100'}},headers);assert.equal(value.outcome.status,'SUCCEEDED');}
+    const review=await send('/v1/tools/call',{session_id:ctx.session_id,request_id:'design-review',name:'discount_apply',arguments:{sku:'SKU-100',percentage:5}},headers);
+    assert.equal(review.decision.decision,'REQUIRE_APPROVAL');
+    await send('/v1/runtime/observe',{session_id:ctx.session_id,observation_id:'design-observation',category:'input_review',result:'review_requested',byte_count:8},headers);
+  }
+  await page.getByTestId('nav-overview').click();
+  await page.getByText('Inventory agent · Demo',{exact:true}).first().waitFor();
+  await page.evaluate(()=>window.scrollTo(0,0));
+  const events=await get('/admin/events?limit=250'),decisions=await get('/admin/decisions');
+  await page.getByTestId('activity-chart').getByRole('img',{name:new RegExp(`^${events.length} loaded events:`)}).waitFor();
+  await page.getByTestId('decision-distribution').getByRole('img',{name:new RegExp(`^${decisions.length} loaded decisions,`)}).waitFor();
+  await page.getByText('Failed to fetch',{exact:true}).waitFor({state:'hidden'});
+  await page.screenshot({path:`${output}/overview-redesign.png`});
+  await page.screenshot({path:`${output}/overview-redesign-full.png`,fullPage:true});
+
+  await page.getByTestId('nav-events').click();
+  await page.getByRole('button',{name:'Next page'}).click();
+  await page.getByText(/Page 2 \/ /).waitFor();
+  await page.getByLabel('Event type',{exact:true}).selectOption('tool.outcome');
+  assert.equal(await page.getByLabel('Event type',{exact:true}).inputValue(),'tool.outcome');
+  await page.getByRole('button',{name:'Clear filters',exact:true}).click();
+  await page.getByRole('textbox',{name:'Filter events'}).fill(liveEvent.event_id);
+  const row=page.getByRole('row').filter({hasText:'runtime · observation'});
+  await row.waitFor();
+  const eventButton=row.getByRole('button',{name:'runtime · observation',exact:true});
+  await eventButton.click();await page.getByRole('dialog',{name:'Evidence details'}).waitFor();
+  await page.keyboard.press('Shift+Tab');
+  assert.ok(await page.evaluate(()=>document.querySelector('[role="dialog"]')?.contains(document.activeElement)));
+  await page.keyboard.press('Escape');await page.getByRole('dialog',{name:'Evidence details'}).waitFor({state:'hidden'});
+  await page.waitForFunction(()=>document.activeElement?.textContent?.trim()==='runtime · observation');
+  await page.getByRole('button',{name:'Clear filter events',exact:true}).click();
+  const downloadPromise=page.waitForEvent('download');
+  await page.getByRole('button',{name:'Export NDJSON',exact:true}).click();
+  const downloaded=await downloadPromise;
+  assert.equal(downloaded.suggestedFilename(),'agent-soc-events.ndjson');
+  const exported=await readFile(await downloaded.path(),'utf8');
+  assert.ok(exported.trim().split('\n').map(line=>JSON.parse(line)).length>0);
+  assert.ok(!exported.includes(admin)&&!exported.includes(agent)&&!exported.includes(analystKey));
+  await page.evaluate(()=>window.scrollTo(0,0));
+  await page.screenshot({path:`${output}/events-redesign.png`});
+
+  await page.getByTestId('nav-decisions').click();
+  await page.getByLabel('Authorization decision').selectOption('DENY');
+  assert.ok(await page.locator('.decision-table tbody tr').count()>0);
+  await page.getByLabel('Execution outcome').selectOption('none');
+  await page.locator('.decision-table tbody tr').first().waitFor();
+  await page.getByTestId('nav-approvals').click();
+  await page.getByRole('group',{name:'Approval queue filter'}).getByRole('button',{name:'Awaiting review',exact:true}).click();
+  assert.equal(await page.getByTestId('pending-approval').count(),3);
+
+  // Mobile navigation and all nine views must remain within the viewport.
+  const mobile=await localPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
+  mobile.on('pageerror',()=>pageErrors.push('Mobile page error'));
+  await mobile.goto(base);await mobile.getByTestId('admin-key').fill(admin);await mobile.getByRole('button',{name:'Open security console'}).click();
+  await mobile.getByTestId('activity-chart').waitFor();
+  async function fits(){assert.ok(await mobile.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),'Mobile page overflow');}
+  await fits();await mobile.screenshot({path:`${output}/mobile-redesign.png`});
+  for(const tab of ['events','incidents','decisions','agents','security-posture','approvals','governance','identity','overview']) {
+    await mobile.getByRole('button',{name:'Open navigation',exact:true}).click();await mobile.getByTestId(`nav-${tab}`).click();
+    if(tab==='security-posture')await mobile.getByTestId('posture-view').waitFor();
+    if(tab==='governance')await mobile.getByTestId('governance-view').waitFor();
+    if(tab==='identity')await mobile.getByTestId('identity-view').waitFor();
+    await mobile.waitForTimeout(200);await fits();
+  }
+  await mobile.close();
+
+  // A viewer has read access but the redesigned action controls must remain disabled.
+  const viewer=await send('/admin/operators',{label:'design-viewer',role:'viewer'},adminHeaders,201);
+  const viewerPage=await localPage({viewport:{width:1280,height:800}});
+  viewerPage.on('pageerror',()=>pageErrors.push('Viewer page error'));
+  await viewerPage.goto(base);await viewerPage.getByTestId('admin-key').fill(viewer.operator_token);await viewerPage.getByRole('button',{name:'Open security console'}).click();
+  await viewerPage.getByTestId('nav-approvals').click();await viewerPage.getByTestId('pending-approval').first().waitFor();
+  assert.equal(await viewerPage.getByTestId('approve-action').first().isDisabled(),true);
+  await viewerPage.getByTestId('nav-agents').click();await viewerPage.getByRole('button',{name:'Freeze session',exact:true}).first().waitFor();
+  assert.equal(await viewerPage.getByRole('button',{name:'Freeze session',exact:true}).first().isDisabled(),true);
+  await viewerPage.close();
   assert.equal(pageErrors.length,0);
-  console.log('Chrome smoke passed: login, SSE, exact approval and outcome, session response, evidence analyst, seven pillars, journal verification, local RBAC, independent policy review and scoped automatic containment.');
+  console.log('Chrome smoke passed: existing end-to-end controls, real-data charts, filters, pagination, NDJSON download, keyboard drawer, nine mobile views, scoped viewer actions.');
 } finally { await browser.close(); }
