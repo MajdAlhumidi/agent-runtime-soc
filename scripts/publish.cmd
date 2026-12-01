@@ -1,13 +1,24 @@
 @echo off
 setlocal
-rem Set Microsoft telemetry preferences before the child PowerShell starts.
-rem Keep these settings local to this publishing process and its children.
+rem Use the project's existing Python and ordinary Git CLI, not PowerShell.
+rem Keep telemetry preferences local to this process and its children.
 set "POWERSHELL_TELEMETRY_OPTOUT=1"
 set "DOTNET_CLI_TELEMETRY_OPTOUT=1"
-where.exe /q pwsh.exe
-if not errorlevel 1 (
-    pwsh.exe -NoLogo -NoProfile -File "%~dp0publish.ps1" %*
-) else (
-    "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -File "%~dp0publish.ps1" %*
+if exist "%~dp0..\.venv\Scripts\python.exe" goto project_python
+where.exe /q py.exe
+if not errorlevel 1 goto launcher_python
+where.exe /q python.exe
+if errorlevel 1 (
+    echo Python 3 is required. Install it using the project's setup instructions.
+    exit /b 1
 )
+python.exe -I "%~dp0publish.py" %*
+exit /b %ERRORLEVEL%
+
+:project_python
+"%~dp0..\.venv\Scripts\python.exe" -I "%~dp0publish.py" %*
+exit /b %ERRORLEVEL%
+
+:launcher_python
+py.exe -3 -I "%~dp0publish.py" %*
 exit /b %ERRORLEVEL%
