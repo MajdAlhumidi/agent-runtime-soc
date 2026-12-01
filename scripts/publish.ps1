@@ -61,13 +61,14 @@ try {
     if (-not $VerifyOnly -and $workingChanges) { throw 'Commit and review all intended changes first. This script never stages files.' }
 
     function Get-GitOptions([string]$Selected, [bool]$Interactive = $false) {
-        $env:GCM_CREDENTIAL_STORE = $Selected
+        $env:GCM_CREDENTIAL_STORE = if ($Selected) { $Selected } else { $null }
         $env:GCM_DPAPI_STORE_PATH = if ($Selected -eq 'dpapi') { $dpapiPath } else { $null }
         $env:GCM_INTERACTIVE = if ($Interactive) { 'Always' } else { 'Never' }
         $env:GIT_TERMINAL_PROMPT = '0'
         $env:GIT_SSL_NO_VERIFY = $null
-        $options = @('-c','credential.helper=','-c','credential.helper=manager','-c',"credential.credentialStore=$Selected",
-            '-c',"credential.interactive=$($env:GCM_INTERACTIVE)",'-c','http.sslVerify=true','-c','http.https://github.com.sslVerify=true','-c',"credential.https://github.com.username=$owner")
+        $options = @('-c','credential.helper=','-c',"credential.interactive=$($env:GCM_INTERACTIVE)",
+            '-c','http.sslVerify=true','-c','http.https://github.com.sslVerify=true','-c',"credential.https://github.com.username=$owner")
+        if ($Selected) { $options += @('-c','credential.helper=manager','-c',"credential.credentialStore=$Selected") }
         if ($Selected -eq 'dpapi') { $options += @('-c',"credential.dpapiStorePath=$dpapiPath") }
         return $options
     }
@@ -82,27 +83,63 @@ try {
         return $null
     }
 
-    $candidates = if ($Store -ne 'Auto') { @($Store) } else { @(@($configured,'wincredman','dpapi') | Where-Object { $_ -in @('wincredman','dpapi') } | Select-Object -Unique) }
-    $selected = $null
-    $remoteHead = $null
-    foreach ($candidate in $candidates) {
-        $remoteHead = Read-RemoteMain $candidate
-        if ($remoteHead) { $selected = $candidate; break }
+    function Get-StoreStatus([string]$Selected) {
+        # Enumerate account names only. Never use `git credential fill`, which
+        # would expose the stored secret to the script or its output.
+        $options = @(Get-GitOptions $Selected)
+        $accounts = @(& git @options credential-manager github list 2>$null)
+        if ($LASTEXITCODE -ne 0) { return 'Unavailable' }
+        $ownerPattern = '(?i)(?<![a-z0-9-])' + [regex]::Escape($owner) + '(?![a-z0-9-])'
+        if ($accounts -match $ownerPattern) { return 'AccountPresent' }
+        return 'Accessible'
     }
 
-    if (-not $selected -and $Connect) {
-        $selected = if ($Store -eq 'Auto') { 'wincredman' } else { $Store }
+    $candidates = if ($Store -ne 'Auto') { @($Store) } else { @(@($configured,'wincredman','dpapi') | Where-Object { $_ -in @('wincredman','dpapi') } | Select-Object -Unique) }
+    if ($VerifyOnly -and $Connect) { throw 'Use -VerifyOnly or -Connect separately.' }
+    if ($VerifyOnly) {
+        $remoteHead = Read-RemoteMain ''
+        if (-not $remoteHead) {
+            foreach ($candidate in $candidates) {
+                if ((Get-StoreStatus $candidate) -eq 'AccountPresent') {
+                    $remoteHead = Read-RemoteMain $candidate
+                    if ($remoteHead) { break }
+                }
+            }
+        }
+        if (-not $remoteHead) { throw 'Unable to read the expected remote main branch.' }
+        Write-Host 'Remote read succeeded. This does not establish write authorization.'
+        Write-Host "Local main : $head"
+        Write-Host "Remote main: $remoteHead"
+        Write-Host "Match: $($head -eq $remoteHead)"
+        return
+    }
+
+    $selected = $null
+    $accessible = $null
+    foreach ($candidate in $candidates) {
+        $status = Get-StoreStatus $candidate
+        if ($status -ne 'Unavailable' -and -not $accessible) { $accessible = $candidate }
+        if ($status -eq 'AccountPresent') { $selected = $candidate; break }
+    }
+
+    if (-not $accessible) { throw 'No supported protected credential store is accessible in this Windows session. Reconnect from the normal interactive Windows user session; no push was attempted.' }
+    if ($Connect) {
+        if (-not $selected) { $selected = $accessible }
         Write-Host 'Complete the official GitHub sign-in in your browser. Never paste a token into this script or chat.'
         $options = @(Get-GitOptions $selected $true)
-        & git @options credential-manager github login --browser --username $owner
+        & git @options credential-manager github login --browser --username $owner --force
         if ($LASTEXITCODE -ne 0) { throw 'GitHub sign-in or protected credential storage failed. Run in your normal interactive Windows session.' }
-        $remoteHead = Read-RemoteMain $selected
-        if (-not $remoteHead) { throw 'GitHub repository verification failed after sign-in. Check repository access and network connectivity.' }
+        if ((Get-StoreStatus $selected) -ne 'AccountPresent') { throw 'The expected account could not be verified in the protected credential store after sign-in.' }
     }
-    if (-not $selected) { throw 'No usable saved GitHub credential in this session. Run .\scripts\publish.ps1 -Connect in your normal Windows PowerShell to sign in securely.' }
+    if (-not $selected) { throw 'No saved account for this repository owner was found. Run .\scripts\publish.cmd -Connect in the normal interactive Windows session.' }
+    Write-Host "Found the expected account in $selected. Write authorization will be verified by the push."
+    $options = @(Get-GitOptions $selected)
+    & git @options push origin main
+    if ($LASTEXITCODE -ne 0) { throw 'Push failed. Local commits are preserved; no force-push or history rewrite was attempted.' }
+    $remoteHead = Read-RemoteMain $selected
+    if ($remoteHead -ne $head) { throw 'Remote main does not match the local commit; verification is incomplete.' }
 
-    # Save only non-secret repository settings, and only after authentication
-    # has been demonstrated by an actual GitHub read.
+    # Save only non-secret repository settings after the push and SHA check.
     & git config --local credential.credentialStore $selected
     if ($LASTEXITCODE -ne 0) { throw 'Could not persist the repository credential-store setting.' }
     if ($selected -eq 'dpapi') {
@@ -115,15 +152,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not persist TLS verification.' }
     & git config --local http.https://github.com.sslVerify true
     if ($LASTEXITCODE -ne 0) { throw 'Could not persist GitHub TLS verification.' }
-    Write-Host "Authenticated GitHub repository using $selected."
-
-    if (-not $VerifyOnly) {
-        $options = @(Get-GitOptions $selected)
-        & git @options push origin main
-        if ($LASTEXITCODE -ne 0) { throw 'Push failed. Local commits are preserved; no force-push or history rewrite was attempted.' }
-        $remoteHead = Read-RemoteMain $selected
-        if ($remoteHead -ne $head) { throw 'Remote main does not match the local commit; verification is incomplete.' }
-    }
+    Write-Host "Published and verified GitHub main using $selected."
     Write-Host "Local main : $head"
     Write-Host "Remote main: $remoteHead"
     Write-Host "Match: $($head -eq $remoteHead)"
