@@ -53,14 +53,14 @@ Open **http://127.0.0.1:8765/**. The startup script creates `data/operator.key` 
 
 ### Publish vetted commits to the existing GitHub repository
 
-On the owner's **normal interactive Windows PowerShell**, configure the official Git Credential Manager sign-in once and push:
+On the owner's **normal interactive Windows session**, use the publishing launcher to configure the official Git Credential Manager sign-in once and push. The launcher prefers PowerShell 7 when available on PATH, otherwise uses Windows PowerShell. It respects the configured script execution policy and sets Microsoft's documented PowerShell and .NET CLI telemetry opt-outs before starting its child shell, without changing system-wide preferences:
 
 ```powershell
 Set-Location D:\agent\agent-runtime-soc
-.\scripts\publish.ps1 -Connect
+.\scripts\publish.cmd -Connect
 ```
 
-After the successful secure sign-in, subsequent verified, clean commits can be pushed with `.\scripts\publish.ps1`. The script accepts only the established `MajdAlhumidi/agent-runtime-soc` GitHub origin and the `main` branch. It uses GCM with Windows Credential Manager or encrypted DPAPI storage, keeps TLS verification enabled, never stages files or force-pushes, and checks the actual remote main SHA after a successful push. Use `-VerifyOnly` to check the remote without pushing, or `-Check` for a non-network configuration check. An explicit `-Store dpapi` is available when supported by the Windows user profile. In a restricted or non-interactive execution session, Windows credential access may be unavailable; do not replace secure storage with a plaintext token or disable TLS. The owner's normal Windows session must complete authentication if the managed session cannot access it. Never share a token or password in chat.
+After the successful secure sign-in, subsequent verified, clean commits can be pushed with `.\scripts\publish.cmd`. The launcher invokes `publish.ps1`, which accepts only the established `MajdAlhumidi/agent-runtime-soc` GitHub origin and the `main` branch. It uses GCM with Windows Credential Manager or encrypted DPAPI storage, keeps TLS verification enabled, never stages files or force-pushes, and checks the actual remote main SHA after a successful push. Use `-VerifyOnly` to check the remote without pushing, or `-Check` for a non-network configuration check. An explicit `-Store dpapi` is available when supported by the Windows user profile. In a restricted or non-interactive execution session, Windows credential access may be unavailable; do not replace secure storage with a plaintext token or disable TLS. The owner's normal Windows session must complete authentication if the managed session cannot access it. Telemetry opt-outs apply to the child process and supported components only: they cannot change an already-running parent application's telemetry or override network security policy. Never share a token or password in chat.
 
 **Upgrading from V1:** stop any old process writing to this database and retain a verified SQLite backup before starting V2. The additive migration creates new tables and baselines existing audit records without rewriting their payloads. The baseline is not retroactive proof of their authenticity. Do not run old and new writers against the same database or downgrade the writer after migration.
 
