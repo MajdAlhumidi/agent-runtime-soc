@@ -37,12 +37,23 @@ async function localPage(options) {
   await page.context().route('**/*',route=>new URL(route.request().url()).origin===base?route.continue():route.abort('blockedbyclient'));
   return page;
 }
+async function captureScreenshot(page, options) {
+  try {
+    await page.screenshot(options);
+  } catch (error) {
+    // A first capture can fail before the browser compositor is ready.
+    if (!(error instanceof Error) || !error.message.includes('Protocol error (Page.captureScreenshot): Unable to capture screenshot')) {
+      throw error;
+    }
+    await page.screenshot(options);
+  }
+}
 try {
   const page = await localPage({viewport:{width:1440,height:900}});
   const pageErrors=[];
   page.on('pageerror',()=>pageErrors.push('Browser page error'));
   await page.goto(base);
-  await page.screenshot({path:`${output}/login-redesign.png`});
+  await captureScreenshot(page, {path:`${output}/login-redesign.png`});
   await page.getByTestId('admin-key').fill(admin);
   assert.equal(await page.getByTestId('admin-key').getAttribute('type'),'password');
   await page.getByRole('button',{name:'Open security console'}).click();
@@ -62,7 +73,7 @@ try {
     assert.equal(await page.getByTestId('activity-policy-count').textContent(), '1');
     await page.getByTestId('decision-distribution').getByRole('img',{name:'1 loaded decisions, 0 allowed, 0 denied, 1 require approval'}).waitFor();
   }
-  await page.screenshot({path:`${output}/overview.png`,fullPage:true});
+  await captureScreenshot(page, {path:`${output}/overview.png`,fullPage:true});
   await page.getByTestId('nav-approvals').click();
   const approval=page.getByTestId('pending-approval').filter({hasText:requestId});
   await approval.waitFor();
@@ -88,7 +99,7 @@ try {
   assert.match(await trace.innerText(),/tool · outcome/);
   assert.match(await trace.innerText(),new RegExp(requestId));
   await page.locator('.drawer').evaluate(el=>{el.scrollTop=0;});
-  await page.screenshot({path:`${output}/approved-trace.png`,fullPage:true});
+  await captureScreenshot(page, {path:`${output}/approved-trace.png`,fullPage:true});
   await page.getByRole('button',{name:'Close details'}).click();
   await page.getByTestId('nav-overview').click();
   await page.getByTestId('decision-distribution').getByRole('img',{name:'1 loaded decisions, 1 allowed, 0 denied, 0 require approval'}).waitFor();
@@ -117,8 +128,8 @@ try {
   await page.getByTestId('journal-verification').waitFor();
   assert.match(await page.getByTestId('journal-verification').innerText(),/verified/i);
   await page.evaluate(()=>window.scrollTo(0,0));
-  await page.screenshot({path:`${output}/security-posture-v2.png`,fullPage:true});
-  await page.screenshot({path:`${output}/security-posture-preview.png`});
+  await captureScreenshot(page, {path:`${output}/security-posture-v2.png`,fullPage:true});
+  await captureScreenshot(page, {path:`${output}/security-posture-preview.png`});
   await page.locator('.evidence-link').first().click();
   await page.getByRole('dialog',{name:'Evidence details'}).waitFor();
   await page.getByRole('button',{name:'Close details'}).click();
@@ -173,7 +184,7 @@ try {
   assert.equal(await issuerPage.getByTestId('nav-overview').count(), 0);
   await issuerPage.close();
   await page.evaluate(()=>window.scrollTo(0,0));
-  await page.screenshot({path:`${output}/identity-v2.png`,fullPage:true});
+  await captureScreenshot(page, {path:`${output}/identity-v2.png`,fullPage:true});
 
   const reviewer=await localPage({viewport:{width:1280,height:850}});
   reviewer.on('pageerror',()=>pageErrors.push('Reviewer page error'));
@@ -194,7 +205,7 @@ try {
   await page.getByRole('button',{name:'Activate reviewed policy'}).click();
   await page.getByRole('heading',{name:'Version 2',exact:true}).waitFor();
   await page.evaluate(()=>window.scrollTo(0,0));
-  await page.screenshot({path:`${output}/governance-v2.png`,fullPage:true});
+  await captureScreenshot(page, {path:`${output}/governance-v2.png`,fullPage:true});
 
   await page.getByTestId('nav-security-posture').click();
   await page.getByRole('button',{name:'Enable budget freeze'}).waitFor();
@@ -266,8 +277,8 @@ try {
   await page.getByTestId('activity-chart').getByRole('img',{name:new RegExp(`^${events.length} loaded events:`)}).waitFor();
   await page.getByTestId('decision-distribution').getByRole('img',{name:new RegExp(`^${decisions.length} loaded decisions,`)}).waitFor();
   await page.getByText('Failed to fetch',{exact:true}).waitFor({state:'hidden'});
-  await page.screenshot({path:`${output}/overview-redesign.png`});
-  await page.screenshot({path:`${output}/overview-redesign-full.png`,fullPage:true});
+  await captureScreenshot(page, {path:`${output}/overview-redesign.png`});
+  await captureScreenshot(page, {path:`${output}/overview-redesign-full.png`,fullPage:true});
 
   await page.getByTestId('nav-events').click();
   await page.getByRole('button',{name:'Next page'}).click();
@@ -293,7 +304,7 @@ try {
   assert.ok(exported.trim().split('\n').map(line=>JSON.parse(line)).length>0);
   assert.ok(!exported.includes(admin)&&!exported.includes(agent)&&!exported.includes(analystKey)&&!exported.includes(issuerKey));
   await page.evaluate(()=>window.scrollTo(0,0));
-  await page.screenshot({path:`${output}/events-redesign.png`});
+  await captureScreenshot(page, {path:`${output}/events-redesign.png`});
 
   await page.getByTestId('nav-decisions').click();
   await page.getByLabel('Authorization decision').selectOption('DENY');
@@ -310,7 +321,7 @@ try {
   await mobile.goto(base);await mobile.getByTestId('admin-key').fill(admin);await mobile.getByRole('button',{name:'Open security console'}).click();
   await mobile.getByTestId('activity-chart').waitFor();
   async function fits(){assert.ok(await mobile.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),'Mobile page overflow');}
-  await fits();await mobile.screenshot({path:`${output}/mobile-redesign.png`});
+  await fits();await captureScreenshot(mobile, {path:`${output}/mobile-redesign.png`});
   for(const tab of ['events','incidents','decisions','agents','security-posture','approvals','governance','identity','overview']) {
     await mobile.getByRole('button',{name:'Open navigation',exact:true}).click();await mobile.getByTestId(`nav-${tab}`).click();
     if(tab==='security-posture')await mobile.getByTestId('posture-view').waitFor();
