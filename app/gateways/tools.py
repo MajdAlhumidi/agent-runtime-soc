@@ -4,6 +4,7 @@ from ..schemas import ActionRequest, ToolCall, ToolOutcome, Identifier
 from ..security import canonical_json
 from ..actions import TOOL_MODELS
 from pydantic import TypeAdapter, ValidationError
+from ..storage.statements import Statement
 
 
 class ToolGateway:
@@ -26,7 +27,7 @@ class ToolGateway:
             return response
         start = time.monotonic()
         try:
-            with self.core.db.write() as c:
+            with self.core.db.write_store() as c:
                 row, active = self.core._claimed_row(c, principal, decision.decision_id)
                 result = None
                 if not active:
@@ -46,7 +47,7 @@ class ToolGateway:
         except TimeoutError:
             # A timeout is not evidence of a successful or failed external action.
             # The local synthetic transaction was rolled back; no automatic redispatch occurs.
-            with self.core.db.write() as c:
+            with self.core.db.write_store() as c:
                 row, _ = self.core._claimed_row(c, principal, decision.decision_id)
                 outcome = ToolOutcome(decision_id=row["decision_id"], request_id=row["request_id"], status="UNKNOWN",
                     reason_code="TOOL_TIMEOUT", duration_ms=int((time.monotonic()-start)*1000))
@@ -56,15 +57,15 @@ class ToolGateway:
 
     @staticmethod
     def _perform(c, row, args):
-        item = c.execute("SELECT * FROM mock_catalog WHERE sku=?", (args["sku"],)).fetchone()
+        item = c.run(Statement.CATALOG_ITEM, (args["sku"],)).fetchone()
         if item is None:
             return None
         if row["name"] == "discount_apply":
-            c.execute("UPDATE mock_catalog SET discount_percentage=? WHERE sku=?", (args["percentage"], args["sku"]))
+            c.run(Statement.SET_CATALOG_DISCOUNT, (args["percentage"], args["sku"]))
         elif row["name"] != "catalog_lookup":
             raise SocError("TOOL_NOT_REGISTERED", 403)
-        c.execute("INSERT INTO mock_tool_runs(decision_id,name,completed_at) VALUES(?,?,?)",
+        c.run(Statement.INSERT_TOOL_RUN,
                   (row["decision_id"], row["name"], time.time()))
-        item = c.execute("SELECT * FROM mock_catalog WHERE sku=?", (args["sku"],)).fetchone()
+        item = c.run(Statement.CATALOG_ITEM, (args["sku"],)).fetchone()
         return {"sku": item["sku"], "title": item["title"], "price_cents": item["price_cents"],
                 "discount_percentage": item["discount_percentage"], "synthetic": True}

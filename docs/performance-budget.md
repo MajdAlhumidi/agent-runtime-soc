@@ -17,7 +17,7 @@ Phase 0 measurement on 2026-12-02. The audited runtime commit is `fe134f0eb61473
 
 The conservative starting reference is the higher measured p95, **50.563 ms**. The local mock-catalogue numbers in [evaluation-results.json](evaluation-results.json) use a different endpoint and timing boundary. Preserve them as their own series.
 
-## Proposed gates
+## CI gates
 
 | Gate | Threshold and procedure | Owner and timing |
 | --- | --- | --- |
@@ -27,103 +27,36 @@ The conservative starting reference is the higher measured p95, **50.563 ms**. T
 
 The Windows measurements support the initial numeric targets. The Linux runner, Docker storage and restore and the gates themselves require verification in their approved sub-phases. Treat the targets as a local engineering budget until Linux calibration and representative concurrent load are documented. Maintain separate metrics for provider latency, lock contention under load and the end-to-end user experience. CI uses mock inference and fixture credentials.
 
-## Reproduce the Phase 0 measurement
+## Run the benchmark
 
-Run from the repository root in PowerShell with its installed Python dependencies. The inline diagnostic uses temporary SQLite files and makes zero upstream network requests.
+Both gates run the same [benchmark script](../scripts/benchmark_gateway.py).
+Each of two fresh databases per revision gets 30 warmup requests and 200
+timed requests. The report contains the higher p95, both p50/p95/p99 sets,
+runtime versions, the revision and durable request and audit counts.
 
-```powershell
-@'
-import json
-import math
-import os
-import platform
-import sqlite3
-from importlib.metadata import version
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from time import perf_counter_ns
-from types import SimpleNamespace
-from unittest.mock import patch
+Use the installed Python environment from a clean checkout. To compare with
+the main parent on the same machine, keep both worktrees on the same
+filesystem and run the revisions sequentially.
 
-import httpx
-from fastapi.testclient import TestClient
-from app.gateways import llm
-from app.main import create_app
-from tests.conftest import policy, register
-from tests.test_configured_inference import configured
-
-WARMUP, SAMPLES, RUNS = 30, 200, 2
-
-def percentiles(values):
-    ordered = sorted(values)
-    return {f"p{p}_ms": round(ordered[math.ceil(p * len(ordered) / 100) - 1] / 1e6, 3)
-            for p in (50, 95, 99)}
-
-def measure(path):
-    settings = configured(path)
-    admin = {"Authorization": f"Bearer {settings.admin_key}"}
-    manifest = policy()
-    next(rule for rule in manifest["rules"] if rule["kind"] == "llm")["targets"] = [settings.upstream_model]
-    provider_times, totals, overheads = [], [], []
-    body = {"model": settings.upstream_model,
-            "messages": [{"role": "user", "content": "lookup SKU-100"}], "max_tokens": 32}
-
-    def mock_upstream(request):
-        start = perf_counter_ns()
-        assert str(request.url) == settings.upstream_url
-        assert request.headers["Authorization"] == f"Bearer {settings.upstream_key}"
-        assert json.loads(request.content)["model"] == settings.upstream_model
-        response = httpx.Response(200, json={
-            "id": "mock-completion", "model": settings.upstream_model,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "Catalogue fixture."},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 19},
-        })
-        provider_times.append(perf_counter_ns() - start)
-        return response
-
-    def mock_client(*args, **kwargs):
-        return httpx.Client(*args, **kwargs, transport=httpx.MockTransport(mock_upstream))
-
-    provider_http = SimpleNamespace(Client=mock_client, RequestError=httpx.RequestError,
-        TimeoutException=httpx.TimeoutException, HTTPStatusError=httpx.HTTPStatusError)
-    app = create_app(settings)
-    with patch.object(llm, "httpx", provider_http), TestClient(app) as client:
-        agent, authorization = register(client, admin, budget=200_000, agent_policy=manifest)
-        headers = dict(authorization, **{"X-SOC-Session": agent["session_id"]})
-        for index in range(WARMUP + SAMPLES):
-            headers["X-SOC-Request-ID"] = f"phase0-perf-{index:04d}"
-            start = perf_counter_ns()
-            response = client.post("/v1/chat/completions", headers=headers, json=body)
-            elapsed = perf_counter_ns() - start
-            assert response.status_code == 200, f"Unexpected completion status {response.status_code}"
-            assert response.headers.get("X-SOC-Decision-ID") and len(provider_times) == index + 1
-            if index >= WARMUP:
-                totals.append(elapsed)
-                overheads.append(elapsed - provider_times[-1])
-        audit = client.get("/admin/audit/verify", headers=admin)
-        assert audit.status_code == 200 and audit.json()["status"] == "verified"
-        with app.state.core.db.read() as connection:
-            assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-            assert connection.execute("SELECT COUNT(*) FROM decisions WHERE decision='ALLOW'").fetchone()[0] == WARMUP + SAMPLES
-            assert connection.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0] == WARMUP + SAMPLES
-            charged = connection.execute("SELECT budget_used FROM sessions").fetchone()[0]
-            expected = connection.execute("SELECT SUM(cost_units) FROM decisions").fetchone()[0]
-            assert charged == expected and charged > 0
-    return {"samples": len(overheads), "warmup": WARMUP, "errors": 0,
-            "overhead": percentiles(overheads), "end_to_end": percentiles(totals),
-            "mock_callback": percentiles(provider_times[WARMUP:]), "journal": "verified",
-            "decisions_and_outcomes": WARMUP + SAMPLES}
-
-reports = []
-for index in range(RUNS):
-    with TemporaryDirectory(prefix="soc-phase0-perf-") as directory:
-        reports.append(measure(Path(directory)))
-        print(json.dumps({"run": index + 1, **reports[-1]}), flush=True)
-print(json.dumps({"os": platform.system(), "release": platform.release(), "machine": platform.machine(),
-                  "cpus": os.cpu_count(), "python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
-                  "fastapi": version("fastapi"), "httpx": version("httpx"), "runs": RUNS}), flush=True)
-'@ | .\.venv\Scripts\python.exe -
+```sh
+git worktree add --detach ../soc-perf-base HEAD~1
+python scripts/benchmark_gateway.py --baseline ../soc-perf-base
+git worktree remove ../soc-perf-base
 ```
 
-For a comparable run on Linux, use the same script with the checkout's Python interpreter, pinned dependencies and an isolated writable temporary directory. Record the host, dependency versions, commit and both JSON run summaries. Review count parity and the verified journal before publishing a baseline.
+Run `python scripts/benchmark_gateway.py --strict` for the strict p95 gate in
+the installed environment. The checks verify one durable decision and
+outcome per successful operation, exactly one mock upstream invocation, the
+charged budget, WAL mode and journal integrity. A gate failure exits
+nonzero. Use an idle machine for comparative measurements.
+
+[Repository CI](../.github/workflows/ci.yml) compares separate checkouts at
+the PR base and head, or the parent and head on a push to `main`, using one
+`ubuntu-24.04` runner and one Python environment. The JSON report is the
+`gateway-relative` artifact. The pinned Linux
+[strict workflow](../.github/workflows/performance.yml) runs nightly and on
+`v*` tags. Run it against the release candidate ref before publishing, or
+call it from a release workflow as a required predecessor to publishing.
+It measures inside the candidate Docker image as the image's non-root user,
+with an isolated named volume and networking disabled. The
+`gateway-strict` artifact records the report and image ID.

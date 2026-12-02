@@ -241,6 +241,8 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8876:127.0.0.1:8765 user@SERVER_
 
 Open [http://127.0.0.1:8876](http://127.0.0.1:8876/) in a browser on your workstation. Use `SOC_ADMIN_KEY` for initial sign-in and issue a named `Owner` key under **Identity**. Verify access with the named key before rotating `SOC_ADMIN_KEY` in the private `.env`. Apply the new key with `docker compose up -d --wait soc` from the checkout. Use the named owner day to day and keep bootstrap access for recovery.
 
+For the Phase 1.0 schema upgrade, follow the [SQLite migration and recovery guide](docs/storage-migrations.md) to verify a backup and compare the audit journal after startup.
+
 For a volume created by the previous image, take a verified backup and stop the old writer before upgrading. If the existing files have a different owner, migrate permissions on that volume once with the rebuilt image.
 
 ```sh
@@ -268,6 +270,7 @@ Add the cron entry to the deployment account's crontab. The backup runs at 02:15
 | Path | Purpose |
 |---|---|
 | `app/core.py`, `app/db.py`, `app/schemas.py` | Identity, trusted context, policy, durable claims, budgets, approvals and contracts |
+| `app/storage/` | Server-scoped repository, SQLite schema migrations, and sensitive field registry |
 | `app/identity.py`, `app/governance.py`, `app/response.py` | Local RBAC, exact policy change lifecycle and one scoped preauthorized response |
 | `app/guardrails.py`, `app/audit.py`, `app/posture.py`, `scripts/backup_sqlite.py` | Limited content protection, local integrity chain, evidence inventory and verified online SQLite snapshots |
 | `app/gateways/` | Model, MCP, synthetic tools and memory execution adapters |

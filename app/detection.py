@@ -7,6 +7,7 @@ from .identity import require_capability
 from .schemas import SecurityEvent
 from .security import fingerprint, new_id, now
 from .ops_log import operational_error
+from .storage.statements import Statement
 
 
 @dataclass(frozen=True)
@@ -52,15 +53,15 @@ class DetectionEngine:
     def process_once(self, limit=250):
         if self.core.db.integrity_fault.is_set():
             return 0
-        with self.core.db.read() as c:
-            cursor = c.execute("SELECT cursor FROM detector_state WHERE name='review_rules'").fetchone()
+        with self.core.db.read_store() as c:
+            cursor = c.run(Statement.DETECTOR_CURSOR).fetchone()
             current = cursor[0] if cursor else 0
-            if not c.execute("SELECT 1 FROM events WHERE seq>? LIMIT 1", (current,)).fetchone():
+            if not c.run(Statement.NEW_EVENT_EXISTS, (current,)).fetchone():
                 return 0
-        with self.core.db.write() as c:
-            cursor = c.execute("SELECT cursor FROM detector_state WHERE name='review_rules'").fetchone()
+        with self.core.db.write_store() as c:
+            cursor = c.run(Statement.DETECTOR_CURSOR).fetchone()
             current = cursor[0] if cursor else 0
-            rows = c.execute("SELECT seq,payload FROM events WHERE seq>? ORDER BY seq LIMIT ?", (current, limit)).fetchall()
+            rows = c.run(Statement.EVENTS_ASC, (current, limit)).fetchall()
             for row in rows:
                 try:
                     event = EventNormalizer.normalize(row["payload"])
@@ -71,59 +72,53 @@ class DetectionEngine:
                 if signal:
                     self._correlate(c, event, signal)
             if rows:
-                c.execute("INSERT INTO detector_state(name,cursor) VALUES('review_rules',?) ON CONFLICT(name) DO UPDATE SET cursor=excluded.cursor",
+                c.run(Statement.ADVANCE_DETECTOR,
                           (rows[-1]["seq"],))
             return len(rows)
 
     def _correlate(self, c, event, signal):
         group = fingerprint({"agent":event.agent_id, "session":event.session_id, "task":event.task_id,
                              "window":int(event.occurred_at//self.WINDOW_SECONDS)})
-        existing = c.execute("SELECT incident_id FROM incidents WHERE group_key=?", (group,)).fetchone()
+        existing = c.run(Statement.INCIDENT_BY_GROUP, (group,)).fetchone()
         incident_id = existing["incident_id"] if existing else new_id()
         if not existing:
-            c.execute("INSERT INTO incidents(incident_id,group_key,agent_id,session_id,task_id,opened_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+            c.run(Statement.INSERT_INCIDENT,
                       (incident_id, group, event.agent_id, event.session_id, event.task_id, event.occurred_at, event.occurred_at))
-        inserted = c.execute("INSERT OR IGNORE INTO incident_evidence VALUES(?,?,?,?,?,?)",
+        inserted = c.run(Statement.INSERT_EVIDENCE,
                             (incident_id, event.event_id, signal.category, signal.contribution, signal.confidence, signal.explanation)).rowcount
         if inserted:
             # Each distinct signal class contributes once per correlation window.
-            weights = c.execute("SELECT MAX(contribution) AS weight, MAX(confidence) AS confidence FROM incident_evidence WHERE incident_id=? GROUP BY signal", (incident_id,)).fetchall()
+            weights = c.run(Statement.INCIDENT_SIGNAL_WEIGHTS, (incident_id,)).fetchall()
             risk = min(100, sum(row["weight"] for row in weights))
             confidence = max(row["confidence"] for row in weights)
-            contained = c.execute("""SELECT 1 FROM incident_evidence i JOIN response_actions r ON r.triggering_event_id=i.event_id
-                                      WHERE i.incident_id=? LIMIT 1""", (incident_id,)).fetchone()
+            contained = c.run(Statement.INCIDENT_CONTAINED, (incident_id,)).fetchone()
             response = "POLICY_CONTAINMENT_RECORDED" if contained else "REVIEW_REQUIRED"
-            c.execute("UPDATE incidents SET risk_score=?,confidence=?,updated_at=?,response_policy=?,status=CASE WHEN status='resolved' THEN 'open' ELSE status END WHERE incident_id=?",
+            c.run(Statement.UPDATE_INCIDENT_RISK,
                       (risk, confidence, now(), response, incident_id))
 
     def incidents(self):
         self.process_once()
-        with self.core.db.read() as c:
-            rows = c.execute("""SELECT i.*,a.name AS agent_name,
-                         (SELECT COUNT(*) FROM incident_evidence e WHERE e.incident_id=i.incident_id) AS evidence_count,
-                         (SELECT e.signal FROM incident_evidence e JOIN events j USING(event_id)
-                            WHERE e.incident_id=i.incident_id ORDER BY j.seq LIMIT 1) AS trigger_signal
-                         FROM incidents i LEFT JOIN agents a USING(agent_id) ORDER BY i.updated_at DESC LIMIT 300""").fetchall()
+        with self.core.db.read_store() as c:
+            rows = c.run(Statement.RECENT_INCIDENTS).fetchall()
             return [dict(row) for row in rows]
 
     def detail(self, incident_id):
         self.process_once()
-        with self.core.db.read() as c:
-            row = c.execute("SELECT i.*,a.name AS agent_name FROM incidents i LEFT JOIN agents a USING(agent_id) WHERE i.incident_id=?", (incident_id,)).fetchone()
+        with self.core.db.read_store() as c:
+            row = c.run(Statement.INCIDENT_WITH_AGENT, (incident_id,)).fetchone()
             if not row:
                 raise SocError("INCIDENT_NOT_FOUND", 404)
-            evidence = c.execute("""SELECT e.signal,e.contribution,e.confidence,e.explanation,j.seq,j.payload FROM incident_evidence e
-                        JOIN events j USING(event_id) WHERE e.incident_id=? ORDER BY j.seq LIMIT 500""", (incident_id,)).fetchall()
+            evidence = c.run(Statement.INCIDENT_EVIDENCE, (incident_id,)).fetchall()
             return {**dict(row), "evidence": [{"seq": item["seq"], "event": json.loads(item["payload"]),
                 **{k:item[k] for k in ("signal","contribution","confidence","explanation")}} for item in evidence]}
 
     def set_status(self, incident_id, status, operator):
-        with self.core.db.write() as c:
+        with self.core.db.write_store() as c:
             require_capability(c, operator, "triage")
-            row = c.execute("SELECT * FROM incidents WHERE incident_id=?", (incident_id,)).fetchone()
+            row = c.run(Statement.INCIDENT_BY_ID, (incident_id,)).fetchone()
             if not row:
                 raise SocError("INCIDENT_NOT_FOUND", 404)
-            c.execute("UPDATE incidents SET status=?,updated_at=? WHERE incident_id=?", (status, now(), incident_id))
+            c.run(Statement.SET_INCIDENT_STATUS, (status, now(), incident_id))
             self.core.events.append(c, event_type="incident.status_changed", source="response", actor_type="operator",
                 actor_id=operator.operator_id, agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"],
                 details={"incident_id":incident_id, "status":status})

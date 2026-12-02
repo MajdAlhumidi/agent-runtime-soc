@@ -19,14 +19,14 @@ def offline_summary(incident, *, source="offline_deterministic"):
 
 
 def summarize(core, detector, incident_id, operator, external=False):
-    with core.db.read() as c:
+    with core.db.read_store() as c:
         require_capability(c, operator, "analyze")
     incident = detector.detail(incident_id)
     if external and not core.settings.enable_external_analyst:
         raise SocError("EXTERNAL_ANALYST_DISABLED", 403)
     # Persist intent before any optional external inference. No prompts or keys
     # are journaled; the analyst has no execution tools or response capability.
-    with core.db.write() as c:
+    with core.db.write_store() as c:
         require_capability(c, operator, "analyze")
         core.events.append(c, event_type="analyst.summary_started", source="analyst", actor_type="operator",
             actor_id=operator.operator_id, agent_id=incident["agent_id"], session_id=incident["session_id"], task_id=incident["task_id"],
@@ -55,7 +55,7 @@ def summarize(core, detector, incident_id, operator, external=False):
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError):
             operational_error("ANALYST_RESPONSE_UNAVAILABLE")
             result = offline_summary(incident, source="offline_fallback")
-    with core.db.write() as c:
+    with core.db.write_store() as c:
         require_capability(c, operator, "analyze")
         core.events.append(c, event_type="analyst.summary_requested", source="analyst", actor_type="operator",
             actor_id=operator.operator_id, agent_id=incident["agent_id"], session_id=incident["session_id"], task_id=incident["task_id"],

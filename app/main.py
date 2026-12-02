@@ -31,6 +31,7 @@ from .governance import policy_history, create_draft, review_draft, activate_dra
 from .response import set_response_policy
 from .posture import build_posture
 import json
+from .storage.statements import Statement
 
 
 def core_for(request: Request):
@@ -153,7 +154,7 @@ def create_app(settings: Settings | None = None):
         if operator and (request.method in {"POST","PUT","PATCH","DELETE"} or exc.code == "OPERATOR_PERMISSION_REQUIRED"):
             try:
                 core = core_for(request)
-                with core.db.write() as c:
+                with core.db.write_store() as c:
                     core.events.append(c,event_type="admin.action_rejected",source="security_core",
                         actor_type="operator" if exc.code != "AUTH_REQUIRED" else "unauthenticated",
                         actor_id=operator.operator_id if exc.code != "AUTH_REQUIRED" else None,reason_code=exc.code)
@@ -173,7 +174,7 @@ def create_app(settings: Settings | None = None):
             principal=getattr(request.state,"principal",None)
             operator=getattr(request.state,"operator",None)
             actor="agent" if principal else "operator" if operator else "unauthenticated"
-            with core.db.write() as c:
+            with core.db.write_store() as c:
                 core.events.append(c,event_type="request.rejected",source="security_core",actor_type=actor,
                     actor_id=principal.key_id if principal else operator.operator_id if operator else None,
                     agent_id=principal.agent_id if principal else None,reason_code="INVALID_REQUEST")
@@ -184,8 +185,8 @@ def create_app(settings: Settings | None = None):
     @app.get("/health")
     def health(request: Request):
         db = core_for(request).db
-        with db.read() as c:
-            c.execute("SELECT 1").fetchone()
+        with db.read_store() as c:
+            c.probe()
         return {"status": "degraded" if db.integrity_fault.is_set() else "ready", "schema_version": 1, "release":"0.2.0", "mode": "external_enabled" if settings.enable_external_llm else "offline_fixture",
                 "external_analyst":settings.enable_external_analyst}
 
@@ -212,7 +213,7 @@ def create_app(settings: Settings | None = None):
     @app.get("/admin/audit/verify")
     def audit_integrity(request: Request, operator: Reader):
         db = core_for(request).db
-        with db.read() as c:
+        with db.read_store() as c:
             if not operator_active(c, operator):
                 raise SocError("AUTH_REQUIRED", 401)
         return db.verify_integrity()
@@ -223,11 +224,11 @@ def create_app(settings: Settings | None = None):
 
     @app.get("/admin/agents")
     def list_agents(request: Request, operator: Reader):
-        with core_for(request).db.read() as c:
-            rows = c.execute("SELECT * FROM agents ORDER BY created_at DESC").fetchall()
+        with core_for(request).db.read_store() as c:
+            rows = c.run(Statement.AGENT_INVENTORY).fetchall()
             observed = {"llm.outcome":"llm_gateway", "tool.outcome":"tool_gateway", "memory.outcome":"memory_adapter", "runtime.observation":"runtime_reported"}
             paths = {}
-            for event in c.execute("SELECT DISTINCT agent_id,event_type FROM events WHERE agent_id IS NOT NULL"):
+            for event in c.run(Statement.AGENT_OBSERVED_EVENT_TYPES):
                 if event["event_type"] in observed:
                     paths.setdefault(event["agent_id"], set()).add(observed[event["event_type"]])
             return [{**dict(row), "integrations": json.loads(row["integrations"]), "observed_paths": sorted(paths.get(row["agent_id"], set()))} for row in rows]
@@ -287,21 +288,16 @@ def create_app(settings: Settings | None = None):
     def list_sessions(request: Request, operator: SessionReader, agent_id: Identifier | None = None,
                       session_id: Identifier | None = None):
         scoped = operator.role == "session_issuer"
-        risk_columns = "" if scoped else """,
-            COALESCE((SELECT MAX(risk_score) FROM incidents i WHERE i.session_id=s.session_id AND i.status!='resolved'),0) AS risk_score,
-            COALESCE((SELECT MAX(confidence) FROM incidents i WHERE i.session_id=s.session_id AND i.status!='resolved'),0) AS confidence"""
-        with core_for(request).db.read() as c:
-            c.execute("BEGIN")
+        with core_for(request).db.read_store() as c:
+            c.begin_snapshot()
             require_capability(c, operator, "read_sessions" if scoped else "read")
             if agent_id is not None:
                 require_session_scope(c, operator, agent_id)
-            rows = c.execute(f"""SELECT s.*,a.name AS agent_name{risk_columns}
-                FROM sessions s JOIN agents a USING(agent_id)
-                WHERE (:agent IS NULL OR s.agent_id=:agent) AND (:session IS NULL OR s.session_id=:session)
-                  AND (:issuer IS NULL OR EXISTS (SELECT 1 FROM session_issuer_agents
-                        WHERE operator_id=:issuer AND agent_id=s.agent_id))
-                ORDER BY s.created_at DESC LIMIT 500""",
-                {"agent": agent_id, "session": session_id, "issuer": operator.operator_id if scoped else None}).fetchall()
+            filters = (agent_id, session_id)
+            if scoped:
+                rows = c.run(Statement.ISSUER_SESSION_LIST, (*filters, operator.operator_id)).fetchall()
+            else:
+                rows = c.run(Statement.SESSION_LIST, filters).fetchall()
             captured = now()
             return [{**{key: row[key] for key in row.keys() if key != "conversation_digest"},
                      "status": session_status(row, captured)} for row in rows]
@@ -312,10 +308,8 @@ def create_app(settings: Settings | None = None):
 
     @app.get("/admin/approvals/pending")
     def pending_approvals(request: Request, operator: Reader):
-        with core_for(request).db.read() as c:
-            rows = c.execute("""SELECT d.*,a.name AS agent_name,(SELECT approval_id FROM approvals p WHERE p.decision_id=d.decision_id
-                AND p.consumed_at IS NULL AND p.expires_at>strftime('%s','now') ORDER BY p.created_at DESC LIMIT 1) AS active_approval_id
-                FROM decisions d JOIN agents a USING(agent_id) WHERE d.state='pending' ORDER BY d.created_at DESC LIMIT 200""").fetchall()
+        with core_for(request).db.read_store() as c:
+            rows = c.run(Statement.PENDING_APPROVAL_QUEUE).fetchall()
             return [{**{k: row[k] for k in ("decision_id","request_id","agent_id","agent_name","session_id","name","target","policy_version","created_at","active_approval_id")},
                      "action_fingerprint": row["fingerprint"], "arguments": json.loads(row["review_json"])} for row in rows]
 
@@ -331,13 +325,13 @@ def create_app(settings: Settings | None = None):
     def events(request: Request, operator: Reader, after: int = Query(default=0, ge=0),
                limit: int = Query(default=100, ge=1, le=500), latest: bool = True):
         core = core_for(request)
-        with core.db.read() as c:
+        with core.db.read_store() as c:
             return core.events.page(c, after=after, limit=limit, latest=latest)
 
     @app.get("/admin/events/{event_id}")
     def event_detail(event_id: str, request: Request, operator: Reader):
-        with core_for(request).db.read() as c:
-            row = c.execute("SELECT seq,payload FROM events WHERE event_id=?", (event_id,)).fetchone()
+        with core_for(request).db.read_store() as c:
+            row = c.run(Statement.EVENT_BY_ID, (event_id,)).fetchone()
             if not row:
                 raise SocError("EVENT_NOT_FOUND", 404)
             return {"seq":row["seq"], **json.loads(row["payload"])}
@@ -345,7 +339,7 @@ def create_app(settings: Settings | None = None):
     @app.get("/admin/export.ndjson")
     def export_ndjson(request: Request, operator: Reader, after: int = Query(default=0, ge=0), limit: int = Query(default=500, ge=1, le=5000)):
         core = core_for(request)
-        with core.db.read() as c:
+        with core.db.read_store() as c:
             data = export_events(core.events.page(c, after=after, limit=limit))
         return Response(data, media_type="application/x-ndjson", headers={"Content-Disposition":"attachment; filename=agent-soc-events.ndjson"})
 
@@ -356,7 +350,7 @@ def create_app(settings: Settings | None = None):
     @app.get("/v1/context/{session_id}")
     def context(session_id: str, request: Request, principal: Agent):
         core = core_for(request)
-        with core.db.read() as c:
+        with core.db.read_store() as c:
             row = core._session(c, principal.agent_id, session_id)
             if not row or not core._principal_active(c, principal):
                 raise SocError("SESSION_NOT_AVAILABLE", 403)
@@ -391,9 +385,9 @@ def create_app(settings: Settings | None = None):
 
     @app.get("/admin/demo/catalogue")
     def demo_catalogue(request: Request, operator: Reader):
-        with core_for(request).db.read() as c:
-            return {"items": [dict(row) for row in c.execute("SELECT * FROM mock_catalog ORDER BY sku")],
-                    "executions": [dict(row) for row in c.execute("SELECT name,COUNT(*) AS count FROM mock_tool_runs GROUP BY name")]}
+        with core_for(request).db.read_store() as c:
+            return {"items": [dict(row) for row in c.run(Statement.CATALOG_ITEMS)],
+                    "executions": [dict(row) for row in c.run(Statement.TOOL_RUN_COUNTS)]}
 
     @app.get("/admin/incidents")
     def incidents(request: Request, operator: Reader):
@@ -426,8 +420,8 @@ def create_app(settings: Settings | None = None):
             cursor, deadline = after, time.monotonic()+25
             while time.monotonic() < deadline and not await request.is_disconnected():
                 def page():
-                    with core.db.read() as c:
-                        c.execute("BEGIN")
+                    with core.db.read_store() as c:
+                        c.begin_snapshot()
                         if not operator_active(c, operator):
                             raise SocError("AUTH_REQUIRED", 401)
                         return core.events.page(c, after=cursor, limit=100)

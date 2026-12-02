@@ -43,24 +43,7 @@ jobs:
           pip install pytest
 
       - name: Verify security invariants in codebase
-        run: |
-          python - <<'PY'
-          import pathlib, sys
-
-          app_files = list(pathlib.Path("app").rglob("*.py"))
-          combined = "\n".join(p.read_text(encoding="utf-8") for p in app_files)
-
-          required = [
-              "BEGIN IMMEDIATE",
-              "journal_mode",
-              "compare_digest",
-          ]
-          missing = [token for token in required if token not in combined]
-          if missing:
-              print(f"Missing required security invariants in app/: {missing}")
-              sys.exit(1)
-          print("All core security invariants verified in app/.")
-          PY
+        run: python scripts/check_security_invariants.py
 
       - name: Run pytest suite
         run: pytest -v --durations=10
@@ -109,6 +92,47 @@ jobs:
           SOC_SMOKE_BROWSER: chromium
           SOC_SMOKE_PYTHON: python
         run: npm run test:ui-smoke
+
+  gateway-performance:
+    name: Gateway Performance Regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout candidate and baseline history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install shared benchmark dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Compare base and candidate gateway latency on this runner
+        shell: bash
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          base_sha="${PR_BASE:-$(git rev-parse HEAD~1)}"
+          base_tree="$(mktemp -d "$RUNNER_TEMP/soc-benchmark-base.XXXXXX")"
+          git worktree add --detach "$base_tree" "$base_sha"
+          trap 'git worktree remove "$base_tree"' EXIT
+          python scripts/benchmark_gateway.py --baseline "$base_tree" | tee "$RUNNER_TEMP/gateway-relative.json"
+
+      - name: Upload gateway performance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateway-relative
+          path: ${{ runner.temp }}/gateway-relative.json
+          if-no-files-found: warn
 
   docker-linux-verify:
     name: Docker Build & Live Linux Verification

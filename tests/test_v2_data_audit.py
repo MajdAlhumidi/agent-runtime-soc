@@ -90,7 +90,8 @@ def test_legacy_memory_output_is_guarded(environment):
     a,auth=register(client,admin)
     _,fixture,_=issue_key()
     with core.db.write() as c:
-        c.execute("INSERT INTO memory_entries VALUES(?,?,?,?,?,?,?,?)",(a["agent_id"],a["session_id"],"demo_memory",
+        c.execute("""INSERT INTO memory_entries(agent_id,session_id,namespace,item_key,value,classification,provenance_id,updated_at)
+                  VALUES(?,?,?,?,?,?,?,?)""",(a["agent_id"],a["session_id"],"demo_memory",
             "legacy-demo",fixture,"synthetic",new_id(),now()))
     result=client.post("/v1/memory/read",headers=auth,json={"session_id":a["session_id"],"request_id":"legacy-read","key":"legacy-demo"}).json()
     assert result["outcome"]["dlp_signal"]=="BLOCKED" and result["outcome"]["release_status"]=="withheld"

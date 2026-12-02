@@ -7,6 +7,7 @@ from .guardrails import inspect_for_core
 from .identity import require_capability
 from .schemas import PolicyManifest
 from .security import canonical_json, fingerprint, new_id, now
+from .storage.statements import Statement
 
 
 def manifest_from_row(row, manifest_field="manifest", digest_field="digest"):
@@ -41,8 +42,7 @@ def inspect_manifest(core, manifest):
 
 
 def current_policy(c, agent_id):
-    row = c.execute("""SELECT p.* FROM agents a JOIN policies p ON a.agent_id=p.agent_id AND a.policy_version=p.version
-                       WHERE a.agent_id=? AND a.status='active'""", (agent_id,)).fetchone()
+    row = c.run(Statement.EFFECTIVE_POLICY, (agent_id,)).fetchone()
     if not row:
         raise SocError("AGENT_NOT_FOUND", 404)
     return row
@@ -77,25 +77,25 @@ def rule_diff(base, candidate):
 
 def change_view(core, c, row, active_version):
     manifest = manifest_from_row(row, "candidate_manifest", "candidate_digest")
-    base = c.execute("SELECT * FROM policies WHERE agent_id=? AND version=?", (row["agent_id"],row["base_version"])).fetchone()
+    base = c.run(Statement.POLICY_BY_VERSION, (row["agent_id"],row["base_version"])).fetchone()
     try:
         if base is None or base["digest"] != row["base_digest"]:
             raise SocError("INVALID_POLICY",409)
         diff = rule_diff(manifest_from_row(base), manifest)
     except SocError:
         diff = None
-    return {**{key: row[key] for key in row.keys() if key != "candidate_manifest"},
+    return {**{key: row[key] for key in row.keys() if key not in {"candidate_manifest", "tenant_id"}},
             "policy": manifest.model_dump(mode="json"), "validation": inspect_manifest(core, manifest),
             "rule_diff": diff,
             "stale": row["state"] in {"draft", "reviewed"} and row["base_version"] != active_version}
 
 
 def policy_history(core, operator, agent_id):
-    with core.db.read() as c:
-        c.execute("BEGIN")
+    with core.db.read_store() as c:
+        c.begin_snapshot()
         require_capability(c, operator, "read")
         active = current_policy(c, agent_id)["version"]
-        rows = c.execute("SELECT * FROM policies WHERE agent_id=? ORDER BY version DESC LIMIT 100", (agent_id,)).fetchall()
+        rows = c.run(Statement.POLICY_HISTORY, (agent_id,)).fetchall()
         versions = []
         for row in rows:
             try:
@@ -105,19 +105,19 @@ def policy_history(core, operator, agent_id):
             except SocError:
                 versions.append({"version":row["version"], "digest":row["digest"], "created_at":row["created_at"],
                                  "policy":None, "validation":{"supported":False,"errors":["INVALID_POLICY"],"warnings":[],"rule_count":0}})
-        changes = c.execute("SELECT * FROM policy_changes WHERE agent_id=? ORDER BY created_at DESC LIMIT 100", (agent_id,)).fetchall()
+        changes = c.run(Statement.POLICY_CHANGE_HISTORY, (agent_id,)).fetchall()
         return {"agent_id":agent_id, "active_version":active, "versions":versions,
                 "changes":[change_view(core, c, row, active) for row in changes]}
 
 
 def create_draft(core, operator, agent_id, data, *, rollback=False):
-    with core.db.write() as c:
+    with core.db.write_store() as c:
         require_capability(c, operator, "manage")
         base = _base(c, agent_id, data.expected_version)
         source_version = None
         if rollback:
             source_version = data.source_version
-            old = c.execute("SELECT * FROM policies WHERE agent_id=? AND version=?", (agent_id, source_version)).fetchone()
+            old = c.run(Statement.POLICY_BY_VERSION, (agent_id, source_version)).fetchone()
             if not old or source_version >= base["version"]:
                 raise SocError("ROLLBACK_VERSION_NOT_AVAILABLE", 409)
             manifest = manifest_from_row(old)
@@ -127,18 +127,17 @@ def create_draft(core, operator, agent_id, data, *, rollback=False):
         canonical = manifest.model_dump(mode="json")
         digest = fingerprint(canonical)
         change_id = new_id()
-        c.execute("""INSERT INTO policy_changes(change_id,agent_id,base_version,base_digest,candidate_manifest,
-                     candidate_digest,source_version,state,created_by,created_at) VALUES(?,?,?,?,?,?,?,'draft',?,?)""",
+        c.run(Statement.INSERT_POLICY_CHANGE,
                   (change_id, agent_id, base["version"], base["digest"], canonical_json(canonical), digest, source_version,
                    operator.operator_id, now()))
         core.events.append(c, event_type="policy.draft_created", source="governance", actor_type="operator",
             actor_id=operator.operator_id, agent_id=agent_id, policy_version=base["version"],
             details={"change_id":change_id, "candidate_digest":digest, "source_version":source_version})
-        return change_view(core, c, c.execute("SELECT * FROM policy_changes WHERE change_id=?", (change_id,)).fetchone(), base["version"])
+        return change_view(core, c, c.run(Statement.POLICY_CHANGE_BY_ID, (change_id,)).fetchone(), base["version"])
 
 
 def _change(c, change_id, digest):
-    row = c.execute("SELECT * FROM policy_changes WHERE change_id=?", (change_id,)).fetchone()
+    row = c.run(Statement.POLICY_CHANGE_BY_ID, (change_id,)).fetchone()
     if not row:
         raise SocError("POLICY_CHANGE_NOT_FOUND", 404)
     if not hmac.compare_digest(row["candidate_digest"], digest):
@@ -147,7 +146,7 @@ def _change(c, change_id, digest):
 
 
 def review_draft(core, operator, change_id, data):
-    with core.db.write() as c:
+    with core.db.write_store() as c:
         require_capability(c, operator, "review_policy")
         row = _change(c, change_id, data.candidate_digest)
         if row["state"] != "draft":
@@ -159,16 +158,16 @@ def review_draft(core, operator, change_id, data):
         if data.verdict == "approve":
             require_supported(core, manifest)
         state = "reviewed" if data.verdict == "approve" else "rejected"
-        c.execute("UPDATE policy_changes SET state=?,reviewed_by=?,reviewed_at=? WHERE change_id=?",
+        c.run(Statement.REVIEW_POLICY_CHANGE,
                   (state, operator.operator_id, now(), change_id))
         core.events.append(c, event_type="policy.reviewed" if state == "reviewed" else "policy.rejected",
             source="governance", actor_type="operator", actor_id=operator.operator_id, agent_id=row["agent_id"],
             policy_version=row["base_version"], details={"change_id":change_id, "candidate_digest":data.candidate_digest, "verdict":data.verdict})
-        return change_view(core, c, c.execute("SELECT * FROM policy_changes WHERE change_id=?", (change_id,)).fetchone(), row["base_version"])
+        return change_view(core, c, c.run(Statement.POLICY_CHANGE_BY_ID, (change_id,)).fetchone(), row["base_version"])
 
 
 def activate_draft(core, operator, change_id, data):
-    with core.db.write() as c:
+    with core.db.write_store() as c:
         require_capability(c, operator, "manage")
         row = _change(c, change_id, data.candidate_digest)
         if (row["state"] != "reviewed" or not row["reviewed_by"] or row["reviewed_by"] == row["created_by"]):
@@ -177,12 +176,12 @@ def activate_draft(core, operator, change_id, data):
         manifest = manifest_from_row(row, "candidate_manifest", "candidate_digest")
         require_supported(core, manifest)
         next_version = base["version"] + 1
-        c.execute("INSERT INTO policies VALUES(?,?,?,?,?)", (row["agent_id"], next_version,
+        c.run(Statement.INSERT_POLICY, (row["agent_id"], next_version,
                   canonical_json(manifest.model_dump(mode="json")), row["candidate_digest"], now()))
-        c.execute("UPDATE agents SET policy_version=? WHERE agent_id=?", (next_version, row["agent_id"]))
-        c.execute("UPDATE policy_changes SET state='activated',activated_by=?,activated_at=?,activated_version=? WHERE change_id=?",
+        c.run(Statement.SET_POLICY_VERSION, (next_version, row["agent_id"]))
+        c.run(Statement.ACTIVATE_POLICY_CHANGE,
                   (operator.operator_id, now(), next_version, change_id))
         core.events.append(c, event_type="policy.activated", source="governance", actor_type="operator", actor_id=operator.operator_id,
             agent_id=row["agent_id"], policy_version=next_version, details={"change_id":change_id, "candidate_digest":row["candidate_digest"],
             "reviewed_by":row["reviewed_by"], "previous_version":base["version"], "source_version":row["source_version"]})
-        return change_view(core, c, c.execute("SELECT * FROM policy_changes WHERE change_id=?", (change_id,)).fetchone(), next_version)
+        return change_view(core, c, c.run(Statement.POLICY_CHANGE_BY_ID, (change_id,)).fetchone(), next_version)

@@ -1,0 +1,49 @@
+name: Gateway Performance Budget
+
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  strict-gateway:
+    name: Strict Gateway Budget in Candidate Image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout benchmark revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build the candidate deployment image
+        run: docker build --tag "soc-benchmark:$GITHUB_SHA" .
+
+      - name: Measure p95 in the candidate image using a private volume
+        shell: bash
+        run: |
+          image="soc-benchmark:$GITHUB_SHA"
+          docker image inspect --format '{{.Id}}' "$image" > "$RUNNER_TEMP/gateway-image-id.txt"
+          volume="$(docker volume create)"
+          trap 'docker volume rm "$volume" >/dev/null' EXIT
+          docker run --rm --network none \
+            --volume "$volume:/app/data" \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/scripts/benchmark_gateway.py,dst=/app/scripts/benchmark_gateway.py,readonly" \
+            "$image" python /app/scripts/benchmark_gateway.py --strict --db-dir /app/data --revision "$GITHUB_SHA" \
+            | tee "$RUNNER_TEMP/gateway-strict.json"
+
+      - name: Upload image and performance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateway-strict
+          path: |
+            ${{ runner.temp }}/gateway-strict.json
+            ${{ runner.temp }}/gateway-image-id.txt
+          if-no-files-found: warn

@@ -10,6 +10,7 @@ from .governance import inspect_manifest, manifest_from_row
 from .identity import require_capability
 from .response import policy_view
 from .security import now
+from .storage.statements import Statement
 
 
 PATHS = (
@@ -22,18 +23,11 @@ PATHS = (
 
 def build_posture(core, operator):
     captured = now()
-    with core.db.read() as c:
-        c.execute("BEGIN")
+    with core.db.read_store() as c:
+        c.begin_snapshot()
         require_capability(c, operator, "read")
-        event_stats = {row["event_type"]: dict(row) for row in c.execute(
-            """SELECT j.event_type,s.total,j.event_id FROM
-                (SELECT event_type,COUNT(*) AS total,MAX(seq) AS last_seq FROM events GROUP BY event_type) s
-                JOIN events j ON j.seq=s.last_seq""")}
-        paths = {(row["agent_id"],row["event_type"]):dict(row) for row in c.execute(
-            """SELECT j.agent_id,j.event_type,s.total,j.event_id FROM
-               (SELECT agent_id,event_type,COUNT(*) AS total,MAX(seq) AS last_seq FROM events
-                WHERE agent_id IS NOT NULL AND event_type IN ('llm.outcome','tool.outcome','memory.outcome','runtime.observation')
-                GROUP BY agent_id,event_type) s JOIN events j ON j.seq=s.last_seq""")}
+        event_stats = {row["event_type"]: dict(row) for row in c.run(Statement.POSTURE_EVENT_COUNTS)}
+        paths = {(row["agent_id"],row["event_type"]):dict(row) for row in c.run(Statement.POSTURE_AGENT_EVENT_COUNTS)}
 
         def count(*types):
             return sum(event_stats.get(t, {}).get("total", 0) for t in types)
@@ -42,10 +36,10 @@ def build_posture(core, operator):
             return [event_stats[t]["event_id"] for t in types if t in event_stats]
 
         inventory = []
-        for agent in c.execute("SELECT * FROM agents ORDER BY created_at DESC").fetchall():
+        for agent in c.run(Statement.AGENT_INVENTORY).fetchall():
             agent_id = agent["agent_id"]
             declared = json.loads(agent["integrations"])
-            policy_row = c.execute("SELECT * FROM policies WHERE agent_id=? AND version=?", (agent_id, agent["policy_version"])).fetchone()
+            policy_row = c.run(Statement.POLICY_BY_VERSION, (agent_id, agent["policy_version"])).fetchone()
             try:
                 if policy_row is None:
                     raise SocError("INVALID_POLICY", 409)
@@ -53,16 +47,8 @@ def build_posture(core, operator):
                 inspection = {**inspect_manifest(core, manifest), "integrity":"consistent"}
             except SocError:
                 inspection = {"integrity":"invalid","supported":False,"rule_count":0,"errors":["INVALID_POLICY"],"warnings":[]}
-            cred = c.execute("""SELECT COUNT(*) AS total,
-                COALESCE(SUM(CASE WHEN revoked_at IS NULL AND expires_at>? THEN 1 ELSE 0 END),0) AS active,
-                COALESCE(SUM(CASE WHEN revoked_at IS NULL AND expires_at>? AND expires_at<=? THEN 1 ELSE 0 END),0) AS expiring,
-                COALESCE(SUM(CASE WHEN revoked_at IS NOT NULL THEN 1 ELSE 0 END),0) AS revoked,
-                COALESCE(SUM(CASE WHEN revoked_at IS NULL AND expires_at<=? THEN 1 ELSE 0 END),0) AS expired
-                FROM credentials WHERE agent_id=?""", (captured,captured,captured+86400,captured,agent_id)).fetchone()
-            sessions = c.execute("""SELECT COUNT(*) AS total,
-                COALESCE(SUM(CASE WHEN status='active' AND expires_at>? THEN 1 ELSE 0 END),0) AS active,
-                COALESCE(SUM(CASE WHEN status='frozen' AND expires_at>? THEN 1 ELSE 0 END),0) AS frozen
-                FROM sessions WHERE agent_id=?""", (captured,captured,agent_id)).fetchone()
+            cred = c.run(Statement.AGENT_CREDENTIAL_COUNTS, (captured,captured,captured+86400,captured,agent_id)).fetchone()
+            sessions = c.run(Statement.AGENT_SESSION_COUNTS, (captured,captured,agent_id)).fetchone()
             coverage = []
             for path_id, title, integration, event_type, enforcement in PATHS:
                 observed = paths.get((agent_id,event_type), {})
@@ -80,15 +66,10 @@ def build_posture(core, operator):
             "baseline_seq":audit_state["baseline_seq"] if audit_state else None,
             "last_seq":audit_state["last_seq"] if audit_state else None,
             "scope":"local_unanchored", "full_verification":"on_demand_and_startup", "writes_blocked":core.db.integrity_fault.is_set()}
-        changes = dict(c.execute("""SELECT
-            COALESCE(SUM(CASE WHEN p.state='draft' AND p.base_version=a.policy_version THEN 1 ELSE 0 END),0) AS drafts,
-            COALESCE(SUM(CASE WHEN p.state='reviewed' AND p.base_version=a.policy_version THEN 1 ELSE 0 END),0) AS reviewed,
-            COALESCE(SUM(CASE WHEN p.state IN ('draft','reviewed') AND p.base_version!=a.policy_version THEN 1 ELSE 0 END),0) AS stale,
-            COALESCE(SUM(CASE WHEN p.state='activated' THEN 1 ELSE 0 END),0) AS activated
-            FROM policy_changes p JOIN agents a USING(agent_id)""").fetchone())
+        changes = dict(c.run(Statement.GOVERNANCE_COUNTS).fetchone())
         changes["direct_updates"] = count("policy.updated")
-        responses = [dict(row) for row in c.execute("SELECT * FROM response_actions ORDER BY executed_at DESC LIMIT 50")]
-        operator_count = c.execute("SELECT COUNT(*) FROM operator_credentials WHERE revoked_at IS NULL AND expires_at>?", (captured,)).fetchone()[0]
+        responses = [dict(row) for row in c.run(Statement.RECENT_RESPONSE_ACTIONS)]
+        operator_count = c.run(Statement.ACTIVE_OPERATOR_COUNT, (captured,)).fetchone()[0]
         observed_agents = sum(any(p["observed_count"] and p["enforcement"]=="preventive" for p in a["coverage"]) for a in inventory)
         weak_policies = sum(not a["policy"]["supported"] or bool(a["policy"]["warnings"]) for a in inventory)
         no_credentials = sum(a["status"]=="active" and a["credentials"]["active"]==0 for a in inventory)

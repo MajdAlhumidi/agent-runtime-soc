@@ -8,6 +8,7 @@ import hmac
 from .errors import SocError
 from .guardrails import inspect_for_core
 from .security import bearer, equal_secret, issue_key, now, secret_digest, split_key
+from .storage.statements import Statement
 
 
 CAPABILITIES = {
@@ -41,8 +42,8 @@ def authenticate_operator(core, header):
     parts = split_key(token, prefix="opk_")
     if parts:
         key_id, secret = parts
-        with core.db.read() as c:
-            row = c.execute("SELECT * FROM operator_credentials WHERE operator_id=?", (key_id,)).fetchone()
+        with core.db.read_store() as c:
+            row = c.run(Statement.OPERATOR_CREDENTIAL, (key_id,)).fetchone()
             if (row and hmac.compare_digest(row["secret_digest"], secret_digest(secret))
                     and row["revoked_at"] is None and row["expires_at"] > now() and row["role"] in CAPABILITIES):
                 return OperatorPrincipal(key_id, row["role"])
@@ -55,8 +56,7 @@ def operator_active(c, operator):
         return False
     if operator.bootstrap:
         return operator.operator_id == "bootstrap" and operator.role == "owner"
-    return c.execute("""SELECT 1 FROM operator_credentials WHERE operator_id=? AND role=?
-                         AND revoked_at IS NULL AND expires_at>?""",
+    return c.run(Statement.OPERATOR_ACTIVE,
                      (operator.operator_id, operator.role, now())).fetchone() is not None
 
 
@@ -69,20 +69,18 @@ def require_capability(c, operator, capability):
 
 
 def require_session_scope(c, operator, agent_id):
-    if operator.role == "session_issuer" and not c.execute(
-        "SELECT 1 FROM session_issuer_agents WHERE operator_id=? AND agent_id=?",
+    if operator.role == "session_issuer" and not c.run(Statement.ISSUER_AGENT_ALLOWED,
         (operator.operator_id, agent_id),
     ).fetchone():
         raise SocError("OPERATOR_PERMISSION_REQUIRED", 403)
 
 
 def list_operators(core, operator):
-    with core.db.read() as c:
+    with core.db.read_store() as c:
         require_capability(c, operator, "manage")
-        rows = c.execute("""SELECT operator_id,label,role,created_at,expires_at,revoked_at
-                            FROM operator_credentials ORDER BY created_at DESC""").fetchall()
+        rows = c.run(Statement.OPERATOR_CREDENTIALS).fetchall()
         scopes = {}
-        for scope in c.execute("SELECT operator_id,agent_id FROM session_issuer_agents ORDER BY agent_id"):
+        for scope in c.run(Statement.ISSUER_AGENT_SCOPES):
             scopes.setdefault(scope["operator_id"], []).append(scope["agent_id"])
         result = [credential_status(row) for row in rows]
         for entry in result:
@@ -104,15 +102,15 @@ def issue_operator(core, operator, data):
     key_id, token, digest = issue_key(prefix="opk_")
     created = now()
     expires = created + data.ttl_seconds
-    with core.db.write() as c:
+    with core.db.write_store() as c:
         require_capability(c, operator, "manage")
         allowed = sorted(set(data.allowed_agent_ids or ()))
         for agent_id in allowed:
-            if not c.execute("SELECT 1 FROM agents WHERE agent_id=?", (agent_id,)).fetchone():
+            if not c.run(Statement.AGENT_EXISTS, (agent_id,)).fetchone():
                 raise SocError("AGENT_NOT_FOUND", 404)
-        c.execute("INSERT INTO operator_credentials VALUES(?,?,?,?,?,?,NULL)",
+        c.run(Statement.INSERT_OPERATOR,
                   (key_id, data.label, data.role, digest, created, expires))
-        c.executemany("INSERT INTO session_issuer_agents VALUES(?,?)", ((key_id, agent_id) for agent_id in allowed))
+        c.run_many(Statement.ASSIGN_ISSUER_SCOPE, ((key_id, agent_id) for agent_id in allowed))
         scope = {"allowed_agent_ids": allowed} if allowed else {}
         core.events.append(c, event_type="operator.credential_issued", source="identity", actor_type="operator",
                            actor_id=operator.operator_id,
@@ -121,13 +119,13 @@ def issue_operator(core, operator, data):
 
 
 def revoke_operator(core, operator, operator_id):
-    with core.db.write() as c:
+    with core.db.write_store() as c:
         require_capability(c, operator, "manage")
-        row = c.execute("SELECT revoked_at FROM operator_credentials WHERE operator_id=?", (operator_id,)).fetchone()
+        row = c.run(Statement.OPERATOR_REVOCATION, (operator_id,)).fetchone()
         if not row:
             raise SocError("OPERATOR_NOT_FOUND", 404)
         if row["revoked_at"] is None:
-            c.execute("UPDATE operator_credentials SET revoked_at=? WHERE operator_id=?", (now(), operator_id))
+            c.run(Statement.REVOKE_OPERATOR, (now(), operator_id))
             core.events.append(c, event_type="operator.credential_revoked", source="identity", actor_type="operator",
                                actor_id=operator.operator_id, details={"operator_id": operator_id})
     return {"operator_id": operator_id, "revoked": True}

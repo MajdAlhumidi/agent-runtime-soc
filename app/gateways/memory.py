@@ -3,6 +3,7 @@ import time
 from ..schemas import ActionRequest, ToolOutcome
 from ..guardrails import inspect_for_core
 from ..security import new_id, now
+from ..storage.statements import Statement
 
 
 class MemoryGateway:
@@ -24,7 +25,7 @@ class MemoryGateway:
                 response["outcome"], response["result"] = self.core.read_outcome(principal, decision.decision_id)
             return response
         start = time.monotonic()
-        with self.core.db.write() as c:
+        with self.core.db.write_store() as c:
             row, active = self.core._claimed_row(c, principal, decision.decision_id)
             provenance = None
             value, metadata = None, None
@@ -33,14 +34,12 @@ class MemoryGateway:
             if active:
                 if write:
                     provenance_id = new_id()
-                    c.execute("""INSERT INTO memory_entries(agent_id,session_id,namespace,item_key,value,classification,provenance_id,updated_at)
-                        VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(agent_id,session_id,namespace,item_key) DO UPDATE SET
-                        value=excluded.value,classification=excluded.classification,provenance_id=excluded.provenance_id,updated_at=excluded.updated_at""",
+                    c.run(Statement.UPSERT_MEMORY,
                         (principal.agent_id, data.session_id, "demo_memory", data.key, data.value, "demo_unverified", provenance_id, now()))
                     metadata = {"provenance_id":provenance_id, "classification":"demo_unverified"}
                     status, reason = "SUCCEEDED", "MEMORY_WRITE_COMPLETED"
                 else:
-                    item = c.execute("SELECT value,classification,provenance_id FROM memory_entries WHERE agent_id=? AND session_id=? AND namespace='demo_memory' AND item_key=?",
+                    item = c.run(Statement.MEMORY_BY_KEY,
                                      (principal.agent_id, data.session_id, data.key)).fetchone()
                     if item:
                         metadata = {"provenance_id":item["provenance_id"], "classification":item["classification"]}

@@ -80,7 +80,7 @@ class LLMGateway:
         guard_categories = []
         usage_source = "unavailable"
         reason, status = "MODEL_COMPLETED", "SUCCEEDED"
-        with self.core.db.read() as c:
+        with self.core.db.read_store() as c:
             _, active = self.core._claimed_row(c, principal, decision.decision_id)
         try:
             if not active:
@@ -99,7 +99,7 @@ class LLMGateway:
             status, reason = "FAILED", "UPSTREAM_RESPONSE_FAILED"
         input_tokens, output_tokens = _usage(reply) if reply is not None else (None, None)
         withheld = False
-        with self.core.db.write() as c:
+        with self.core.db.write_store() as c:
             row, still_active = self.core._claimed_row(c, principal, decision.decision_id)
             if status == "SUCCEEDED" and guard_categories:
                 withheld, reason = True, "SENSITIVE_MODEL_OUTPUT_BLOCKED"
