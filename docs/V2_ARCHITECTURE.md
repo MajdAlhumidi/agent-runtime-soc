@@ -18,6 +18,8 @@
 
 Agent and operator bearer formats are independent. Agent keys authenticate the agent registry only. The operator bootstrap key is the local recovery owner; scoped `opk_` credentials authenticate against their own digest, role, expiry and revocation. Capability checks are enforced at the API and repeated within the transaction for mutations. The event stream rechecks the operator before each page. Public actor IDs, not credentials, identify new events. A rejected authentication has no attributed trusted identity. The application cannot establish that holders of two operator keys are two different humans.
 
+Named session issuers are trusted provisioning services with an explicit agent allowlist. The API limits them to session issuance and scoped metadata reads. The issuance transaction rechecks revocation and agent scope. It serializes conversation lookup, lease replacement and audit writes. Conversation bindings are digests scoped to the registered agent. A frozen binding persists until a responder clears it, and a recorded operation ID cannot be dispatched under a fresh lease for the same conversation. Existing sessions without conversation bindings keep their original request ID scope.
+
 ```mermaid
 flowchart TD
     O["Operator credential"] --> I["Role capability check"]

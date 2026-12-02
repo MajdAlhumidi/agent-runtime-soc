@@ -8,7 +8,7 @@ from .db import Database
 from .errors import SocError
 from .events import EventCollector
 from .guardrails import inspect_for_core
-from .identity import authenticate_operator, require_capability, credential_status
+from .identity import authenticate_operator, require_capability, require_session_scope, credential_status
 from .response import apply_budget_containment
 from .schemas import (ActionRequest, AgentCreate, AgentSecurityContext, PolicyDecision,
                       PolicyManifest, SessionCreate, ToolOutcome, RuntimeObservation)
@@ -26,6 +26,12 @@ class Principal:
 class Authorization:
     decision: PolicyDecision
     dispatch: bool = False
+
+
+def session_status(row, captured):
+    if row["status"] == "frozen" and row["conversation_digest"] is not None:
+        return "frozen"
+    return "closed" if row["expires_at"] <= captured else row["status"]
 
 
 class SecurityCore:
@@ -70,7 +76,7 @@ class SecurityCore:
     def _context(row):
         return AgentSecurityContext(agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"],
                                     approved_task=row["approved_task"], policy_version=row["policy_version"],
-                                    policy_digest=row["digest"], status="closed" if row["expires_at"] <= now() else row["status"], budget_limit=row["budget_limit"],
+                                    policy_digest=row["digest"], status=session_status(row, now()), budget_limit=row["budget_limit"],
                                     budget_used=row["budget_used"], integrations=json.loads(row["integrations"]))
 
     def _issue_credential(self, c, agent_id, ttl, operator):
@@ -156,18 +162,43 @@ class SecurityCore:
     def create_session(self, data: SessionCreate, operator):
         if inspect_for_core(self, data.model_dump(mode="json")):
             raise SocError("SENSITIVE_METADATA_BLOCKED", 422)
-        session_id, task_id = new_id(), new_id()
+        conversation = data.external_conversation_id
+        digest = fingerprint({"agent_id": data.agent_id, "external_conversation_id": conversation}) if conversation is not None else None
         with self.db.write() as c:
-            require_capability(c, operator, "manage")
+            require_capability(c, operator, "issue_sessions")
+            require_session_scope(c, operator, data.agent_id)
             agent = c.execute("SELECT status FROM agents WHERE agent_id=?", (data.agent_id,)).fetchone()
             if not agent or agent["status"] != "active":
                 raise SocError("AGENT_NOT_FOUND", 404)
-            c.execute("INSERT INTO sessions(session_id,agent_id,task_id,approved_task,status,budget_limit,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?)",
-                      (session_id, data.agent_id, task_id, data.approved_task, "active", data.budget_limit, now(), now() + data.ttl_seconds))
+            captured = now()
+            if digest is not None:
+                previous = c.execute("""SELECT * FROM sessions WHERE agent_id=? AND conversation_digest=?
+                                        ORDER BY rowid DESC LIMIT 1""", (data.agent_id, digest)).fetchone()
+                if previous and previous["status"] == "frozen":
+                    raise SocError("SESSION_FROZEN", 409)
+                if previous and previous["status"] == "active":
+                    if previous["expires_at"] > captured and data.reuse_active:
+                        if previous["approved_task"] != data.approved_task:
+                            raise SocError("SESSION_TASK_MISMATCH", 409)
+                        return {key: previous[key] for key in (
+                            "session_id", "task_id", "agent_id", "status", "budget_limit", "budget_used", "expires_at"
+                        )} | {"reused": True}
+                    c.execute("UPDATE sessions SET status='closed' WHERE session_id=?", (previous["session_id"],))
+                    self.events.append(c, event_type="session.state_changed", source="registry", actor_type="operator",
+                        actor_id=operator.operator_id, agent_id=data.agent_id, session_id=previous["session_id"],
+                        task_id=previous["task_id"], reason_code="SESSION_ROTATED", details={"state": "closed"})
+            session_id, task_id = new_id(), new_id()
+            expires_at = captured + data.ttl_seconds
+            c.execute("""INSERT INTO sessions(session_id,agent_id,task_id,approved_task,status,budget_limit,created_at,expires_at,conversation_digest)
+                         VALUES(?,?,?,?,?,?,?,?,?)""",
+                      (session_id, data.agent_id, task_id, data.approved_task, "active", data.budget_limit, captured, expires_at, digest))
             self.events.append(c, event_type="session.created", source="registry", actor_type="operator",
                                actor_id=operator.operator_id, agent_id=data.agent_id, session_id=session_id, task_id=task_id,
                                details={"budget_limit": data.budget_limit})
-        return {"session_id": session_id, "task_id": task_id, "agent_id": data.agent_id, "status": "active"}
+        result = {"session_id": session_id, "task_id": task_id, "agent_id": data.agent_id, "status": "active"}
+        if digest is not None:
+            result.update(reused=False, budget_limit=data.budget_limit, budget_used=0, expires_at=expires_at)
+        return result
 
     def change_session(self, session_id, state, operator):
         with self.db.write() as c:
@@ -175,8 +206,13 @@ class SecurityCore:
             row = c.execute("SELECT * FROM sessions WHERE session_id=?", (session_id,)).fetchone()
             if not row:
                 raise SocError("SESSION_NOT_FOUND", 404)
-            if row["status"] == "closed" or row["expires_at"] <= now():
+            if row["status"] == "closed":
                 raise SocError("SESSION_CLOSED", 409)
+            if row["expires_at"] <= now():
+                if not (state == "active" and row["status"] == "frozen" and row["conversation_digest"] is not None):
+                    raise SocError("SESSION_CLOSED", 409)
+                # Clear the conversation freeze without reactivating an expired lease.
+                state = "closed"
             if row["status"] != state:
                 c.execute("UPDATE sessions SET status=? WHERE session_id=?", (state, session_id))
                 self.events.append(c, event_type="session.state_changed", source="response", actor_type="operator",
@@ -268,6 +304,11 @@ class SecurityCore:
                 return self._unbound_denial(c, action, "INVALID_OR_UNSUPPORTED_ACTION", principal, session)
             existing = c.execute("SELECT * FROM decisions WHERE agent_id=? AND session_id=? AND request_id=?",
                                  (principal.agent_id, action.session_id, action.request_id)).fetchone()
+            if existing is None and session["conversation_digest"] is not None and c.execute("""
+                SELECT 1 FROM sessions s JOIN decisions d USING(session_id)
+                WHERE s.agent_id=? AND s.conversation_digest=? AND d.agent_id=s.agent_id AND d.request_id=? LIMIT 1
+                """, (principal.agent_id, session["conversation_digest"], action.request_id)).fetchone():
+                return self._unbound_denial(c, action, "REQUEST_BOUND_TO_PREVIOUS_SESSION", principal, session)
             if existing and existing["fingerprint"] != digest:
                 return self._unbound_denial(c, action, "REQUEST_CONFLICT", principal, session)
             if existing and existing["state"] in {"claimed", "succeeded", "failed", "unknown"}:

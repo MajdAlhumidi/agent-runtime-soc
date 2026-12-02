@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "check": "tsc --noEmit",
-    "build": "tsc --noEmit && vite build"
+    "build": "tsc --noEmit && vite build",
+    "test:ui-smoke": "node --test scripts/telemetry.test.mjs && node scripts/ui-smoke.mjs"
   },
   "dependencies": {
     "react": "^19.1.0",

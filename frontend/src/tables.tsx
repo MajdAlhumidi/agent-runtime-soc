@@ -50,14 +50,24 @@ export function DecisionTable({decisions, onTrace, compact = false}: {decisions:
 
 export function RiskScore({score}: {score: number}) {
   const safe = Math.max(0, Math.min(100, score));
-  const tone = safe >= 70 ? 'high' : safe >= 40 ? 'medium' : 'low';
-  return <div className={`risk-visual ${tone}`} title="Heuristic risk score, not a probability of compromise"><div className="risk-value"><strong>{score}</strong><span>/100</span></div><div className="risk-track"><span style={{width: `${safe}%`}}/></div></div>;
+  const tier = safe >= 75 ? 'Critical' : safe >= 50 ? 'High' : safe >= 25 ? 'Medium' : 'Low';
+  return <div className={`risk-visual ${tier.toLowerCase()}`} title="Heuristic risk score, not a probability of compromise"><div className="risk-value"><strong>{safe}</strong><span>/100</span></div><div className="risk-track" aria-hidden="true"><span style={{width: `${safe}%`}}/></div><span className="risk-tier">{tier}</span></div>;
 }
+
+const triggerLabels = new Map([
+  ['authorization_review', 'Policy denied'],
+  ['budget_limit', 'Budget limit'],
+  ['authentication_review', 'Authentication rejected'],
+  ['outcome_uncertainty', 'Outcome uncertain'],
+  ['agent_reported_review', 'Agent reported'],
+  ['protected_content', 'Content blocked'],
+  ['operator_permission_review', 'Operator permission denied'],
+]);
 
 export function IncidentList({incidents, onOpen, compact = false}: {incidents: Incident[]; onOpen: (id: string) => void; compact?: boolean}) {
   if (!incidents.length) return <Empty icon="check">No incidents in this view.</Empty>;
   return <div className={`incident-list ${compact ? 'compact-incidents' : 'full-incidents'}`}>{incidents.map(i => <button className="incident-row" key={i.incident_id} onClick={() => onOpen(i.incident_id)}>
-    <RiskScore score={i.risk_score}/><div className="incident-entity"><strong>{i.agent_name || 'Unattributed activity'}</strong><span><code>{short(i.incident_id)}</code> · {i.evidence_count} evidence {i.evidence_count === 1 ? 'record' : 'records'}</span>{!compact && <small>{timestamp(i.updated_at)}</small>}</div>
+    <RiskScore score={i.risk_score}/><div className="incident-entity"><strong>{i.agent_name || 'Unattributed activity'}</strong>{i.trigger_signal && <span className="incident-trigger" data-testid="incident-trigger">{triggerLabels.get(i.trigger_signal) ?? label(i.trigger_signal)}</span>}<span><code>{short(i.incident_id)}</code> · {i.evidence_count} evidence {i.evidence_count === 1 ? 'record' : 'records'}</span>{!compact && <small>{timestamp(i.updated_at)}</small>}</div>
     <div className="incident-confidence"><small>Signal confidence</small><strong>{percent(i.confidence)}</strong></div><Badge value={i.status}/><Icon name="chevron" size={16} className="row-chevron"/>
   </button>)}</div>;
 }

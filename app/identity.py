@@ -11,10 +11,11 @@ from .security import bearer, equal_secret, issue_key, now, secret_digest, split
 
 
 CAPABILITIES = {
-    "owner": frozenset({"read", "manage", "respond", "triage", "analyze", "review_policy"}),
+    "owner": frozenset({"read", "manage", "respond", "triage", "analyze", "review_policy", "issue_sessions"}),
     "analyst": frozenset({"read", "triage", "analyze", "review_policy"}),
     "responder": frozenset({"read", "respond", "triage"}),
     "viewer": frozenset({"read"}),
+    "session_issuer": frozenset({"issue_sessions", "read_sessions"}),
 }
 
 
@@ -67,12 +68,27 @@ def require_capability(c, operator, capability):
         raise SocError("OPERATOR_PERMISSION_REQUIRED", 403)
 
 
+def require_session_scope(c, operator, agent_id):
+    if operator.role == "session_issuer" and not c.execute(
+        "SELECT 1 FROM session_issuer_agents WHERE operator_id=? AND agent_id=?",
+        (operator.operator_id, agent_id),
+    ).fetchone():
+        raise SocError("OPERATOR_PERMISSION_REQUIRED", 403)
+
+
 def list_operators(core, operator):
     with core.db.read() as c:
         require_capability(c, operator, "manage")
         rows = c.execute("""SELECT operator_id,label,role,created_at,expires_at,revoked_at
                             FROM operator_credentials ORDER BY created_at DESC""").fetchall()
-        return [credential_status(row) for row in rows]
+        scopes = {}
+        for scope in c.execute("SELECT operator_id,agent_id FROM session_issuer_agents ORDER BY agent_id"):
+            scopes.setdefault(scope["operator_id"], []).append(scope["agent_id"])
+        result = [credential_status(row) for row in rows]
+        for entry in result:
+            if entry["role"] == "session_issuer":
+                entry["allowed_agent_ids"] = scopes.get(entry["operator_id"], [])
+        return result
 
 
 def credential_status(row):
@@ -90,12 +106,18 @@ def issue_operator(core, operator, data):
     expires = created + data.ttl_seconds
     with core.db.write() as c:
         require_capability(c, operator, "manage")
+        allowed = sorted(set(data.allowed_agent_ids or ()))
+        for agent_id in allowed:
+            if not c.execute("SELECT 1 FROM agents WHERE agent_id=?", (agent_id,)).fetchone():
+                raise SocError("AGENT_NOT_FOUND", 404)
         c.execute("INSERT INTO operator_credentials VALUES(?,?,?,?,?,?,NULL)",
                   (key_id, data.label, data.role, digest, created, expires))
+        c.executemany("INSERT INTO session_issuer_agents VALUES(?,?)", ((key_id, agent_id) for agent_id in allowed))
+        scope = {"allowed_agent_ids": allowed} if allowed else {}
         core.events.append(c, event_type="operator.credential_issued", source="identity", actor_type="operator",
                            actor_id=operator.operator_id,
-                           details={"operator_id": key_id, "role": data.role, "expires_at": expires})
-    return {"operator_id": key_id, "operator_token": token, "role": data.role, "expires_at": expires}
+                           details={"operator_id": key_id, "role": data.role, "expires_at": expires, **scope})
+    return {"operator_id": key_id, "operator_token": token, "role": data.role, "expires_at": expires, **scope}
 
 
 def revoke_operator(core, operator, operator_id):

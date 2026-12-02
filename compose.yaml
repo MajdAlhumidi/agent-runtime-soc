@@ -6,12 +6,25 @@ services:
     environment:
       SOC_ADMIN_KEY: ${SOC_ADMIN_KEY:?Set a strong local operator key}
       SOC_DB_PATH: /app/data/soc.sqlite3
-      SOC_ENABLE_EXTERNAL_LLM: "0"
+      # Optional upstream. Set all four values in .env to opt in.
+      SOC_ENABLE_EXTERNAL_LLM: "${SOC_ENABLE_EXTERNAL_LLM:-0}"
+      SOC_LLM_UPSTREAM_URL: "${SOC_LLM_UPSTREAM_URL:-}"
+      SOC_LLM_UPSTREAM_KEY: "${SOC_LLM_UPSTREAM_KEY:-}"
+      SOC_LLM_UPSTREAM_MODEL: "${SOC_LLM_UPSTREAM_MODEL:-}"
       SOC_ENABLE_EXTERNAL_ANALYST: "0"
     volumes:
       - soc-data:/app/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=3)"]
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import http.client, json, sys;
+          connection = http.client.HTTPConnection('127.0.0.1', 8765, timeout=3);
+          connection.request('GET', '/health');
+          response = connection.getresponse();
+          sys.exit(0 if response.status == 200 and json.load(response).get('status') == 'ready' else 1)
       interval: 15s
       timeout: 5s
       retries: 3

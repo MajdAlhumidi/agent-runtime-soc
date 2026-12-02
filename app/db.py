@@ -10,7 +10,13 @@ class StoreUnavailable(RuntimeError):
     pass
 
 
-SCHEMA = """
+OPERATOR_COLUMNS = """
+    operator_id TEXT PRIMARY KEY, label TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('owner','analyst','responder','viewer','session_issuer')),
+    secret_digest TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL, revoked_at REAL
+"""
+
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS agents (
     agent_id TEXT PRIMARY KEY, name TEXT NOT NULL, framework TEXT NOT NULL,
     integrations TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('active','disabled')),
@@ -32,7 +38,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     status TEXT NOT NULL CHECK(status IN ('active','frozen','closed')),
     budget_limit INTEGER NOT NULL CHECK(budget_limit > 0),
     budget_used INTEGER NOT NULL DEFAULT 0 CHECK(budget_used >= 0 AND budget_used <= budget_limit),
-    created_at REAL NOT NULL, expires_at REAL NOT NULL
+    created_at REAL NOT NULL, expires_at REAL NOT NULL, conversation_digest TEXT
 );
 CREATE TABLE IF NOT EXISTS decisions (
     decision_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(agent_id),
@@ -93,10 +99,7 @@ CREATE TABLE IF NOT EXISTS incident_evidence (
     PRIMARY KEY(incident_id,event_id)
 );
 CREATE TABLE IF NOT EXISTS operator_credentials (
-    operator_id TEXT PRIMARY KEY,
-    label TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('owner','analyst','responder','viewer')),
-    secret_digest TEXT NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL,
-    revoked_at REAL
+{OPERATOR_COLUMNS}
 );
 CREATE TABLE IF NOT EXISTS policy_changes (
     change_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES agents(agent_id),
@@ -136,6 +139,29 @@ CREATE INDEX IF NOT EXISTS credentials_agent ON credentials(agent_id,expires_at)
 """
 
 
+def migrate_session_operations(connection):
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(sessions)")}
+    if "conversation_digest" not in columns:
+        connection.execute("ALTER TABLE sessions ADD COLUMN conversation_digest TEXT")
+    connection.execute("""CREATE INDEX IF NOT EXISTS session_conversations
+                          ON sessions(agent_id,conversation_digest) WHERE conversation_digest IS NOT NULL""")
+    operator_schema = connection.execute(
+        "SELECT sql FROM sqlite_schema WHERE name='operator_credentials' AND type='table'"
+    ).fetchone()[0]
+    if "'session_issuer'" not in operator_schema:
+        connection.execute(f"CREATE TABLE operator_credentials_upgrade ({OPERATOR_COLUMNS})")
+        connection.execute("""INSERT INTO operator_credentials_upgrade
+                              SELECT operator_id,label,role,secret_digest,created_at,expires_at,revoked_at
+                              FROM operator_credentials""")
+        connection.execute("DROP TABLE operator_credentials")
+        connection.execute("ALTER TABLE operator_credentials_upgrade RENAME TO operator_credentials")
+    connection.execute("""CREATE TABLE IF NOT EXISTS session_issuer_agents (
+        operator_id TEXT NOT NULL REFERENCES operator_credentials(operator_id),
+        agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+        PRIMARY KEY(operator_id,agent_id)
+    )""")
+
+
 class Database:
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -158,6 +184,7 @@ class Database:
             connection.executescript(SCHEMA)
         with self.write() as connection:
             initialize_journal(connection)
+            migrate_session_operations(connection)
             connection.executemany("INSERT OR IGNORE INTO mock_catalog(sku,title,price_cents) VALUES(?,?,?)", [
                 ("SKU-100", "Demo studio light", 4000), ("SKU-200", "Demo tripod", 5500),
             ])

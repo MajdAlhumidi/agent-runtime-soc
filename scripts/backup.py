@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 from app.audit import verify_journal
 from app.security import new_id
+from scripts.backup_sqlite import copy_and_check
 
 
 def verify_database(path):
@@ -31,12 +32,10 @@ def backup_database(source, destination):
         raise ValueError("SOURCE_AND_DESTINATION_MUST_DIFFER")
     destination.parent.mkdir(parents=True, exist_ok=True)
     # Exclusive creation: never overwrite an existing database or backup.
-    with destination.open("xb"):
-        pass
+    descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(descriptor)
     try:
-        with closing(sqlite3.connect(source.as_uri()+"?mode=ro", uri=True, timeout=5)) as src:
-            with closing(sqlite3.connect(destination, timeout=5)) as target:
-                src.backup(target, pages=256, sleep=0.05)
+        copy_and_check(source, destination)
         result = verify_database(destination)
         if not result["verified"]:
             raise ValueError("BACKUP_VERIFICATION_FAILED")

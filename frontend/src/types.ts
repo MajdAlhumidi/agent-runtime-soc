@@ -23,6 +23,7 @@ export type Pending = {
 export type Incident = {
   incident_id: string; agent_name: string | null; session_id: string | null; risk_score: number;
   confidence: number; status: string; response_policy: string; evidence_count: number; updated_at: number;
+  trigger_signal?: string | null;
 };
 export type Evidence = {seq: number; event: EventRecord; signal: string; contribution: number; confidence: number; explanation: string};
 export type IncidentDetail = Incident & {evidence: Evidence[]};

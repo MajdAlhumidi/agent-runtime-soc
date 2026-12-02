@@ -10,7 +10,15 @@ export function Login({onLogin}: {onLogin:(key:string)=>void}) {
   async function submit(e:FormEvent) {
     e.preventDefault();if(busy||!key.trim())return;
     setBusy(true);setError('');setVisible(false);
-    try {await api<OperatorIdentity>(key.trim(),'/admin/me');onLogin(key.trim());setKey('');}
+    try {
+      const identity = await api<OperatorIdentity>(key.trim(), '/admin/me');
+      if (!identity.capabilities.includes('read')) {
+        setError('This key is for the session API. Use a dashboard operator key to sign in.');
+        setKey('');
+        return;
+      }
+      onLogin(key.trim());setKey('');
+    }
     catch(error){setError(error instanceof Error?error.message:'Connection unavailable');}
     finally{setBusy(false);}
   }

@@ -33,7 +33,19 @@ function Sidebar({tab,onNavigate,open,onClose,logout,me,health,status,incidents,
     <div className="workspace-context"><span className="workspace-context-icon"><Icon name="server" size={19}/></span><div><strong>Local workspace</strong><small>Agent security control plane</small></div><span className="scope-indicator" title="Local instance"/></div>
     <nav aria-label="Security console">{GROUPS.map(group=><div className="nav-group" key={group.name}><p className="nav-label">{group.name}</p>{group.items.map(({tab:item,icon})=>{const count=item==='Incidents'?incidents:item==='Approvals'?approvals:0;return <button key={item} data-testid={`nav-${item.toLowerCase().replaceAll(' ','-')}`} aria-current={item===tab?'page':undefined} className={`nav-item ${item===tab?'selected':''}`} onClick={()=>onNavigate(item)}><Icon name={icon} size={19} className="nav-icon"/><span>{item}</span>{count>0&&<span className={`nav-count ${item==='Approvals'?'violet-count':''}`}>{count}</span>}</button>;})}</div>)}</nav>
     <div className="sidebar-bottom"><div className="system-tile"><div className="system-tile-head"><span className={`status-dot ${status==='live'?'on':'waiting'}`}/><span>{status==='live'?'Event stream connected':status==='reconnecting'?'Event stream reconnecting':'Event stream connecting'}</span></div><div className="system-tile-sub"><span>{health?.status==='degraded'?'Audit attention required':'Local SOC instance'}</span><code>v{health?.release||'—'}</code></div></div>
-      <div className="operator-card"><span className="operator-avatar"><Icon name="user" size={19}/></span><div><strong>{me?.bootstrap?'Local owner':me?`${label(me.role)} operator`:'Operator'}</strong><small>{me?.bootstrap?'Bootstrap credential':me?`ID ${short(me.operator_id)}`:'Authenticating…'}</small></div><button className="icon-button signout" title="Sign out" aria-label="Sign out" onClick={logout}><Icon name="logout" size={19}/></button></div></div>
+      <div className="operator-card">
+        <span className="operator-avatar"><Icon name="user" size={19}/></span>
+        <div>
+          <strong>{me?.bootstrap ? 'Local owner' : me ? `${label(me.role)} operator` : 'Operator'}</strong>
+          {me?.bootstrap ? <span className="bootstrap-indicator">
+            <span className="bootstrap-pill" data-testid="bootstrap-credential" tabIndex={0} aria-describedby="bootstrap-guidance">
+              <span className="status-dot waiting" aria-hidden="true"/>Bootstrap credential
+            </span>
+            <span id="bootstrap-guidance" className="bootstrap-tooltip" role="tooltip">Provision named operator keys. Rotate this bootstrap key and reserve it for production recovery.</span>
+          </span> : <small>{me ? `ID ${short(me.operator_id)}` : 'Authenticating…'}</small>}
+        </div>
+        <button className="icon-button signout" title="Sign out" aria-label="Sign out" onClick={logout}><Icon name="logout" size={19}/></button>
+      </div></div>
   </aside></>;
 }
 
@@ -101,7 +113,7 @@ export function Console({adminKey,logout}:{adminKey:string;logout:()=>void}) {
   const act=async(path:string,body:unknown,message:string)=>{if(busyRef.current)return false;busyRef.current=true;setBusy(true);setNotice('');setError('');try{await post(adminKey,path,body);setNotice(message);await refresh();return true;}catch(e){report(e,'Operation failed');return false;}finally{busyRef.current=false;setBusy(false);}};
   const approve=async(p:Pending)=>{if(await act(`/admin/decisions/${p.decision_id}/approve`,{action_fingerprint:p.action_fingerprint},'Approval recorded. The agent must retry the same request.'))await openTrace(p.decision_id);};
   const reject=async(p:Pending)=>{if(await act(`/admin/decisions/${p.decision_id}/reject`,{action_fingerprint:p.action_fingerprint},'Action rejected. No tool execution was authorized.'))await openTrace(p.decision_id);};
-  const changeSession=async(s:Session)=>{const next=s.status==='frozen'?'active':'frozen';await act(`/admin/sessions/${s.session_id}/state`,{state:next},`${s.agent_name} session ${next==='frozen'?'frozen':'resumed'}.`);};
+  const changeSession=async(s:Session)=>{const next=s.status==='frozen'?'active':'frozen';await act(`/admin/sessions/${s.session_id}/state`,{state:next},`${s.agent_name} ${next==='frozen'?'session frozen':'session freeze cleared'}.`);};
   const changeIncident=async(id:string,next:string)=>{await act(`/admin/incidents/${id}/status`,{status:next},`Incident ${next}.`);};
   const summarize=async(i:IncidentDetail,external=false)=>{if(busyRef.current)return;busyRef.current=true;setBusy(true);try{const value=await post<Summary>(adminKey,`/admin/incidents/${i.incident_id}/summary`,{external});if(drawerRef.current?.kind==='incident'&&drawerRef.current.value.incident_id===i.incident_id)setSummary(value);}catch(e){report(e,'Summary failed');}finally{busyRef.current=false;setBusy(false);}};
   const setNavigation=useCallback((open:boolean)=>{setNavOpen(open);if(!open)window.requestAnimationFrame(()=>menuRef.current?.focus());},[]);

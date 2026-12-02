@@ -4,7 +4,7 @@ A standalone security operations center for AI agent runtimes. It connects a det
 
 **Release 0.2.0 (V2):** local defensive SOC, for authorized development and synthetic demonstrations. V2 adds an evidence-backed posture view, scoped operator roles, credential rotation, reviewed policy lifecycle, conservative content guards, transactional session containment, local audit verification and verified backups. The default model is a deterministic fixture; the default analyst is an evidence-based deterministic summary. External model inference is explicitly opt-in.
 
-The redesigned operator console groups operations, protection and administration. The overview charts are derived from the loaded journal and decision records; the selected time window is not a full historical aggregate. Search, filtering, pagination and the investigation drawer preserve separate authorization and execution evidence. The UI includes keyboard navigation, responsive mobile layouts, and authenticated sanitized NDJSON export.
+The operator console groups operations, protection and administration. Both overview charts count the latest linked authorization record per decision ID in the same selected window of the loaded journal. Earlier evaluations, unlinked denials and authentication rejections count as Other events. The incident queue shows the opening evidence signal and labels heuristic risk as Low (0–24), Medium (25–49), High (50–74), or Critical (75–100). Search, filtering, pagination and the investigation drawer preserve separate authorization and execution evidence.
 
 ## Architecture
 
@@ -102,8 +102,37 @@ For a non-interactive synthetic smoke demo, use `.\scripts\demo.ps1 -AutoApprove
 | Analyst | Read, review another credential's policy draft, triage, evidence summaries |
 | Responder | Read, exact action approval/rejection, scoped freeze/resume, triage |
 | Viewer | Read-only security records and posture |
+| Session issuer | Create or renew sessions and read session metadata for explicitly allowlisted agents |
 
 These are real server-side capability checks with revocation rechecked at mutation time and during event streaming. Separate credentials are not proof that two different humans performed review. No SSO, MFA, enterprise tenant isolation or identity provider is implemented.
+
+### Session per conversation for webhook bots
+
+| Credential | Use |
+|---|---|
+| `SOC_ADMIN_KEY` | Bootstrap owner configured on the SOC host. Rotate it and reserve it for recovery after provisioning individually named owner, analyst and responder credentials. |
+| `OPERATOR_KEY` | Example variable for a named, expiring `opk_` credential. Its role determines operator access. Use a named owner for provisioning. |
+| `SESSION_ISSUER_KEY` | Named `opk_` credential with the `session_issuer` role. Hold it in the trusted webhook backend that issues sessions. Its allowlist and expiry are set by an owner. |
+| `SOC_AGENT_TOKEN` | A single agent's `agk_` credential for protected `/v1/` operations. |
+
+1. Register each agent with its own policy and issue a session issuer key in **Identity**, or as a named owner via `POST /admin/operators` with `{"label":"uchat-session-service","role":"session_issuer","allowed_agent_ids":["registered-agent-id"],"ttl_seconds":604800}`. Store the returned `operator_token` in the backend's secret store. A session issuer can call `GET /admin/sessions` with optional `agent_id` and `session_id` filters to check its agents' session metadata. Global journal, policy, approval, incident and identity administration routes return 403 for this role.
+2. After validating and routing a UChat or WhatsApp webhook, map the provider conversation ID to a stable opaque ID. Choose the registered agent, approved task and budget from trusted service configuration. Call `POST /admin/sessions` with the session issuer bearer credential and a body like the following.
+
+   ```json
+   {
+     "agent_id": "registered-agent-id",
+     "approved_task": "sales",
+     "budget_limit": 50000,
+     "ttl_seconds": 86400,
+     "external_conversation_id": "uchat:store-a:conversation-811",
+     "reuse_active": true
+   }
+   ```
+
+3. Use the returned `session_id` for the agent token's protected calls. A new session returns HTTP 201. Reuse returns HTTP 200 and the existing budget and expiration. If the approved task differs, the request returns `409 SESSION_TASK_MISMATCH`. A frozen conversation returns `409 SESSION_FROZEN` even after expiry. A responder can clear the freeze. Clearing it after expiry leaves the old lease closed and permits a fresh session. For an unfrozen conversation, `reuse_active: false` explicitly replaces the current lease. Calls without a conversation ID retain the original session creation behavior. The server stores a digest of the external conversation identifier.
+4. Use a stable ID per logical operation, such as `uchat:message-42:llm_1` in `X-SOC-Request-ID` or `uchat:message-42:tool_1` in the tool's `request_id` field. Preserve the same ID and canonical request parameters during retries. Use opaque IDs within the 80-character limit and include a stable namespace when several channels share an agent. An already claimed completion returns `409 REQUEST_ALREADY_CLAIMED`. A previously recorded ID presented under a new lease for the same conversation returns `REQUEST_BOUND_TO_PREVIOUS_SESSION` while that history is retained. Handle both as duplicate-delivery conditions in the webhook backend.
+
+Rotate the expiring issuer and agent credentials separately. Conversation renewal manages session leases and budgets. Keep agent identity, task and budget selection in the trusted backend and SOC registry.
 
 ## Supported interfaces and coverage
 
@@ -142,9 +171,9 @@ Run the suite after setup:
 Push-Location frontend
 npm run check
 npm run build
+npm run test:ui-smoke
 Pop-Location
 .\.venv\Scripts\python.exe -m scripts.evaluate
-.\.venv\Scripts\python.exe -m scripts.ui_smoke
 .\.venv\Scripts\python.exe -m scripts.backup --verify-only
 ```
 
@@ -160,9 +189,39 @@ Default inference is offline. To enable a specific, authorized model provider, p
 
 `GET /admin/export.ndjson?after=0&limit=500` returns flattened, sanitized security events. Configure your authorized SIEM collector to ingest these exported records. `integrations/wazuh/local_rules.xml` is a sample rule set and `sample.ndjson` is synthetic input. Validate rule IDs and behavior in your own Wazuh instance before enabling the integration. The SOC does not require Wazuh and the sample has no active response actions.
 
-## Docker Compose
+## Linux with Docker Compose
 
-If Docker is installed, set `SOC_ADMIN_KEY` to a strong local operator credential and run `docker compose up --build`. The Compose configuration exposes only a loopback host port and mounts a persistent SQLite volume. External inference is disabled in this configuration. Docker execution and live Wazuh/provider interoperability are separate verification tasks.
+Use a current Docker Engine and Compose plugin. Create a private `.env` from `.env.example`, set a randomly generated `SOC_ADMIN_KEY` of at least 32 characters, and restrict the file to mode `0600`. [Docker Engine installation](https://docs.docker.com/engine/install/)
+
+```sh
+docker compose config --quiet
+docker compose up -d --build --wait
+curl --fail --silent --show-error http://127.0.0.1:8765/health
+```
+
+The healthcheck waits for HTTP 200 and a JSON status of `ready`. Compose publishes `127.0.0.1:8765:8765` and persists SQLite and its WAL in `soc-data`. A fresh named volume inherits the image's private data directory owned by UID/GID `10001:10001`. Keep default volume copy-up enabled. [Docker volumes](https://docs.docker.com/engine/storage/volumes/)
+
+For a volume created by the previous image, take a verified backup and stop the old writer before upgrading. If the existing files have a different owner, migrate permissions on that volume once with the rebuilt image.
+
+```sh
+docker compose stop soc
+docker compose build soc
+docker compose run --rm --no-deps --user 0:0 soc sh -c \
+  'chown -hR 10001:10001 /app/data && chmod 0700 /app/data && find /app/data -maxdepth 1 -type f -name "soc.sqlite3*" -exec chmod 0600 {} +'
+docker compose up -d --wait
+```
+
+External model inference defaults to the fixture. To opt in, set `SOC_ENABLE_EXTERNAL_LLM=1` and fill in `SOC_LLM_UPSTREAM_URL`, `SOC_LLM_UPSTREAM_KEY` and `SOC_LLM_UPSTREAM_MODEL` in `.env`. The upstream URL must be a fixed HTTPS chat/completions endpoint, and the model must be permitted by the agent's policy. Compose keeps external analyst inference disabled.
+
+For multiple servers, connect the SOC host and trusted webhook/agent backends over a private WireGuard or Tailscale mesh. Run Caddy or Nginx on the SOC host, bind the HTTPS listener to the private interface, and restrict access with mesh ACLs and host firewall rules. Proxy to `http://127.0.0.1:8765` with upstream `Host: 127.0.0.1:8765` so the service's trusted-host check applies. Use a certificate trusted by the connecting clients, keep proxy logs free of authorization headers, and preserve streaming for the operator event feed. Point HTTPS-capable clients at the private endpoint. The shipped demo SDK and MCP client require a loopback origin. [Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+
+Run the online backup from the host as the deployment account. This cron entry uses 02:15 in the host cron timezone.
+
+```cron
+15 2 * * * cd /opt/agent-runtime-soc && /usr/bin/docker compose exec -T soc python /app/scripts/backup_sqlite.py --db /app/data/soc.sqlite3 --output-dir /app/data/backups
+```
+
+`scripts/backup_sqlite.py` uses SQLite's online backup API, runs a full `PRAGMA integrity_check`, and publishes a timestamped `0600` snapshot. Keep backups on restricted, encrypted storage and retain a copy outside the application volume. For SOC journal verification on a copied snapshot, use `python -m scripts.backup --verify-only --db /path/to/snapshot.sqlite3` in a repository checkout. [Python SQLite backup API](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.backup)
 
 ## Repository layout
 
@@ -170,7 +229,7 @@ If Docker is installed, set `SOC_ADMIN_KEY` to a strong local operator credentia
 |---|---|
 | `app/core.py`, `app/db.py`, `app/schemas.py` | Identity, trusted context, policy, durable claims, budgets, approvals and contracts |
 | `app/identity.py`, `app/governance.py`, `app/response.py` | Local RBAC, exact policy change lifecycle and one scoped preauthorized response |
-| `app/guardrails.py`, `app/audit.py`, `app/posture.py`, `scripts/backup.py` | Limited content protection, local integrity chain, evidence inventory and verified SQLite backups |
+| `app/guardrails.py`, `app/audit.py`, `app/posture.py`, `scripts/backup.py`, `scripts/backup_sqlite.py` | Limited content protection, local integrity chain, evidence inventory and online SQLite snapshots |
 | `app/gateways/` | Model, MCP, synthetic tools and memory execution adapters |
 | `app/events.py`, `app/detection.py`, `app/cases.py` | Normalized journal, review correlation and evidence views |
 | `app/analyst.py` | On-demand evidence summaries |

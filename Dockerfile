@@ -10,12 +10,15 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt \
-    && groupadd --system soc && useradd --system --gid soc --home /app soc \
-    && mkdir -p /app/data && chown soc:soc /app/data
+    && groupadd --gid 10001 soc \
+    && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /app --shell /usr/sbin/nologin soc \
+    && install -d -m 0700 -o soc -g soc /app/data \
+    && install -m 0600 -o soc -g soc /dev/null /app/data/.volume-initialized
 COPY app ./app
 COPY runtime_sdk ./runtime_sdk
 COPY demo_agents ./demo_agents
+COPY scripts/backup_sqlite.py ./scripts/backup_sqlite.py
 COPY --from=dashboard /build/dist ./frontend/dist
-USER soc
+USER 10001:10001
 EXPOSE 8765
-CMD ["python","-m","uvicorn","app.main:create_app","--factory","--host","0.0.0.0","--port","8765","--no-access-log"]
+CMD ["sh","-c","umask 077; exec python -m uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8765 --no-access-log"]

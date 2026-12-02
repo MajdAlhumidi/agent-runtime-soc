@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse, FileResponse, StreamingResponse, Res
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .config import Settings
-from .core import Principal, SecurityCore, SocError
+from .core import Principal, SecurityCore, SocError, session_status
 from .db import StoreUnavailable
 from .ops_log import operational_error
 from .schemas import (ActionRequest, AgentCreate, ApprovalRequest, CredentialCreate, PolicyManifest,
@@ -25,7 +25,8 @@ from .cases import list_decisions, timeline
 from .analyst import summarize
 from .integrations.wazuh import export_events
 from .security import canonical_json, now
-from .identity import OperatorPrincipal, operator_active, list_operators, issue_operator, revoke_operator
+from .identity import (OperatorPrincipal, operator_active, list_operators, issue_operator, revoke_operator,
+                       require_capability, require_session_scope)
 from .governance import policy_history, create_draft, review_draft, activate_draft
 from .response import set_response_policy
 from .posture import build_posture
@@ -52,15 +53,18 @@ Admin = Annotated[OperatorPrincipal, Depends(require_admin)]
 Agent = Annotated[Principal, Depends(require_agent)]
 
 
-def capability(required):
+def capability(*accepted):
     def dependency(operator: Admin):
-        if required not in operator.capabilities:
+        if operator.capabilities.isdisjoint(accepted):
             raise SocError("OPERATOR_PERMISSION_REQUIRED", 403)
         return operator
     return dependency
 
 
 Owner = Annotated[OperatorPrincipal, Depends(capability("manage"))]
+Reader = Annotated[OperatorPrincipal, Depends(capability("read"))]
+SessionReader = Annotated[OperatorPrincipal, Depends(capability("read", "read_sessions"))]
+SessionIssuer = Annotated[OperatorPrincipal, Depends(capability("issue_sessions"))]
 Responder = Annotated[OperatorPrincipal, Depends(capability("respond"))]
 Reviewer = Annotated[OperatorPrincipal, Depends(capability("review_policy"))]
 Analyst = Annotated[OperatorPrincipal, Depends(capability("analyze"))]
@@ -202,11 +206,11 @@ def create_app(settings: Settings | None = None):
         return revoke_operator(core_for(request), operator, operator_id)
 
     @app.get("/admin/posture")
-    def posture(request: Request, operator: Admin):
+    def posture(request: Request, operator: Reader):
         return build_posture(core_for(request), operator)
 
     @app.get("/admin/audit/verify")
-    def audit_integrity(request: Request, operator: Admin):
+    def audit_integrity(request: Request, operator: Reader):
         db = core_for(request).db
         with db.read() as c:
             if not operator_active(c, operator):
@@ -218,7 +222,7 @@ def create_app(settings: Settings | None = None):
         return core_for(request).register(data, operator)
 
     @app.get("/admin/agents")
-    def list_agents(request: Request, operator: Admin):
+    def list_agents(request: Request, operator: Reader):
         with core_for(request).db.read() as c:
             rows = c.execute("SELECT * FROM agents ORDER BY created_at DESC").fetchall()
             observed = {"llm.outcome":"llm_gateway", "tool.outcome":"tool_gateway", "memory.outcome":"memory_adapter", "runtime.observation":"runtime_reported"}
@@ -249,7 +253,7 @@ def create_app(settings: Settings | None = None):
         return core_for(request).set_policy(agent_id, data, operator)
 
     @app.get("/admin/agents/{agent_id}/policies")
-    def policies(agent_id: str, request: Request, operator: Admin):
+    def policies(agent_id: str, request: Request, operator: Reader):
         return policy_history(core_for(request), operator, agent_id)
 
     @app.post("/admin/agents/{agent_id}/policy-drafts", status_code=201)
@@ -273,24 +277,41 @@ def create_app(settings: Settings | None = None):
         return set_response_policy(core_for(request), operator, agent_id, data)
 
     @app.post("/admin/sessions", status_code=201)
-    def make_session(data: SessionCreate, request: Request, operator: Owner):
-        return core_for(request).create_session(data, operator)
+    def make_session(data: SessionCreate, request: Request, response: Response, operator: SessionIssuer):
+        session = core_for(request).create_session(data, operator)
+        if session.get("reused"):
+            response.status_code = 200
+        return session
 
     @app.get("/admin/sessions")
-    def list_sessions(request: Request, operator: Admin):
+    def list_sessions(request: Request, operator: SessionReader, agent_id: Identifier | None = None,
+                      session_id: Identifier | None = None):
+        scoped = operator.role == "session_issuer"
+        risk_columns = "" if scoped else """,
+            COALESCE((SELECT MAX(risk_score) FROM incidents i WHERE i.session_id=s.session_id AND i.status!='resolved'),0) AS risk_score,
+            COALESCE((SELECT MAX(confidence) FROM incidents i WHERE i.session_id=s.session_id AND i.status!='resolved'),0) AS confidence"""
         with core_for(request).db.read() as c:
-            rows = c.execute("""SELECT s.*,a.name AS agent_name,
-                COALESCE((SELECT MAX(risk_score) FROM incidents i WHERE i.session_id=s.session_id AND i.status!='resolved'),0) AS risk_score,
-                COALESCE((SELECT MAX(confidence) FROM incidents i WHERE i.session_id=s.session_id AND i.status!='resolved'),0) AS confidence
-                FROM sessions s JOIN agents a USING(agent_id) ORDER BY s.created_at DESC LIMIT 500""").fetchall()
-            return [{**dict(row),"status":"closed" if row["expires_at"]<=now() else row["status"]} for row in rows]
+            c.execute("BEGIN")
+            require_capability(c, operator, "read_sessions" if scoped else "read")
+            if agent_id is not None:
+                require_session_scope(c, operator, agent_id)
+            rows = c.execute(f"""SELECT s.*,a.name AS agent_name{risk_columns}
+                FROM sessions s JOIN agents a USING(agent_id)
+                WHERE (:agent IS NULL OR s.agent_id=:agent) AND (:session IS NULL OR s.session_id=:session)
+                  AND (:issuer IS NULL OR EXISTS (SELECT 1 FROM session_issuer_agents
+                        WHERE operator_id=:issuer AND agent_id=s.agent_id))
+                ORDER BY s.created_at DESC LIMIT 500""",
+                {"agent": agent_id, "session": session_id, "issuer": operator.operator_id if scoped else None}).fetchall()
+            captured = now()
+            return [{**{key: row[key] for key in row.keys() if key != "conversation_digest"},
+                     "status": session_status(row, captured)} for row in rows]
 
     @app.post("/admin/sessions/{session_id}/state")
     def session_state(session_id: str, data: SessionStateRequest, request: Request, operator: Responder):
         return core_for(request).change_session(session_id, data.state, operator)
 
     @app.get("/admin/approvals/pending")
-    def pending_approvals(request: Request, operator: Admin):
+    def pending_approvals(request: Request, operator: Reader):
         with core_for(request).db.read() as c:
             rows = c.execute("""SELECT d.*,a.name AS agent_name,(SELECT approval_id FROM approvals p WHERE p.decision_id=d.decision_id
                 AND p.consumed_at IS NULL AND p.expires_at>strftime('%s','now') ORDER BY p.created_at DESC LIMIT 1) AS active_approval_id
@@ -307,14 +328,14 @@ def create_app(settings: Settings | None = None):
         return core_for(request).reject(decision_id, data.action_fingerprint, operator)
 
     @app.get("/admin/events")
-    def events(request: Request, operator: Admin, after: int = Query(default=0, ge=0),
+    def events(request: Request, operator: Reader, after: int = Query(default=0, ge=0),
                limit: int = Query(default=100, ge=1, le=500), latest: bool = True):
         core = core_for(request)
         with core.db.read() as c:
             return core.events.page(c, after=after, limit=limit, latest=latest)
 
     @app.get("/admin/events/{event_id}")
-    def event_detail(event_id: str, request: Request, operator: Admin):
+    def event_detail(event_id: str, request: Request, operator: Reader):
         with core_for(request).db.read() as c:
             row = c.execute("SELECT seq,payload FROM events WHERE event_id=?", (event_id,)).fetchone()
             if not row:
@@ -322,7 +343,7 @@ def create_app(settings: Settings | None = None):
             return {"seq":row["seq"], **json.loads(row["payload"])}
 
     @app.get("/admin/export.ndjson")
-    def export_ndjson(request: Request, operator: Admin, after: int = Query(default=0, ge=0), limit: int = Query(default=500, ge=1, le=5000)):
+    def export_ndjson(request: Request, operator: Reader, after: int = Query(default=0, ge=0), limit: int = Query(default=500, ge=1, le=5000)):
         core = core_for(request)
         with core.db.read() as c:
             data = export_events(core.events.page(c, after=after, limit=limit))
@@ -369,17 +390,17 @@ def create_app(settings: Settings | None = None):
         return JSONResponse(result, headers={"X-SOC-Decision-ID": decision_id})
 
     @app.get("/admin/demo/catalogue")
-    def demo_catalogue(request: Request, operator: Admin):
+    def demo_catalogue(request: Request, operator: Reader):
         with core_for(request).db.read() as c:
             return {"items": [dict(row) for row in c.execute("SELECT * FROM mock_catalog ORDER BY sku")],
                     "executions": [dict(row) for row in c.execute("SELECT name,COUNT(*) AS count FROM mock_tool_runs GROUP BY name")]}
 
     @app.get("/admin/incidents")
-    def incidents(request: Request, operator: Admin):
+    def incidents(request: Request, operator: Reader):
         return request.app.state.detector.incidents()
 
     @app.get("/admin/incidents/{incident_id}")
-    def incident(incident_id: str, request: Request, operator: Admin):
+    def incident(incident_id: str, request: Request, operator: Reader):
         return request.app.state.detector.detail(incident_id)
 
     @app.post("/admin/incidents/{incident_id}/status")
@@ -387,11 +408,11 @@ def create_app(settings: Settings | None = None):
         return request.app.state.detector.set_status(incident_id, data.status, operator)
 
     @app.get("/admin/decisions")
-    def decisions(request: Request, operator: Admin, limit: int = Query(default=200, ge=1, le=500)):
+    def decisions(request: Request, operator: Reader, limit: int = Query(default=200, ge=1, le=500)):
         return list_decisions(core_for(request), limit)
 
     @app.get("/admin/decisions/{decision_id}/timeline")
-    def decision_timeline(decision_id: str, request: Request, operator: Admin):
+    def decision_timeline(decision_id: str, request: Request, operator: Reader):
         return timeline(core_for(request), decision_id)
 
     @app.post("/admin/incidents/{incident_id}/summary")
@@ -399,7 +420,7 @@ def create_app(settings: Settings | None = None):
         return summarize(core_for(request), request.app.state.detector, incident_id, operator, external=data.external)
 
     @app.get("/admin/stream")
-    async def event_stream(request: Request, operator: Admin, after: int = Query(default=0, ge=0), once: bool = False):
+    async def event_stream(request: Request, operator: Reader, after: int = Query(default=0, ge=0), once: bool = False):
         core = core_for(request)
         async def stream():
             cursor, deadline = after, time.monotonic()+25

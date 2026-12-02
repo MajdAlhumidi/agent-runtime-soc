@@ -95,6 +95,15 @@ pre { margin: 9px 0; padding: 14px; background: #0a1320; border: 1px solid var(-
 .status-dot.waiting { background: var(--amber); }
 .operator-card { display: flex; align-items: center; gap: 10px; border-top: 1px solid var(--line-soft); padding: 13px 5px 0; }
 .operator-card > div { flex: 1; min-width: 0; }
+.bootstrap-indicator { position: relative; display: inline-block; margin-top: 4px; }
+.bootstrap-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 5px; border: 1px solid #674d32; border-radius: 5px; background: #33271c; color: #f3cb92; font-size: 10px; white-space: nowrap; }
+.bootstrap-pill .status-dot { width: 5px; height: 5px; }
+.bootstrap-pill:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+.bootstrap-tooltip { position: absolute; z-index: 1; left: -36px; bottom: 100%; width: 187px; padding: 8px; border: 1px solid #674d32; border-radius: 6px; background: #2b241e; color: #fae1be; font-size: 11px; line-height: 1.5; visibility: hidden; }
+.bootstrap-indicator:hover .bootstrap-tooltip, .bootstrap-indicator:focus-within .bootstrap-tooltip { visibility: visible; }
+.form-grid .issuer-scope { grid-column: 1 / -1; }
+.issuer-scope select { height: auto; }
+.issuer-scope small { color: var(--muted); }
 .operator-avatar { flex: none; display: grid; place-items: center; width: 35px; height: 35px; background: #21374b; border: 1px solid #3c526b; border-radius: 50%; color: #b5c8e1; }
 .signout { flex: none; color: var(--muted) !important; }
 .mobile-close, .menu-toggle, .nav-scrim { display: none !important; }
@@ -316,14 +325,16 @@ td .small { margin-top: 3px; }
 .bar { height: 6px; width: 100%; margin-top: 7px; background: #29384c; border-radius: 4px; overflow: hidden; }
 .bar > span { display: block; height: 100%; border-radius: 4px; background: var(--teal); }
 .budget.exhausted .bar > span { background: var(--amber); }
-.risk-visual { --risk-color:#72b7d9; display: flex; flex-direction: column; gap: 6px; min-width: 55px; max-width: 87px; }
+.risk-visual { --risk-color:var(--teal); display: flex; flex-direction: column; gap: 5px; min-width: 55px; max-width: 87px; }
 .risk-visual.medium { --risk-color:var(--amber); }
-.risk-visual.high { --risk-color:var(--red); }
+.risk-visual.high { --risk-color:#ffab87; }
+.risk-visual.critical { --risk-color:var(--red); }
 .risk-value { display: flex; align-items: baseline; gap: 3px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .risk-value strong { font-size: 21px; line-height: 1; letter-spacing: -.05em; font-weight: 660; color: var(--risk-color); }
 .risk-value span { font-size: 10px; color: #819bb6; }
 .risk-track { height: 4px; border-radius: 3px; background: #2b394e; overflow: hidden; }
 .risk-track > span { display: block; height: 100%; background: var(--risk-color); border-radius: 3px; }
+.risk-tier { color: var(--risk-color); font-size: 10px; font-weight: 650; }
 .incident-list { min-width: 0; }
 .incident-row { display: grid; grid-template-columns: 105px minmax(0,1fr) 135px 115px 17px; align-items: center; gap: 15px; width: 100%; min-width: 0; background: transparent; border: 0; border-bottom: 1px solid var(--line-soft); padding: 16px 18px; color: var(--text); text-align: left; }
 .incident-row:last-child { border-bottom: 0; }
@@ -331,6 +342,7 @@ td .small { margin-top: 3px; }
 .incident-entity { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .incident-entity > strong { font-size: 13px; font-weight: 650; overflow-wrap: anywhere; }
 .incident-entity > span, .incident-entity > small { font-size: 11px; line-height: 1.45; color: #8da7c1; overflow-wrap: anywhere; }
+.incident-entity > .incident-trigger { align-self: flex-start; padding: 2px 6px; border: 1px solid #455b72; border-radius: 5px; background: #23354a; color: #d5e6fa; font-size: 10px; font-weight: 650; }
 .incident-confidence { display: flex; flex-direction: column; gap: 5px; }
 .incident-confidence small { color: #90a7bf; font-size: 10.5px; }
 .incident-confidence strong { font-size: 13px; font-variant-numeric: tabular-nums; font-weight: 620; color: #b9cee6; }

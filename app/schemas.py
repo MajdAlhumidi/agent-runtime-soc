@@ -51,8 +51,15 @@ class CredentialCreate(Contract):
 
 class OperatorCreate(Contract):
     label: Identifier
-    role: Literal["owner", "analyst", "responder", "viewer"]
+    role: Literal["owner", "analyst", "responder", "viewer", "session_issuer"]
     ttl_seconds: Annotated[int, Field(strict=True, ge=60, le=2_592_000)] = 86400
+    allowed_agent_ids: Annotated[list[Identifier], Field(min_length=1, max_length=100)] | None = None
+
+    @model_validator(mode="after")
+    def validate_agent_scope(self):
+        if (self.role == "session_issuer") != (self.allowed_agent_ids is not None):
+            raise ValueError("Session issuers require an explicit agent allowlist")
+        return self
 
 
 class PolicyDraftRequest(Contract):
@@ -85,6 +92,17 @@ class SessionCreate(Contract):
     approved_task: Identifier
     budget_limit: Budget
     ttl_seconds: Annotated[int, Field(strict=True, ge=60, le=604800)] = 86400
+    external_conversation_id: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None
+    reuse_active: Annotated[bool, Field(strict=True)] = False
+
+    @model_validator(mode="after")
+    def validate_conversation(self):
+        conversation_id = self.external_conversation_id
+        if self.reuse_active and conversation_id is None:
+            raise ValueError("Reusing a session requires a conversation identifier")
+        if conversation_id is not None and (not conversation_id.strip() or not conversation_id.isprintable()):
+            raise ValueError("Use a printable opaque conversation identifier")
+        return self
 
 
 class AgentSecurityContext(Contract):

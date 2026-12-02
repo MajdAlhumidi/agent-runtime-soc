@@ -27,7 +27,8 @@ def evaluate_event(event: SecurityEvent) -> Signal | None:
     if event.event_type == "policy.decision" and event.decision == "DENY":
         if event.reason_code == "BUDGET_EXHAUSTED":
             return Signal("budget_limit", 25, 1.0, "The recorded request exceeded the remaining policy budget.")
-        if event.reason_code in {"ACTION_NOT_PERMITTED", "INVALID_OR_UNSUPPORTED_ACTION", "REQUEST_CONFLICT", "SESSION_NOT_AVAILABLE", "INVALID_POLICY"}:
+        if event.reason_code in {"ACTION_NOT_PERMITTED", "INVALID_OR_UNSUPPORTED_ACTION", "REQUEST_CONFLICT",
+                                 "REQUEST_BOUND_TO_PREVIOUS_SESSION", "SESSION_NOT_AVAILABLE", "INVALID_POLICY"}:
             return Signal("authorization_review", 35, 1.0, "The security core recorded a rejected action or invalid authorization context.")
     if event.event_type == "auth.rejected":
         return Signal("authentication_review", 20, 1.0, "Authentication did not establish a trusted principal.")
@@ -98,7 +99,10 @@ class DetectionEngine:
     def incidents(self):
         self.process_once()
         with self.core.db.read() as c:
-            rows = c.execute("""SELECT i.*,a.name AS agent_name,(SELECT COUNT(*) FROM incident_evidence e WHERE e.incident_id=i.incident_id) AS evidence_count
+            rows = c.execute("""SELECT i.*,a.name AS agent_name,
+                         (SELECT COUNT(*) FROM incident_evidence e WHERE e.incident_id=i.incident_id) AS evidence_count,
+                         (SELECT e.signal FROM incident_evidence e JOIN events j USING(event_id)
+                            WHERE e.incident_id=i.incident_id ORDER BY j.seq LIMIT 1) AS trigger_signal
                          FROM incidents i LEFT JOIN agents a USING(agent_id) ORDER BY i.updated_at DESC LIMIT 300""").fetchall()
             return [dict(row) for row in rows]
 

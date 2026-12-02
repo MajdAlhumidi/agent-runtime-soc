@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { chromium } from 'playwright';
 import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+if (!process.env.SOC_SMOKE_BASE) {
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const windows = process.platform === 'win32';
+  const venv = join(root, '.venv', windows ? 'Scripts/python.exe' : 'bin/python');
+  const python = process.env.SOC_SMOKE_PYTHON || (existsSync(venv) ? venv : windows ? 'python' : 'python3');
+  const result = spawnSync(python, ['-m', 'scripts.ui_smoke'], {cwd: root, stdio: 'inherit'});
+  if (result.error) console.error('Unable to start the Python smoke fixture. Set SOC_SMOKE_PYTHON to its interpreter.');
+  process.exit(result.status ?? 1);
+}
 
 const base = process.env.SOC_SMOKE_BASE;
 const admin = process.env.SOC_SMOKE_ADMIN_KEY;
@@ -35,9 +49,16 @@ try {
   await page.getByText('Browser demo agent',{exact:true}).first().waitFor();
   await page.getByTestId('activity-chart').waitFor();
   await page.getByTestId('decision-distribution').waitFor();
+  const bootstrap = page.getByTestId('bootstrap-credential');
+  await bootstrap.focus();
+  assert.match(await page.getByRole('tooltip').innerText(), /Provision named operator keys/);
+  await page.getByTestId('incident-trigger').filter({hasText:'Agent reported'}).first().waitFor();
+  assert.equal(await page.locator('.incident-row').first().locator('.risk-tier').textContent(), 'Low');
   for (const range of ['24h','7d','Recent']) {
     const button=page.getByRole('group',{name:'Activity chart time range'}).getByRole('button',{name:range,exact:true});
     await button.click(); assert.equal(await button.getAttribute('aria-pressed'),'true');
+    assert.equal(await page.getByTestId('activity-policy-count').textContent(), '1');
+    await page.getByTestId('decision-distribution').getByRole('img',{name:'1 loaded decisions, 0 allowed, 0 denied, 1 require approval'}).waitFor();
   }
   await page.screenshot({path:`${output}/overview.png`,fullPage:true});
   await page.getByTestId('nav-approvals').click();
@@ -67,6 +88,10 @@ try {
   await page.locator('.drawer').evaluate(el=>{el.scrollTop=0;});
   await page.screenshot({path:`${output}/approved-trace.png`,fullPage:true});
   await page.getByRole('button',{name:'Close details'}).click();
+  await page.getByTestId('nav-overview').click();
+  await page.getByTestId('decision-distribution').getByRole('img',{name:'1 loaded decisions, 1 allowed, 0 denied, 0 require approval'}).waitFor();
+  assert.equal(await page.getByTestId('activity-policy-count').textContent(), '1');
+  assert.match(await page.getByTestId('activity-other-count').evaluate(el=>el.parentElement.title), /authentication rejections/);
   await page.getByTestId('nav-agents').click();
   const sessionRow=page.getByRole('row').filter({hasText:'Browser demo agent'}).filter({hasText:'Freeze session'});
   await sessionRow.getByRole('button',{name:'Freeze session'}).click();
@@ -121,6 +146,21 @@ try {
   assert.ok(analystKey.startsWith('opk_'));
   await page.getByTestId('issued-credential').getByRole('button',{name:'Dismiss'}).click();
   await page.getByText('browser-analyst',{exact:true}).waitFor();
+  await page.getByLabel('Operator label').fill('browser-session-issuer');
+  await page.getByLabel('Operator role').selectOption('session_issuer');
+  assert.equal(await page.getByTestId('issue-operator').isDisabled(), true);
+  await page.getByLabel('Allowed agents').selectOption({label:'Browser demo agent'});
+  await page.getByTestId('issue-operator').click();
+  await page.getByTestId('issued-credential').waitFor();
+  const issuerKey = await page.getByLabel('New credential',{exact:true}).inputValue();
+  await page.getByTestId('issued-credential').getByRole('button',{name:'Dismiss'}).click();
+  const issuerPage = await localPage({viewport:{width:1280,height:850}});
+  await issuerPage.goto(base);
+  await issuerPage.getByTestId('admin-key').fill(issuerKey);
+  await issuerPage.getByRole('button',{name:'Open security console'}).click();
+  await issuerPage.getByRole('alert').filter({hasText:'This key is for the session API'}).waitFor();
+  assert.equal(await issuerPage.getByTestId('nav-overview').count(), 0);
+  await issuerPage.close();
   await page.evaluate(()=>window.scrollTo(0,0));
   await page.screenshot({path:`${output}/identity-v2.png`,fullPage:true});
 
@@ -129,6 +169,8 @@ try {
   await reviewer.goto(base);
   await reviewer.getByTestId('admin-key').fill(analystKey);
   await reviewer.getByRole('button',{name:'Open security console'}).click();
+  await reviewer.getByTestId('activity-chart').waitFor();
+  assert.equal(await reviewer.getByTestId('bootstrap-credential').count(), 0);
   await reviewer.getByTestId('nav-governance').click();
   await reviewer.getByRole('button',{name:'Approve exact policy'}).waitFor();
   assert.equal(await reviewer.getByTestId('create-policy-draft').count(),0);
@@ -210,7 +252,7 @@ try {
   assert.equal(downloaded.suggestedFilename(),'agent-soc-events.ndjson');
   const exported=await readFile(await downloaded.path(),'utf8');
   assert.ok(exported.trim().split('\n').map(line=>JSON.parse(line)).length>0);
-  assert.ok(!exported.includes(admin)&&!exported.includes(agent)&&!exported.includes(analystKey));
+  assert.ok(!exported.includes(admin)&&!exported.includes(agent)&&!exported.includes(analystKey)&&!exported.includes(issuerKey));
   await page.evaluate(()=>window.scrollTo(0,0));
   await page.screenshot({path:`${output}/events-redesign.png`});
 
@@ -250,5 +292,5 @@ try {
   assert.equal(await viewerPage.getByRole('button',{name:'Freeze session',exact:true}).first().isDisabled(),true);
   await viewerPage.close();
   assert.equal(pageErrors.length,0);
-  console.log('Chrome smoke passed: existing end-to-end controls, real-data charts, filters, pagination, NDJSON download, keyboard drawer, nine mobile views, scoped viewer actions.');
+  console.log('Chrome smoke passed: decision parity, evidence badges, bootstrap guidance, session issuer identity, approvals, telemetry, policy governance, NDJSON, keyboard drawer, and nine mobile views.');
 } finally { await browser.close(); }
