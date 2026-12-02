@@ -63,12 +63,13 @@ approve for production pilots and enterprise rollouts.
 - Keep backward compatibility for existing API contracts; version any breaking
   change (`/v1` stays stable; add new fields as optional).
 - Persistence and tenancy: all new persistence code goes through the
-  storage/repository interface (introduced in sub-phase 1.0). Every table
-  carries `tenant_id TEXT NOT NULL DEFAULT 'default'` (always derived
-  server-side, never from client input), existing and new unique constraints
-  (including `request_id` idempotency) are composite `(tenant_id, ...)`, and
-  every query goes through the single tenant-context helper even before
-  multi-tenancy is enabled. No raw SQL in handlers.
+  storage/repository interface (introduced in sub-phase 1.0). The migration
+  ledger (`schema_migrations`) and installation/bootstrap metadata are
+  installation-global. Every domain table carries
+  `tenant_id TEXT NOT NULL DEFAULT 'default'`, derived server-side, with
+  composite `(tenant_id, ...)` unique and foreign keys, including request ID
+  idempotency. Route domain queries through one tenant-context helper before
+  multi-tenancy is enabled. Keep SQL inside the storage layer.
 - Sensitive data registry: every sub-phase that adds a column holding sensitive
   data must register it in the central `sensitive_columns` registry (introduced
   in sub-phase 1.0) so sub-phase 2.6 (Encryption at Rest) covers all of them
@@ -79,6 +80,8 @@ approve for production pilots and enterprise rollouts.
   migration (`PRAGMA foreign_keys = OFF` set outside the transaction, create new
   table, copy rows, drop/rename, run `PRAGMA foreign_key_check`, and verify
   row-count and content checksum before and after, then re-enable foreign keys).
+  Preserve the exact historical digest inputs in `app/audit.py` and verify
+  identical journal heads and event sequences before and after table rebuilds.
   Provide a tested rollback or backup-and-restore verification using
   `scripts/backup_sqlite.py`. Alembic replaces the runner in sub-phase 3.2.
 - Performance: gateway overhead must stay within the budget defined in Phase 0

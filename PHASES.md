@@ -37,6 +37,9 @@ Order of work:
 
 # PHASE 1 — FOUNDATIONS AND PILOT HARDENING
 
+The hosted CI remediation run on Linux must pass before the maintainer approves
+Phase 1.0.
+
 ## 1.0 Foundations (characterization tests, storage interface, migrations, tenant context)
 - **Step 1 (Pre-refactor characterization commit — mandatory before touching `db.py` or `core.py`):**
   Add concurrency and atomicity characterization tests covering:
@@ -51,15 +54,20 @@ Order of work:
   changing runtime behavior. Preserve all atomic `BEGIN IMMEDIATE` guarantees.
 - **Step 3 (Versioned migrations & composite tenant constraints):**
   Add the versioned migration runner (`schema_migrations`, numbered, idempotent)
-  and establish baseline migration `0001`, followed by migration `0002` adding
-  `tenant_id TEXT NOT NULL DEFAULT 'default'` (always derived server-side, never
-  from client input) and routing all queries through a single tenant-context
-  helper. Multi-tenancy stays disabled (single `'default'` tenant) until 3.3.
-  Constraint changes that SQLite cannot `ALTER` must use a tested table-rebuild
-  migration (`PRAGMA foreign_keys = OFF` outside the transaction, create new,
+  and establish baseline migration `0001`. Keep `schema_migrations` and
+  installation/bootstrap metadata installation-global. Migration `0002` adds
+  `tenant_id TEXT NOT NULL DEFAULT 'default'` to every domain table, including
+  agents, credentials, sessions, policies and drafts, decisions, outcomes,
+  journal records and checkpoints, approvals, memory, and incidents and cases.
+  Derive tenant scope on the server and route domain queries through one
+  tenant-context helper. Operate with the single `'default'` tenant until 3.3.
+  Use composite `(tenant_id, ...)` unique and foreign keys, including request ID
+  idempotency. Constraint changes that SQLite cannot `ALTER` must use a tested
+  table rebuild (`PRAGMA foreign_keys = OFF` outside the transaction, create new,
   copy, drop, rename, `PRAGMA foreign_key_check`, and row-count/checksum
-  verification before and after). Existing unique constraints (including
-  `request_id` idempotency) become composite `(tenant_id, ...)`.
+  verification before and after). Preserve the exact historical digest inputs
+  in `app/audit.py` and require identical verification and chain heads before
+  and after the rebuild.
 - **Step 4 (Sensitive columns registry):**
   Introduce a central `sensitive_columns` registry seeded with current sensitive
   database columns. Every later sub-phase adding sensitive columns must register
@@ -73,20 +81,25 @@ Order of work:
   row counts, checksums, `PRAGMA foreign_key_check`) and via `scripts/backup_sqlite.py`
   restore.
 
-## 1.1 Shadow / Monitor-Only Mode
-- Per-agent and per-policy `enforcement_mode`: `enforce | shadow`.
-- Strict boundary: in `shadow` mode, ONLY policy-engine decisions soften to
-  `would_deny` / `would_require_approval` (logged as durable audit events while
-  allowing execution). Authentication, RBAC, budget limits, idempotency, and
-  `409 SESSION_FROZEN` kill switches ALWAYS remain strictly enforced.
-- Add a "Shadow Report" API + console view showing what would have been blocked,
-  grouped by policy, tool, and agent; exportable as CSV/JSON.
-- Promotion flow (`shadow` -> `enforce`) requires an authorized actor and a
+## 1.1 Candidate Policy Shadowing
+- Evaluate a versioned per-agent candidate alongside the effective policy.
+  The effective policy continues to govern live dispatch, claims, charges,
+  single-use approvals, and freezes. Authentication, RBAC, and idempotency
+  remain enforced in all cases.
+- Record `policy.shadow_evaluated` with the effective and candidate versions
+  and the candidate result, including `would_deny` or `would_require_approval`.
+  The event is evidence for analysis and reviewed promotion.
+- Add a Shadow Report API and console view grouped by policy, tool, and agent,
+  with CSV and JSON exports.
+- Promotion uses reviewed policy activation by an authorized actor with a
   recorded reason in the audit journal.
-- Negative tests: shadow mode must never bypass auth, RBAC, budget, idempotency,
-  or freeze.
+- Verify effective denies, approval binding and consumption, budgets, claims,
+  authentication, RBAC, idempotency, and frozen states with a candidate present.
 
 ## 1.2 Credential Brokering and Egress Isolation
+- Scope the initial brokered connector to a read-only public or store catalogue.
+  Keep On-Behalf-Of in Phase 2. Revisit the scope before selecting any
+  user-scoped CRM connector.
 - Agents never receive real upstream LLM keys or tool credentials.
 - Add a `credential_broker` module wired into both the LLM and Tool/MCP gateways:
   stores secret references (env / file / pluggable provider interface with a
@@ -212,8 +225,10 @@ Order of work:
 ## 2.7c Circuit Breakers
 - Loop detection, cost anomalies, and behavioral drift versus a per-agent
   baseline => automatic scoped throttle or freeze (tool, session, or agent level).
-- Automatic freezes must use the existing scoped kill switch semantics and
-  require an authorized actor + reason to lift.
+- Automatic freezes use the existing scoped kill switch and authorized lift.
+  Add an optional, bounded operator-supplied unfreeze reason to request and
+  audit metadata. Preserve existing attribution and the service reason code for
+  clients that omit the field.
 
 ## 2.8 Agent Inventory and Risk Tiering
 - Agent inventory with risk tiers (based on tools, data sensitivity, autonomy).
@@ -245,10 +260,10 @@ Order of work:
   needed, such as distributed rate limits).
 
 ## 3.3 Multi-Tenancy
-- Activate `tenant_id` enforcement centrally across every table and query path
-  (never rely on per-handler filtering), replacing the `'default'` single-tenant
-  assumption with strict per-tenant isolation. Isolate keys, policies, agents,
-  budgets, and audit streams per tenant.
+- Activate `tenant_id` enforcement centrally across all tenant-owned domain
+  tables and query paths. Preserve installation-global migration and bootstrap
+  metadata. Replace the `'default'` single-tenant assumption with strict
+  per-tenant isolation for keys, policies, agents, budgets, and audit streams.
 - Cross-tenant negative security tests attempting IDOR and key-reuse attacks.
 
 ## 3.4 Signed Checkpoints, WORM Archival and Legal Hold
