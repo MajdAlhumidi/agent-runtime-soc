@@ -20,13 +20,15 @@ const base = process.env.SOC_SMOKE_BASE;
 const admin = process.env.SOC_SMOKE_ADMIN_KEY;
 const agent = process.env.SOC_SMOKE_AGENT_TOKEN;
 const session = process.env.SOC_SMOKE_SESSION;
+const expiredSession = process.env.SOC_SMOKE_EXPIRED_SESSION;
 const requestId = process.env.SOC_SMOKE_REQUEST;
 const output = process.env.SOC_SMOKE_OUTPUT;
 // This is a local-only integration test. Reject any non-loopback service
 // origin, suppress browser background networking, and block off-origin page
 // requests. The unroutable local proxy is a second guard for background traffic.
 assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(base),'The smoke service must be a loopback origin');
-const browser = await chromium.launch({channel:'chrome',headless:true,proxy:{server:'http://127.0.0.1:9',bypass:'127.0.0.1,localhost'},args:[
+const useChromium = process.env.SOC_SMOKE_BROWSER === 'chromium';
+const browser = await chromium.launch({...(!useChromium ? {channel:'chrome'} : {}),headless:true,proxy:{server:'http://127.0.0.1:9',bypass:'127.0.0.1,localhost'},args:[
   '--disable-background-networking','--disable-component-update','--disable-sync','--disable-domain-reliability','--metrics-recording-only','--no-pings','--no-first-run','--disable-default-apps',
   '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1','--disable-features=MediaRouter,OptimizationHints,AutofillServerCommunication,Translate,NetworkTimeServiceQuerying',
 ]});
@@ -93,11 +95,10 @@ try {
   assert.equal(await page.getByTestId('activity-policy-count').textContent(), '1');
   assert.match(await page.getByTestId('activity-other-count').evaluate(el=>el.parentElement.title), /authentication rejections/);
   await page.getByTestId('nav-agents').click();
-  const sessionRow=page.getByRole('row').filter({hasText:'Browser demo agent'}).filter({hasText:'Freeze session'});
-  await sessionRow.getByRole('button',{name:'Freeze session'}).click();
-  const resume=page.getByRole('row').filter({hasText:'Browser demo agent'}).getByRole('button',{name:'Resume session'});
-  await resume.waitFor();await resume.click();
-  await page.getByRole('row').filter({hasText:'Browser demo agent'}).getByRole('button',{name:'Freeze session'}).waitFor();
+  const sessionRow=page.getByRole('row').filter({has:page.locator(`code[title="${session}"]`)});
+  await sessionRow.getByRole('button',{name:'Freeze session',exact:true}).click();
+  await sessionRow.getByRole('button',{name:'Unfreeze session',exact:true}).click();
+  await sessionRow.getByRole('button',{name:'Freeze session',exact:true}).waitFor();
   await page.getByTestId('nav-events').click();
   const liveResponse=await fetch(`${base}/v1/runtime/observe`,{method:'POST',headers:{Authorization:`Bearer ${agent}`,'Content-Type':'application/json'},body:JSON.stringify({session_id:session,observation_id:'browser-live-observation',category:'local_tool',result:'completed',byte_count:8})});
   assert.equal(liveResponse.status,200);
@@ -155,10 +156,20 @@ try {
   const issuerKey = await page.getByLabel('New credential',{exact:true}).inputValue();
   await page.getByTestId('issued-credential').getByRole('button',{name:'Dismiss'}).click();
   const issuerPage = await localPage({viewport:{width:1280,height:850}});
+  const issuerRequests = [];
+  issuerPage.on('request', request => {
+    const url = new URL(request.url());
+    if (url.origin === base && (url.pathname.startsWith('/admin/') || url.pathname === '/health')) {
+      issuerRequests.push(`${request.method()} ${url.pathname}`);
+    }
+  });
   await issuerPage.goto(base);
   await issuerPage.getByTestId('admin-key').fill(issuerKey);
   await issuerPage.getByRole('button',{name:'Open security console'}).click();
   await issuerPage.getByRole('alert').filter({hasText:'This key is for the session API'}).waitFor();
+  await issuerPage.waitForLoadState('networkidle');
+  assert.deepEqual(issuerRequests, ['GET /admin/me']);
+  assert.equal(await issuerPage.getByTestId('admin-key').inputValue(), '');
   assert.equal(await issuerPage.getByTestId('nav-overview').count(), 0);
   await issuerPage.close();
   await page.evaluate(()=>window.scrollTo(0,0));
@@ -209,6 +220,34 @@ try {
   const adminHeaders={Authorization:`Bearer ${admin}`,'Content-Type':'application/json'};
   async function get(path,headers=adminHeaders){const response=await fetch(`${base}${path}`,{headers});assert.equal(response.status,200);return response.json();}
   async function send(path,body,headers=adminHeaders,expected=200){const response=await fetch(`${base}${path}`,{method:'POST',headers,body:JSON.stringify(body)});assert.equal(response.status,expected);return response.json();}
+
+  const responder = await send('/admin/operators',{label:'browser-responder',role:'responder'},adminHeaders,201);
+  const responderPage = await localPage({viewport:{width:1280,height:850}});
+  responderPage.on('pageerror',()=>pageErrors.push('Responder page error'));
+  // Simulate an expired session outside the recent list. The exact-ID lookup uses the live API.
+  await responderPage.route(`${base}/admin/sessions`, async route => {
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    const sessions = await response.json();
+    await route.fulfill({response,json:sessions.filter(item=>item.session_id!==expiredSession)});
+  });
+  await responderPage.goto(base);
+  await responderPage.getByTestId('admin-key').fill(responder.operator_token);
+  await responderPage.getByRole('button',{name:'Open security console'}).click();
+  await responderPage.getByTestId('nav-agents').click();
+  const search = responderPage.getByRole('textbox',{name:'Filter agents and sessions'});
+  await search.waitFor();
+  const expiredRow = responderPage.getByRole('row').filter({has:responderPage.locator(`code[title="${expiredSession}"]`)});
+  assert.equal(await expiredRow.count(), 0);
+  await search.fill(expiredSession);
+  await expiredRow.getByText('Lease expired',{exact:true}).waitFor();
+  await expiredRow.getByRole('button',{name:'Unfreeze session',exact:true}).click();
+  await expiredRow.getByText('closed',{exact:true}).waitFor();
+  const audit = (await get('/admin/events?limit=250')).find(event=>event.session_id===expiredSession&&event.reason_code==='SESSION_UNFROZEN');
+  assert.equal(audit?.actor_id, responder.operator_id);
+  assert.deepEqual(audit?.details, {previous_state:'frozen',state:'closed'});
+  await responderPage.close();
+
   const policyHistory=await get(`/admin/agents/${agentContext.agent_id}/policies`);
   const manifest=policyHistory.versions.find(v=>v.version===policyHistory.active_version).policy;
   for (const [name,framework] of [['Sales assistant · Demo','langchain'],['Support agent · Demo','python'],['Inventory agent · Demo','python']]) {
@@ -292,5 +331,5 @@ try {
   assert.equal(await viewerPage.getByRole('button',{name:'Freeze session',exact:true}).first().isDisabled(),true);
   await viewerPage.close();
   assert.equal(pageErrors.length,0);
-  console.log('Chrome smoke passed: decision parity, evidence badges, bootstrap guidance, session issuer identity, approvals, telemetry, policy governance, NDJSON, keyboard drawer, and nine mobile views.');
+  console.log(`${useChromium ? 'Chromium' : 'Chrome'} smoke passed: issuer login isolation, responder unfreeze, decision parity, bootstrap guidance, approvals, governance, NDJSON, keyboard drawer, and nine mobile views.`);
 } finally { await browser.close(); }

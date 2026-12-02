@@ -8,7 +8,7 @@ from app.db import Database, SCHEMA, StoreUnavailable
 from app.events import EventCollector
 from app.main import create_app
 from app.security import issue_key, canonical_json, now, new_id
-from scripts.backup import backup_database, verify_database
+from scripts.backup_sqlite import backup_database, verify_database
 from .conftest import action, policy, register
 from .test_gateways import chat_body
 from .test_configured_inference import configured

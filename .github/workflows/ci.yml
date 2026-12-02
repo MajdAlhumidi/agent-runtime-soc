@@ -1,0 +1,151 @@
+name: Agent Runtime SOC CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend Tests & Security Invariants
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f pyproject.toml ]; then
+            pip install -e ".[dev]" || pip install -e .
+          fi
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+          if [ -f requirements-dev.txt ]; then
+            pip install -r requirements-dev.txt
+          fi
+          pip install pytest
+
+      - name: Verify security invariants in codebase
+        run: |
+          python - <<'PY'
+          import pathlib, sys
+
+          app_files = list(pathlib.Path("app").rglob("*.py"))
+          combined = "\n".join(p.read_text(encoding="utf-8") for p in app_files)
+
+          required = [
+              "BEGIN IMMEDIATE",
+              "journal_mode",
+              "compare_digest",
+          ]
+          missing = [token for token in required if token not in combined]
+          if missing:
+              print(f"Missing required security invariants in app/: {missing}")
+              sys.exit(1)
+          print("All core security invariants verified in app/.")
+          PY
+
+      - name: Run pytest suite
+        run: pytest -v --durations=10
+
+  frontend:
+    name: Frontend Build & UI Smoke
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Run telemetry & Chrome UI smoke tests
+        run: npm run test:ui-smoke
+
+  docker-linux-verify:
+    name: Docker Build & Live Linux Verification
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate ephemeral CI environment file
+        run: |
+          (
+            umask 077
+            printf 'SOC_ADMIN_KEY=%s\n' "$(openssl rand -hex 32)" > .env
+          )
+
+      - name: Validate compose.yaml
+        run: docker compose config --quiet
+
+      - name: Build and start container (wait for ready healthcheck)
+        run: docker compose up -d --build --wait
+
+      - name: Verify /health returns ready
+        run: |
+          python3 - <<'PY'
+          import json, sys, urllib.request
+
+          with urllib.request.urlopen("http://127.0.0.1:8765/health", timeout=10) as resp:
+              body = json.loads(resp.read().decode("utf-8"))
+              print("Health response:", body)
+              if resp.status != 200 or body.get("status") != "ready":
+                  sys.exit(1)
+          PY
+
+      - name: Verify non-root container user and writable volume
+        run: |
+          UID_VAL="$(docker compose exec -T soc id -u)"
+          echo "Container UID: $UID_VAL"
+          test "$UID_VAL" != "0"
+
+      - name: Verify loopback-only host port binding
+        run: |
+          PORTS="$(docker compose port soc 8765)"
+          echo "Bound port: $PORTS"
+          echo "$PORTS" | grep -q "^127\.0\.0\.1:8765$"
+
+      - name: Run multi-agent demo inside Linux container
+        run: docker compose exec -T soc python -m demo_agents.demo
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail=150
+
+      - name: Tear down containers and volumes
+        if: always()
+        run: docker compose down -v

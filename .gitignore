@@ -6,12 +6,10 @@ __pycache__/
 .env.*
 !.env.example
 data/
+backups/
 *.db
 *.db-*
-*.sqlite
-*.sqlite-*
-*.sqlite3
-*.sqlite3-*
+*.sqlite*
 *.log
 node_modules/
 frontend/dist/

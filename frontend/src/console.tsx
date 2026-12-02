@@ -139,7 +139,7 @@ export function Console({adminKey,logout}:{adminKey:string;logout:()=>void}) {
           {!loaded?<><div className="metrics skeleton-metrics" aria-hidden="true">{[0,1,2,3].map(index=><div className="skeleton-card" key={index}><div/><span/></div>)}</div><Panel title={syncError?'Security records unavailable':'Loading security records'}><Empty icon="server">{syncError?'The service did not return a complete snapshot. Refresh to reconnect.':'Synchronizing the authenticated runtime workspace…'}</Empty></Panel></>:<>
             {tab==='Overview'&&<Overview data={data} snapshot={(lastSync||Date.now())/1000} onNavigate={navigate} onEvent={openEvent} onTrace={id=>void openTrace(id)} onIncident={id=>void openIncident(id)}/>}
             {tab==='Events'&&<EventsView events={data.events} agents={data.agents} adminKey={adminKey} onOpen={openEvent} onTrace={id=>void openTrace(id)} onError={report}/>}
-            {tab==='Agents'&&<AgentsView agents={data.agents} sessions={data.sessions} canRespond={canRespond} busy={busy} onState={s=>void changeSession(s)}/>}
+            {tab==='Agents'&&<AgentsView agents={data.agents} sessions={data.sessions} adminKey={adminKey} canRespond={canRespond} busy={busy} onState={s=>void changeSession(s)} onError={report}/>}
             {tab==='Decisions'&&<DecisionsView decisions={data.decisions} onTrace={id=>void openTrace(id)}/>}
             {tab==='Incidents'&&<IncidentsView incidents={data.incidents} onOpen={id=>void openIncident(id)}/>}
             {tab==='Approvals'&&<ApprovalsView pending={data.pending} busy={busy} canRespond={canRespond} onApprove={p=>void approve(p)} onReject={p=>void reject(p)} onTrace={id=>void openTrace(id)}/>}

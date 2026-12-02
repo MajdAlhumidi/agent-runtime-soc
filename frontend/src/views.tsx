@@ -1,4 +1,4 @@
-import {useState} from 'react';
+import {useEffect, useState} from 'react';
 import {api, label, percent, short, timestamp, RequestError} from './api';
 import {Icon} from './icons';
 import {Badge, Callout, Empty, KeyValue, Metric, Pager, Panel, SearchField, usePage} from './ui';
@@ -72,10 +72,29 @@ export function DecisionsView({decisions,onTrace}: {decisions: Decision[]; onTra
   </>;
 }
 
-export function AgentsView({agents,sessions,canRespond,busy,onState}: {agents:Agent[];sessions:Session[];canRespond:boolean;busy:boolean;onState:(s:Session)=>void}) {
+export function AgentsView({agents,sessions,adminKey,canRespond,busy,onState,onError}: {
+  agents:Agent[];sessions:Session[];adminKey:string;canRespond:boolean;busy:boolean;
+  onState:(s:Session)=>void;onError:(error:unknown)=>void;
+}) {
   const [query,setQuery] = useState(''),[state,setState] = useState('all');
+  const [lookup,setLookup] = useState<{id:string;session:Session|null}|null>(null);
+  const search = query.trim().toLowerCase();
+  const lookupId = /^[a-f0-9]{32}$/.test(search) && !sessions.some(s=>s.session_id===search) ? search : '';
+  useEffect(()=>{
+    if (!lookupId) return;
+    const controller = new AbortController();
+    api<Session[]>(adminKey,`/admin/sessions?session_id=${lookupId}`,{signal:controller.signal})
+      .then(rows=>{if(!controller.signal.aborted)setLookup({id:lookupId,session:rows[0]??null});})
+      .catch(error=>{
+        if(controller.signal.aborted)return;
+        setLookup({id:lookupId,session:null});
+        onError(error);
+      });
+    return ()=>controller.abort();
+  },[adminKey,lookupId,onError,sessions]);
   const visibleAgents=agents.filter(a=>match(a,query));
-  const visibleSessions=sessions.filter(s=>(state==='all'||s.status===state)&&match(s,query));
+  const found = lookup?.id===lookupId ? lookup.session : null;
+  const visibleSessions=(found?[found]:sessions).filter(s=>(state==='all'||s.status===state)&&match(s,query));
   const page=usePage(visibleSessions,PAGE_SIZE);
   return <>
     <div className="metrics">
@@ -89,12 +108,22 @@ export function AgentsView({agents,sessions,canRespond,busy,onState}: {agents:Ag
         <td><div className="entity-cell"><span className="agent-avatar"><Icon name="agent" size={20}/></span><div className="entity-copy"><strong>{a.name}</strong><code title={a.agent_id}>{short(a.agent_id)}</code></div></div></td><td><span className="framework-tag">{a.framework}</span></td><td><div className="chip-row">{a.integrations.length?a.integrations.map(i=><span className="chip" key={i}>{label(i)}</span>):<span className="muted-text">None declared</span>}</div></td><td><div className="chip-row">{a.observed_paths.length?a.observed_paths.map(i=><span className="chip observed-chip" key={i}>{label(i)}</span>):<span className="muted-text">Not observed</span>}</div></td><td className="number-cell">v{a.policy_version}</td><td><Badge value={a.status}/></td>
       </tr>)}</tbody></table></div>:<Empty icon="agent">No matching agents. Register through the admin API or documented demo.</Empty>}
     </Panel>
-    <Panel title="Session control" subtitle="The latest 500 session records. Budgets, risk and session state are independently enforced." icon="activity" action={<select aria-label="Session state" value={state} onChange={e=>{setState(e.target.value);page.resetPage();}}><option value="all">All session states</option><option value="active">Active</option><option value="frozen">Frozen</option><option value="closed">Closed</option></select>}>
+    <Panel title="Session control" subtitle="The latest 500 sessions. Search by full session ID to find an older record." icon="activity" action={<select aria-label="Session state" value={state} onChange={e=>{setState(e.target.value);page.resetPage();}}><option value="all">All session states</option><option value="active">Active</option><option value="frozen">Frozen</option><option value="closed">Closed</option></select>}>
       {!canRespond&&<div className="panel-inline-note"><Icon name="lock" size={15}/> Read-only session controls for this operator role.</div>}
       {page.rows.length?<div className="table-scroll"><table className="session-table"><thead><tr><th>Agent / session</th><th>State</th><th>Budget credits</th><th>Heuristic risk</th><th>Confidence</th><th>Response</th></tr></thead><tbody>{page.rows.map(s=>{
         const usage=s.budget_limit>0?Math.max(0,Math.min(100,s.budget_used/s.budget_limit*100)):0;
-        return <tr key={s.session_id}><td><strong>{s.agent_name}</strong><div className="small muted-text">{s.approved_task} · <code title={s.session_id}>{short(s.session_id)}</code></div></td><td><Badge value={s.status}/></td><td><div className={`budget ${usage>=100?'exhausted':''}`}><span>{s.budget_used.toLocaleString()} / {s.budget_limit.toLocaleString()}</span><div className="bar" role="progressbar" aria-label="Session budget used" aria-valuenow={usage} aria-valuemin={0} aria-valuemax={100}><span style={{width:`${usage}%`}}/></div></div></td><td><RiskScore score={s.risk_score}/></td><td className="number-cell">{percent(s.confidence)}</td><td><button disabled={busy||!canRespond||s.status==='closed'} className={s.status==='frozen'?'secondary':'danger-outline'} onClick={()=>onState(s)}><Icon name={s.status==='frozen'?'play':'pause'} size={14}/>{s.status==='frozen'?'Resume session':'Freeze session'}</button></td></tr>;
-      })}</tbody></table></div>:<Empty>No matching session records.</Empty>}
+        const frozen=s.status==='frozen';
+        return <tr key={s.session_id}>
+          <td><strong>{s.agent_name}</strong><div className="small muted-text">{s.approved_task} · <code title={s.session_id}>{short(s.session_id)}</code></div></td>
+          <td><Badge value={s.status}/>{frozen&&s.expires_at<=Date.now()/1000&&<div className="small muted-text">Lease expired</div>}</td>
+          <td><div className={`budget ${usage>=100?'exhausted':''}`}><span>{s.budget_used.toLocaleString()} / {s.budget_limit.toLocaleString()}</span><div className="bar" role="progressbar" aria-label="Session budget used" aria-valuenow={usage} aria-valuemin={0} aria-valuemax={100}><span style={{width:`${usage}%`}}/></div></div></td>
+          <td><RiskScore score={s.risk_score}/></td>
+          <td className="number-cell">{percent(s.confidence)}</td>
+          <td><button disabled={busy||!canRespond||s.status==='closed'} className={frozen?'secondary':'danger-outline'} onClick={()=>onState(s)}>
+            <Icon name={frozen?'play':'pause'} size={14}/>{frozen?'Unfreeze session':'Freeze session'}
+          </button></td>
+        </tr>;
+      })}</tbody></table></div>:<Empty>{lookupId&&lookup?.id!==lookupId?'Looking up session…':'No matching session records.'}</Empty>}
       <Pager count={visibleSessions.length} page={page.page} pageSize={PAGE_SIZE} onPage={page.setPage}/>
     </Panel>
   </>;

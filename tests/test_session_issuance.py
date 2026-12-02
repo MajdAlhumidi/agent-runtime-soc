@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import sqlite3
+from threading import Event
 
 from fastapi.testclient import TestClient
 
@@ -8,6 +9,7 @@ from app.audit import initialize_journal
 from app.config import Settings
 from app.db import SCHEMA
 from app.events import EventCollector
+from app.gateways import llm
 from app.main import create_app
 from app.security import issue_key
 from .conftest import action, register
@@ -132,6 +134,9 @@ def test_concurrent_get_or_create_reuses_the_lease_and_persists_a_freeze(environ
 
     resumed = client.post(state_path, headers=admin, json={"state": "active"})
     assert resumed.status_code == 200 and resumed.json()["status"] == "closed"
+    release, = [event for event in client.get("/admin/events", headers=admin).json()
+                if event["session_id"] == session_id and event["reason_code"] == "SESSION_UNFROZEN"]
+    assert release["details"] == {"previous_state": "frozen", "state": "closed"}
     renewed = client.post("/admin/sessions", headers=auth, json={**args, "budget_limit": 99})
     assert renewed.status_code == 201 and renewed.json()["session_id"] != session_id
     assert renewed.json()["budget_limit"] == 99 and renewed.json()["budget_used"] == 0
@@ -140,6 +145,78 @@ def test_concurrent_get_or_create_reuses_the_lease_and_persists_a_freeze(environ
                          (session_id,)).fetchone()[0] == 1
         assert c.execute("SELECT conversation_digest FROM sessions WHERE session_id=?", (session_id,)).fetchone()[0] != args["external_conversation_id"]
     assert args["external_conversation_id"] not in client.get("/admin/events", headers=admin).text
+
+
+def test_responder_unfreezes_live_conversation_and_preserves_spent_budget(environment):
+    client, admin, _ = environment
+    agent, agent_auth = register(client, admin)
+    _, issuer_auth = issuer(client, admin, agent["agent_id"])
+    issued = client.post("/admin/operators", headers=admin, json={"role": "responder", "label": "test-responder"})
+    assert issued.status_code == 201
+    responder = issued.json()
+    responder_auth = {"Authorization": "Bearer " + responder["operator_token"]}
+    args = conversation(agent["agent_id"], budget_limit=100)
+    session = client.post("/admin/sessions", headers=issuer_auth, json=args).json()
+    session_id = session["session_id"]
+    call = client.post("/v1/tools/call", headers=agent_auth, json={
+        "session_id": session_id, "request_id": "before-freeze", "name": "catalog_lookup",
+        "arguments": {"sku": "SKU-100"},
+    })
+    assert call.json()["outcome"]["status"] == "SUCCEEDED"
+    path = f"/admin/sessions/{session_id}/state"
+    assert client.post(path, headers=admin, json={"state": "frozen"}).status_code == 200
+    assert client.post("/admin/sessions", headers=issuer_auth, json=args).status_code == 409
+    for auth, code in ((issuer_auth, 403), (agent_auth, 401)):
+        assert client.post(path, headers=auth, json={"state": "active"}).status_code == code
+    released = client.post(path, headers=responder_auth, json={"state": "active"})
+    assert released.status_code == 200 and released.json()["status"] == "active"
+    reused = client.post("/admin/sessions", headers=issuer_auth, json={**args, "budget_limit": 900, "ttl_seconds": 604800})
+    assert reused.status_code == 200
+    assert reused.json() == {**session, "budget_used": 1, "reused": True}
+    release, = [event for event in client.get("/admin/events", headers=admin).json()
+                if event["session_id"] == session_id and event["reason_code"] == "SESSION_UNFROZEN"]
+    assert release["event_type"] == "session.state_changed"
+    assert release["actor_id"] == responder["operator_id"]
+    assert release["details"] == {"previous_state": "frozen", "state": "active"}
+
+
+def test_lease_reuse_preserves_in_flight_charge_and_agent_credential(environment, monkeypatch):
+    client, admin, _ = environment
+    agent, auth = register(client, admin)
+    _, issuer_auth = issuer(client, admin, agent["agent_id"])
+    args = conversation(agent["agent_id"], budget_limit=3000)
+    session = client.post("/admin/sessions", headers=issuer_auth, json=args).json()
+    session_id = session["session_id"]
+    key_path = f"/admin/agents/{agent['agent_id']}/credentials"
+    keys = client.get(key_path, headers=admin).json()
+    started, release = Event(), Event()
+    fixture = llm.fixture_completion
+
+    def paused_completion(body):
+        started.set()
+        assert release.wait(timeout=10)
+        return fixture(body)
+
+    monkeypatch.setattr(llm, "fixture_completion", paused_completion)
+    headers = {**auth, "X-SOC-Session": session_id, "X-SOC-Request-ID": "stable-inflight-completion"}
+    body = {"model": "soc-fixture-sales", "messages": [{"role": "user", "content": "lookup SKU-100"}]}
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        in_flight = worker.submit(client.post, "/v1/chat/completions", headers=headers, json=body)
+        try:
+            assert started.wait(timeout=10)
+            contexts = client.get(f"/v1/context/{session_id}", headers=auth).json()
+            assert contexts["budget_used"] > 0
+            reused = client.post("/admin/sessions", headers=issuer_auth, json={**args, "budget_limit": 6000})
+            assert reused.status_code == 200
+            assert reused.json() == {**session, "budget_used": contexts["budget_used"], "reused": True}
+        finally:
+            release.set()
+        completed = in_flight.result(timeout=10)
+    assert completed.status_code == 200
+    assert client.get(f"/v1/context/{session_id}", headers=auth).json() == contexts
+    assert client.get(key_path, headers=admin).json() == keys
+    duplicate = client.post("/v1/chat/completions", headers=headers, json=body)
+    assert duplicate.status_code == 409 and duplicate.json()["error"]["code"] == "REQUEST_ALREADY_CLAIMED"
 
 
 def test_stable_request_ids_charge_and_dispatch_once_even_across_conversation_rotation(environment):

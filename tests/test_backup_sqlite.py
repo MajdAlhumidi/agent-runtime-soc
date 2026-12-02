@@ -1,4 +1,5 @@
 from contextlib import closing
+import json
 import os
 from pathlib import Path
 import re
@@ -11,9 +12,9 @@ import sys
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "backup_sqlite.py"
 
 
-def run_backup(source, output):
+def run_backup(source, output, *flags):
     return subprocess.run([sys.executable, "-I", "-S", str(SCRIPT), "--db", str(source),
-                           "--output-dir", str(output)], capture_output=True, text=True, timeout=20)
+                           "--output-dir", str(output), *flags], capture_output=True, text=True, timeout=20)
 
 
 def test_backup_copies_committed_wal_data_with_an_open_writer(tmp_path):
@@ -42,6 +43,9 @@ def test_backup_copies_committed_wal_data_with_an_open_writer(tmp_path):
             assert reader.execute("SELECT value FROM counters").fetchall() == [(1,)]
         assert writer.execute("SELECT value FROM counters").fetchall() == [(1,), (2,)]
         assert list(output.iterdir()) == [snapshot]
+        strict = tmp_path / "strict"
+        assert run_backup(source, strict, "--require-journal").returncode != 0
+        assert not list(strict.iterdir())
 
 
 def test_backup_failure_leaves_no_published_snapshot(tmp_path):
@@ -52,3 +56,25 @@ def test_backup_failure_leaves_no_published_snapshot(tmp_path):
     assert result.returncode != 0
     assert not list(output.iterdir())
     assert source.read_bytes() == b"this is not a sqlite database"
+
+
+def test_backup_cli_verifies_soc_journal_before_publishing(environment, tmp_path):
+    client, admin, core = environment
+    recorded = client.get("/admin/audit/verify", headers=admin).json()["head_digest"]
+    output = tmp_path / "verified"
+    created = run_backup(core.db.path, output, "--require-journal")
+    assert created.returncode == 0, created.stderr
+    snapshot, = output.iterdir()
+    verified = subprocess.run([sys.executable, "-I", "-S", str(SCRIPT), "--verify-only", "--db", str(snapshot)],
+                              capture_output=True, text=True, timeout=20)
+    assert verified.returncode == 0, verified.stderr
+    report = json.loads(verified.stdout)
+    assert report["head_digest"] == recorded
+    assert report["verified"] and report["sqlite_check"] == report["foreign_keys"] == "ok"
+
+    # SQLite integrity alone cannot detect a changed application journal checkpoint.
+    with core.db.write() as connection:
+        connection.execute("UPDATE audit_checkpoint SET head_digest=?", ("f" * 64,))
+    rejected = tmp_path / "rejected"
+    assert run_backup(core.db.path, rejected).returncode != 0
+    assert not list(rejected.iterdir())

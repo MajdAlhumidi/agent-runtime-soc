@@ -20,6 +20,8 @@ Agent and operator bearer formats are independent. Agent keys authenticate the a
 
 Named session issuers are trusted provisioning services with an explicit agent allowlist. The API limits them to session issuance and scoped metadata reads. The issuance transaction rechecks revocation and agent scope. It serializes conversation lookup, lease replacement and audit writes. Conversation bindings are digests scoped to the registered agent. A frozen binding persists until a responder clears it, and a recorded operation ID cannot be dispatched under a fresh lease for the same conversation. Existing sessions without conversation bindings keep their original request ID scope.
 
+Reusing an active conversation retains its session, expiration and consumed credits. A responder clears a freeze through the session state API or the dashboard. The same transaction records `SESSION_UNFROZEN`. On an expired conversation the state becomes `closed`, which permits the issuer to create a new lease. The full session ID lets the dashboard fetch an older record for response.
+
 ```mermaid
 flowchart TD
     O["Operator credential"] --> I["Role capability check"]

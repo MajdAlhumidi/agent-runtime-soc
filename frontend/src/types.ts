@@ -6,7 +6,7 @@ export type Agent = {
 };
 export type Session = {
   session_id: string; agent_id: string; agent_name: string; task_id: string; approved_task: string;
-  status: string; budget_used: number; budget_limit: number; risk_score: number; confidence: number;
+  status: string; expires_at: number; budget_used: number; budget_limit: number; risk_score: number; confidence: number;
 };
 export type EventRecord = {
   seq: number; event_id: string; occurred_at: number; event_type: string; source: string;

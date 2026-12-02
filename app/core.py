@@ -214,9 +214,11 @@ class SecurityCore:
                 # Clear the conversation freeze without reactivating an expired lease.
                 state = "closed"
             if row["status"] != state:
+                reason = "SESSION_UNFROZEN" if row["status"] == "frozen" else "SESSION_FROZEN"
                 c.execute("UPDATE sessions SET status=? WHERE session_id=?", (state, session_id))
                 self.events.append(c, event_type="session.state_changed", source="response", actor_type="operator",
-                    actor_id=operator.operator_id, agent_id=row["agent_id"], session_id=session_id, task_id=row["task_id"], details={"state": state})
+                    actor_id=operator.operator_id, agent_id=row["agent_id"], session_id=session_id, task_id=row["task_id"],
+                    reason_code=reason, details={"previous_state": row["status"], "state": state})
         return {"session_id": session_id, "status": state}
 
     @staticmethod

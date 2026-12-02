@@ -67,8 +67,8 @@ After the successful secure sign-in, subsequent verified, clean commits can be p
 Once V2 is running, these commands make and verify a new, non-overwriting local backup (no external upload or automatic restore):
 
 ```powershell
-.\.venv\Scripts\python.exe -m scripts.backup
-.\.venv\Scripts\python.exe -m scripts.backup --verify-only
+.\.venv\Scripts\python.exe .\scripts\backup_sqlite.py --require-journal
+.\.venv\Scripts\python.exe .\scripts\backup_sqlite.py --verify-only
 ```
 
 Backups contain the full database, including credential digests and protected memory values. Keep `data/backups` under trusted local access controls; neither the database nor backups are encrypted by this application.
@@ -122,15 +122,19 @@ These are real server-side capability checks with revocation rechecked at mutati
    {
      "agent_id": "registered-agent-id",
      "approved_task": "sales",
-     "budget_limit": 50000,
+     "budget_limit": 3000,
      "ttl_seconds": 86400,
      "external_conversation_id": "uchat:store-a:conversation-811",
      "reuse_active": true
    }
    ```
 
-3. Use the returned `session_id` for the agent token's protected calls. A new session returns HTTP 201. Reuse returns HTTP 200 and the existing budget and expiration. If the approved task differs, the request returns `409 SESSION_TASK_MISMATCH`. A frozen conversation returns `409 SESSION_FROZEN` even after expiry. A responder can clear the freeze. Clearing it after expiry leaves the old lease closed and permits a fresh session. For an unfrozen conversation, `reuse_active: false` explicitly replaces the current lease. Calls without a conversation ID retain the original session creation behavior. The server stores a digest of the external conversation identifier.
+   The example assigns 3,000 internal credits to one conversation. The model gateway charges the policy base cost plus the normalized UTF-8 request size and requested output token limit. The fixture request `lookup SKU-100` with `max_tokens: 128` costs 252 credits at base cost 1. Set the session limit using the `cost_units` observed in **Decisions** for your workload. For a tool-only task with a fixed one-credit cost, 100 credits cover up to 100 operations.
+
+3. Use the returned `session_id` for the agent token's protected calls. A new session returns HTTP 201. Reuse returns HTTP 200 with the original session, spent credits, limit and expiration. It leaves in-flight operations and the agent credential intact. If the approved task differs, the request returns `409 SESSION_TASK_MISMATCH`. For an unfrozen conversation, `reuse_active: false` explicitly replaces the current lease. The server stores a digest of the external conversation identifier.
 4. Use a stable ID per logical operation, such as `uchat:message-42:llm_1` in `X-SOC-Request-ID` or `uchat:message-42:tool_1` in the tool's `request_id` field. Preserve the same ID and canonical request parameters during retries. Use opaque IDs within the 80-character limit and include a stable namespace when several channels share an agent. An already claimed completion returns `409 REQUEST_ALREADY_CLAIMED`. A previously recorded ID presented under a new lease for the same conversation returns `REQUEST_BOUND_TO_PREVIOUS_SESSION` while that history is retained. Handle both as duplicate-delivery conditions in the webhook backend.
+
+When a conversation returns `409 SESSION_FROZEN`, an owner or responder can open **Agents → Session control** and choose **Unfreeze session**. Search by full session ID to locate records outside the latest 500. The API equivalent is `POST /admin/sessions/{session_id}/state` with `{"state":"active"}`. The journal records `session.state_changed` with reason `SESSION_UNFROZEN`, the operator ID and both states. The original lease resumes if still valid. Unfreezing after expiry closes that lease and lets the issuer create a fresh one on the next request. Session issuer keys have session API access only. Use a dashboard operator key for the browser console.
 
 Rotate the expiring issuer and agent credentials separately. Conversation renewal manages session leases and budgets. Keep agent identity, task and budget selection in the trusted backend and SOC registry.
 
@@ -148,6 +152,24 @@ Rotate the expiring issuer and agent credentials separately. Conversation renewa
 | Posture / governance | `/admin/posture`, `/admin/audit/verify`, `/admin/agents/{id}/policies`, `/policy-drafts`, `/policy-rollbacks`, `/admin/policy-changes/{change_id}/review`, `/activate`, `/admin/agents/{id}/response-policy` | Evidence-backed assessment, local integrity verification, explicit version-bound review/activation/rollback and containment authorization |
 
 The discovery and execution routes support only registered handlers. Integration configuration is distinct from observed adapter activity. The system does not observe arbitrary agent network traffic, hidden model reasoning, uninstrumented local code, or direct memory access outside its adapter. It does not grant agent-supplied identities, permissions, budget overrides or approvals. Use stable opaque request IDs that contain no sensitive values.
+
+The OpenAI SDK and LangChain's `ChatOpenAI` send `Authorization: Bearer <agent_token>` automatically when you set `api_key=agent_token`. Point the client at the SOC's `/v1` base URL and supply only the two SOC headers per request.
+
+```python
+headers = {
+    "X-SOC-Session": session_id,
+    "X-SOC-Request-ID": request_id,
+}
+reply = client.chat.completions.create(
+    model="soc-fixture-sales",
+    messages=[{"role": "user", "content": "lookup SKU-100"}],
+    max_tokens=128,
+    stream=False,
+    extra_headers=headers,
+)
+```
+
+For `ChatOpenAI` configured with `streaming=False` and `use_responses_api=False`, pass `extra_headers=headers` to `invoke` for each call. [OpenAI Python request options](https://github.com/openai/openai-python#undocumented-request-params)
 
 ### Policy and execution details
 
@@ -168,16 +190,17 @@ Run the suite after setup:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe .\scripts\check_security_invariants.py
 Push-Location frontend
 npm run check
 npm run build
 npm run test:ui-smoke
 Pop-Location
 .\.venv\Scripts\python.exe -m scripts.evaluate
-.\.venv\Scripts\python.exe -m scripts.backup --verify-only
+.\.venv\Scripts\python.exe .\scripts\backup_sqlite.py --verify-only
 ```
 
-The UI smoke command uses locally installed Chrome and Playwright, an isolated database and synthetic credentials. The backup verification command checks the local V2 database selected by `SOC_DB_PATH` (or the default path). Evaluation writes `docs/evaluation-results.json` with explicit case counts, fixture review errors, linked decisions/outcomes, and local HTTP latency. The evaluation is not a real-world attack-detection benchmark. See `docs/SECURITY_REVIEW.md` and `docs/V2_ARCHITECTURE.md` for scope and trust boundaries.
+The UI smoke command uses locally installed Chrome by default, an isolated database and synthetic credentials. GitHub Actions runs the browser suite with Node 22 and Playwright Chromium, then exercises Docker readiness, the synthetic approval demo and WAL backup permissions on Ubuntu. The backup verification command checks the V2 database selected by `SOC_DB_PATH`. Its default path is `data/soc.sqlite3`. Evaluation writes `docs/evaluation-results.json` with fixture case counts, linked decisions and outcomes, and local HTTP latency. [Security review](docs/SECURITY_REVIEW.md) · [V2 architecture](docs/V2_ARCHITECTURE.md)
 
 ## Optional external model and analyst
 
@@ -191,15 +214,32 @@ Default inference is offline. To enable a specific, authorized model provider, p
 
 ## Linux with Docker Compose
 
-Use a current Docker Engine and Compose plugin. Create a private `.env` from `.env.example`, set a randomly generated `SOC_ADMIN_KEY` of at least 32 characters, and restrict the file to mode `0600`. [Docker Engine installation](https://docs.docker.com/engine/install/)
+Use a current Docker Engine and Compose plugin. Clone over HTTPS when the repository is public. For a private repository, configure a read-only SSH Deploy Key on the deployment host and use `git@github.com:MajdAlhumidi/agent-runtime-soc.git` as the clone URL. [Docker Engine installation](https://docs.docker.com/engine/install/) · [GitHub Deploy Keys](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys)
 
 ```sh
+git clone --branch main https://github.com/MajdAlhumidi/agent-runtime-soc.git "$HOME/agent-runtime-soc"
+cd "$HOME/agent-runtime-soc"
+if [ ! -e .env ]; then
+  (
+    umask 077
+    soc_key=$(openssl rand -hex 32) &&
+      printf 'SOC_ADMIN_KEY=%s\n' "$soc_key" > .env
+  )
+fi
 docker compose config --quiet
 docker compose up -d --build --wait
 curl --fail --silent --show-error http://127.0.0.1:8765/health
 ```
 
 The healthcheck waits for HTTP 200 and a JSON status of `ready`. Compose publishes `127.0.0.1:8765:8765` and persists SQLite and its WAL in `soc-data`. A fresh named volume inherits the image's private data directory owned by UID/GID `10001:10001`. Keep default volume copy-up enabled. [Docker volumes](https://docs.docker.com/engine/storage/volumes/)
+
+To open the dashboard from your workstation, forward its local port `8876` to port `8765` on the server.
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8876:127.0.0.1:8765 user@SERVER_IP
+```
+
+Open [http://127.0.0.1:8876](http://127.0.0.1:8876/) in a browser on your workstation. Use `SOC_ADMIN_KEY` for initial sign-in and issue a named `Owner` key under **Identity**. Verify access with the named key before rotating `SOC_ADMIN_KEY` in the private `.env`. Apply the new key with `docker compose up -d --wait soc` from the checkout. Use the named owner day to day and keep bootstrap access for recovery.
 
 For a volume created by the previous image, take a verified backup and stop the old writer before upgrading. If the existing files have a different owner, migrate permissions on that volume once with the rebuilt image.
 
@@ -213,15 +253,15 @@ docker compose up -d --wait
 
 External model inference defaults to the fixture. To opt in, set `SOC_ENABLE_EXTERNAL_LLM=1` and fill in `SOC_LLM_UPSTREAM_URL`, `SOC_LLM_UPSTREAM_KEY` and `SOC_LLM_UPSTREAM_MODEL` in `.env`. The upstream URL must be a fixed HTTPS chat/completions endpoint, and the model must be permitted by the agent's policy. Compose keeps external analyst inference disabled.
 
-For multiple servers, connect the SOC host and trusted webhook/agent backends over a private WireGuard or Tailscale mesh. Run Caddy or Nginx on the SOC host, bind the HTTPS listener to the private interface, and restrict access with mesh ACLs and host firewall rules. Proxy to `http://127.0.0.1:8765` with upstream `Host: 127.0.0.1:8765` so the service's trusted-host check applies. Use a certificate trusted by the connecting clients, keep proxy logs free of authorization headers, and preserve streaming for the operator event feed. Point HTTPS-capable clients at the private endpoint. The shipped demo SDK and MCP client require a loopback origin. [Caddy reverse proxy](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+**Keep HTTPS private.** Bind the Caddy or Nginx listener exclusively to the WireGuard, Tailscale or VPC address. Permit ingress on port `443` only from authorized private hosts using ACLs and firewall rules. Proxy to `http://127.0.0.1:8765` and set upstream `Host: 127.0.0.1:8765` for the service's trusted-host check. Use a certificate trusted by clients, exclude authorization headers from logs, and preserve streaming for the operator event feed. HTTPS-capable clients use the private endpoint. The shipped demo SDK and MCP client require a loopback origin. [Caddy interface binding](https://caddyserver.com/docs/caddyfile/directives/bind) · [Caddy upstream headers](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#headers)
 
-Run the online backup from the host as the deployment account. This cron entry uses 02:15 in the host cron timezone.
+Add the cron entry to the deployment account's crontab. The backup runs at 02:15 in the host cron timezone and writes to `/app/data/backups` inside the SOC volume.
 
 ```cron
-15 2 * * * cd /opt/agent-runtime-soc && /usr/bin/docker compose exec -T soc python /app/scripts/backup_sqlite.py --db /app/data/soc.sqlite3 --output-dir /app/data/backups
+15 2 * * * cd "$HOME/agent-runtime-soc" && /usr/bin/docker compose exec -T soc python /app/scripts/backup_sqlite.py --require-journal --db /app/data/soc.sqlite3 --output-dir /app/data/backups
 ```
 
-`scripts/backup_sqlite.py` uses SQLite's online backup API, runs a full `PRAGMA integrity_check`, and publishes a timestamped `0600` snapshot. Keep backups on restricted, encrypted storage and retain a copy outside the application volume. For SOC journal verification on a copied snapshot, use `python -m scripts.backup --verify-only --db /path/to/snapshot.sqlite3` in a repository checkout. [Python SQLite backup API](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.backup)
+`scripts/backup_sqlite.py` uses SQLite's online backup API. It checks database integrity, foreign keys and the SOC journal before publishing a timestamped `0600` snapshot on Linux. Keep backups on restricted, encrypted storage and retain a copy outside the application volume. In the repository checkout, verify a copied SOC snapshot with `python scripts/backup_sqlite.py --verify-only --db /path/to/snapshot.sqlite3`. [Python SQLite backup API](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.backup)
 
 ## Repository layout
 
@@ -229,7 +269,7 @@ Run the online backup from the host as the deployment account. This cron entry u
 |---|---|
 | `app/core.py`, `app/db.py`, `app/schemas.py` | Identity, trusted context, policy, durable claims, budgets, approvals and contracts |
 | `app/identity.py`, `app/governance.py`, `app/response.py` | Local RBAC, exact policy change lifecycle and one scoped preauthorized response |
-| `app/guardrails.py`, `app/audit.py`, `app/posture.py`, `scripts/backup.py`, `scripts/backup_sqlite.py` | Limited content protection, local integrity chain, evidence inventory and online SQLite snapshots |
+| `app/guardrails.py`, `app/audit.py`, `app/posture.py`, `scripts/backup_sqlite.py` | Limited content protection, local integrity chain, evidence inventory and verified online SQLite snapshots |
 | `app/gateways/` | Model, MCP, synthetic tools and memory execution adapters |
 | `app/events.py`, `app/detection.py`, `app/cases.py` | Normalized journal, review correlation and evidence views |
 | `app/analyst.py` | On-demand evidence summaries |
