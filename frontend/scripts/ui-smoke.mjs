@@ -313,11 +313,18 @@ try {
   const responderPage = await localPage({viewport:{width:1280,height:850}});
   responderPage.on('pageerror',()=>pageErrors.push('Responder page error'));
   // Simulate an expired session outside the recent list. The exact-ID lookup uses the live API.
+  let responderRouteFailed = false;
   await responderPage.route(`${base}/admin/sessions`, async route => {
-    const response = await route.fetch();
-    assert.equal(response.status(), 200);
-    const sessions = await response.json();
-    await route.fulfill({response,json:sessions.filter(item=>item.session_id!==expiredSession)});
+    try {
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      const sessions = await response.json();
+      await route.fulfill({response,json:sessions.filter(item=>item.session_id!==expiredSession)});
+    } catch {
+      // Playwright fetch errors include headers. Report the failure without them.
+      responderRouteFailed = true;
+      await route.abort().catch(()=>{});
+    }
   });
   await responderPage.goto(base);
   await responderPage.getByTestId('admin-key').fill(responder.operator_token);
@@ -334,6 +341,8 @@ try {
   const audit = (await get('/admin/events?limit=250')).find(event=>event.session_id===expiredSession&&event.reason_code==='SESSION_UNFROZEN');
   assert.equal(audit?.actor_id, responder.operator_id);
   assert.deepEqual(audit?.details, {previous_state:'frozen',state:'closed'});
+  await responderPage.unrouteAll({behavior:'wait'});
+  assert.equal(responderRouteFailed, false, 'Responder session fixture failed');
   await responderPage.close();
 
   const policyHistory=await get(`/admin/agents/${agentContext.agent_id}/policies`);
