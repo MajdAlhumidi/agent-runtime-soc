@@ -48,7 +48,7 @@ class MemoryGateway:
         args = authorization.action.arguments
         start = time.monotonic()
         with self.core.db.write_store() as c:
-            row, active, session = self.core._claimed_row(c, principal, decision.decision_id)
+            row, active, session = self.core._claimed_row(c, principal, decision.decision_id, memory_lease=memory_lease)
             result = MemoryResult("EXECUTION_CONTEXT_CHANGED")
             if active:
                 address = MemoryAddress.for_claim(row, args["key"], authorization.delegation)

@@ -769,13 +769,15 @@ class SecurityCore:
                 decision_id=decision_id, policy_version=row["policy_version"], decision="DENY", reason_code="OPERATOR_REJECTED")
         return {"decision_id":decision_id, "decision":"DENY", "reason_code":"OPERATOR_REJECTED"}
 
-    def _claimed_row(self, c, principal, decision_id):
+    def _claimed_row(self, c, principal, decision_id, *, memory_lease=None):
         row = c.run(Statement.CLAIMED_AGENT_DECISION, (decision_id, principal.agent_id)).fetchone()
         if row is None:
             raise SocError("EXECUTION_NOT_CLAIMED", 409)
         session = self._session(c, principal.agent_id, row["session_id"])
         active = (self._principal_active(c, principal) and session is not None and session["status"] == "active"
                   and session["expires_at"] > now() and session["policy_version"] == row["policy_version"])
+        if active and row["kind"] == "memory":
+            active = memory_lease_matches(self._memory_lease_key, session, memory_lease, require=self.settings.production)
         if active:
             try:
                 manifest = self._manifest(session)
