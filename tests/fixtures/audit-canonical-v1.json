@@ -1,0 +1,40 @@
+{
+  "canonical_version": 1,
+  "chain_id": "default",
+  "records": [
+    {
+      "row": {
+        "tenant_id": "default",
+        "seq": 15,
+        "event_id": "fixture-v1-15",
+        "dedup_key": null,
+        "occurred_at": 1700000300.125,
+        "event_type": "fixture.created",
+        "agent_id": "fixture-agent",
+        "session_id": null,
+        "decision_id": null,
+        "payload": "{\"details\":{\"label\":\"Café — عربي\",\"secret\":\"[REDACTED]\"},\"source\":\"registry\"}"
+      },
+      "previous_digest": "e7a0054bb9b4deb027fa913056ae20fbb4f962e2b8c564a742883cfe5e863212",
+      "canonical": "{\"canonical_version\":1,\"chain_id\":\"default\",\"previous_digest\":\"e7a0054bb9b4deb027fa913056ae20fbb4f962e2b8c564a742883cfe5e863212\",\"record\":{\"agent_id\":\"fixture-agent\",\"decision_id\":null,\"dedup_key\":null,\"event_id\":\"fixture-v1-15\",\"event_type\":\"fixture.created\",\"occurred_at\":1700000300.125,\"payload\":\"{\\\"details\\\":{\\\"label\\\":\\\"Café — عربي\\\",\\\"secret\\\":\\\"[REDACTED]\\\"},\\\"source\\\":\\\"registry\\\"}\",\"seq\":15,\"session_id\":null},\"tenant_id\":\"default\"}",
+      "digest": "650f44c135ab8bd47af52c4cc83f469a11d123a87d0889ac878524f7d7b9655f"
+    },
+    {
+      "row": {
+        "tenant_id": "default",
+        "seq": 16,
+        "event_id": "fixture-v1-16",
+        "dedup_key": "fixture-v1-dedup",
+        "occurred_at": 1700000400.5,
+        "event_type": "fixture.reviewed",
+        "agent_id": "fixture-agent",
+        "session_id": "fixture-session",
+        "decision_id": "fixture-decision",
+        "payload": "{ \"details\": {\"label\": \"Café 🛰\", \"reviewed\": true}, \"source\": \"fixture\" }"
+      },
+      "previous_digest": "650f44c135ab8bd47af52c4cc83f469a11d123a87d0889ac878524f7d7b9655f",
+      "canonical": "{\"canonical_version\":1,\"chain_id\":\"default\",\"previous_digest\":\"650f44c135ab8bd47af52c4cc83f469a11d123a87d0889ac878524f7d7b9655f\",\"record\":{\"agent_id\":\"fixture-agent\",\"decision_id\":\"fixture-decision\",\"dedup_key\":\"fixture-v1-dedup\",\"event_id\":\"fixture-v1-16\",\"event_type\":\"fixture.reviewed\",\"occurred_at\":1700000400.5,\"payload\":\"{ \\\"details\\\": {\\\"label\\\": \\\"Café 🛰\\\", \\\"reviewed\\\": true}, \\\"source\\\": \\\"fixture\\\" }\",\"seq\":16,\"session_id\":\"fixture-session\"},\"tenant_id\":\"default\"}",
+      "digest": "5bd20ef53bd9b0a06335081309a72a59c7eba207026cced83b72ede2c38d56bb"
+    }
+  ]
+}

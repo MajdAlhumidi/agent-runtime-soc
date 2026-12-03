@@ -69,6 +69,7 @@ Once V2 is running, these commands make and verify a new, non-overwriting local 
 ```powershell
 .\.venv\Scripts\python.exe .\scripts\backup_sqlite.py --require-journal
 .\.venv\Scripts\python.exe .\scripts\backup_sqlite.py --verify-only
+.\.venv\Scripts\python.exe .\scripts\verify_audit.py --db data/soc.sqlite3
 ```
 
 Backups contain the full database, including credential digests and protected memory values. Keep `data/backups` under trusted local access controls; neither the database nor backups are encrypted by this application.
@@ -95,7 +96,7 @@ For a non-interactive synthetic smoke demo, use `.\scripts\demo.ps1 -AutoApprove
 3. **Governance:** as owner, select an agent, edit the candidate policy JSON, and create a draft against its active version. Review the before/after rule comparison, exact candidate and digest using a *different* authorized credential (for example an analyst in a separate browser profile). Return as owner to activate. A rollback proposes the old manifest as a new version and follows the same review. A stale candidate or changed digest cannot activate. The legacy owner-only `PUT /admin/agents/{id}/policy` remains a separately audited direct-update API; the UI uses staged review.
 4. **Candidate Policy Shadowing:** select a draft in **Policy Governance**, then compare the effective decision and candidate result in **Shadow Report**. Promote a shadowed policy after an independent review and provide a reason for the audit journal. [Shadow operator guide and API reference](docs/shadow-policy.md)
 5. **Response authorization:** manual review is the default. An owner may explicitly enable **budget freeze** for an individual agent and its current policy version. Only a new, core-generated `BUDGET_EXHAUSTED` denial can freeze that exact active session. The denial, containment, and linked response event commit together. A policy revision makes the playbook ineffective until reauthorized. A risk score, model, reported concern, or historical event cannot invoke this playbook.
-6. **Local audit integrity:** choose **Verify full journal**. The full local chain is scanned against a consistent SQLite snapshot. An inconsistency blocks protected writes in the service and makes its health state degraded. Full verification also occurs at startup; a damaged chain prevents startup. Preserve the database and investigate a verified backup rather than rewriting history.
+6. **Local audit integrity**. Choose **Verify full journal**. The scan checks a consistent SQLite snapshot and reports the first inconsistent sequence when it can locate one. An inconsistency blocks protected writes and degrades service health. A damaged chain also prevents startup. Preserve the database and investigate a verified backup. [Journal verifier, API and recovery guide](docs/audit-integrity.md)
 
 | Local operator role | Capabilities |
 |---|---|
@@ -183,7 +184,7 @@ For `ChatOpenAI` configured with `streaming=False` and `use_responses_api=False`
 - Audit metadata includes server events, opaque IDs, policy versions, outcomes and reason codes. Raw bearer credentials, prompts, model replies and protected memory values are excluded from the event journal and SIEM export. The protected synthetic memory data itself is stored in the local database. The SQLite journal is durable application-level evidence, not proof against a privileged filesystem administrator.
 - V2's deterministic local content guard blocks recognized SOC-format or labeled bearer credentials, private-key markers, and explicitly configured long secrets before protected dispatch or memory storage. It inspects returned model/memory content before release. Only category codes and bounded metadata are journaled; it is not a general DLP engine or a prompt-injection classifier. New memory records are marked `demo_unverified`; the platform cannot verify the actual semantic classification of caller-provided text. SDK `content_origin` reports are untrusted metadata, not authorization.
 - An observed model execution may be successful while its output is withheld by the guard or a changed session/credential/policy. `release_status` is separate from the execution `status` and means permission to release, not proof that a client received the response. Containment blocks later protected operations; an already-dispatched external call cannot be guaranteed to stop or be rolled back.
-- The journal hash link and local checkpoint commit with each event. The tail is verified before append; a full chain scan is performed at startup or on explicit verification. A confirmed full-scan inconsistency latches off protected writes; inspect the health `status` and posture. The chain and checkpoint remain in the same SQLite database and are not an independent signed or remote audit anchor.
+- The journal hash link and local checkpoint commit with each event. New records use canonical version `1` while historical records keep their original digests. The tail is verified before each append, and full scans run at startup and on explicit verification. The chain and checkpoint share a SQLite database, so verification cannot establish integrity against a complete rewrite of both.
 - Decisions, outcome status, review signals, risk and response authorization have separate semantics. Detection groups by agent, session, task and a 15-minute window. The heuristic score counts distinct signals; confidence describes certainty of the recorded signal, not a probability of compromise. The authorized responder can freeze one session manually, and the optional playbook is explicit and budget-denial-only. A probabilistic report never automatically contains a session.
 
 ## Evaluation and verification
@@ -247,7 +248,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8876:127.0.0.1:8765 user@SERVER_
 
 Open [http://127.0.0.1:8876](http://127.0.0.1:8876/) in a browser on your workstation. Use `SOC_ADMIN_KEY` for initial sign-in and issue a named `Owner` key under **Identity**. Verify access with the named key before rotating `SOC_ADMIN_KEY` in the private `.env`. Apply the new key with `docker compose up -d --wait soc` from the checkout. Use the named owner day to day and keep bootstrap access for recovery.
 
-For schema upgrades, follow the [SQLite migration and recovery guide](docs/storage-migrations.md) to verify a backup and compare the audit journal after startup. See the [Phase 1.1 upgrade notes](docs/shadow-policy.md#upgrade-and-recovery) for the candidate shadow migration.
+For schema upgrades, verify a backup and compare the audit journal after startup. Review the recovery procedure and migration-specific instructions. [Storage recovery](docs/storage-migrations.md) · [Shadow policy migration](docs/shadow-policy.md#upgrade-and-recovery) · [Audit canonical migration](docs/audit-integrity.md#upgrade-backup-and-rollback)
 
 For a volume created by the previous image, take a verified backup and stop the old writer before upgrading. If the existing files have a different owner, migrate permissions on that volume once with the rebuilt image.
 
@@ -279,7 +280,7 @@ Add the cron entry to the deployment account's crontab. The backup runs at 02:15
 | `app/storage/` | Server-scoped repository, SQLite schema migrations, and sensitive field registry |
 | `app/identity.py`, `app/governance.py`, `app/response.py` | Local RBAC, exact policy change lifecycle and one scoped preauthorized response |
 | `app/shadow.py`, `app/shadow_report.py` | Candidate policy selection and evaluation, plus grouped journal reports |
-| `app/guardrails.py`, `app/audit.py`, `app/posture.py`, `scripts/backup_sqlite.py` | Limited content protection, local integrity chain, evidence inventory and verified online SQLite snapshots |
+| `app/guardrails.py`, `app/audit.py`, `app/posture.py`, `scripts/verify_audit.py`, `scripts/backup_sqlite.py` | Limited content protection, local integrity chain and verifier, evidence inventory and verified online SQLite snapshots |
 | `app/gateways/` | Model, MCP, synthetic tools and memory execution adapters |
 | `app/events.py`, `app/detection.py`, `app/cases.py` | Normalized journal, review correlation and evidence views |
 | `app/analyst.py` | On-demand evidence summaries |

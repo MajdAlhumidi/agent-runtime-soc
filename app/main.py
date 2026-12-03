@@ -13,7 +13,7 @@ from .credential_broker import CredentialBroker
 from .core import Principal, SecurityCore, SocError, session_status
 from .db import StoreUnavailable
 from .ops_log import operational_error
-from .schemas import (ActionRequest, AgentCreate, ApprovalRequest, CredentialCreate, PolicyManifest,
+from .schemas import (ActionRequest, AgentCreate, ApprovalRequest, AuditVerification, CredentialCreate, PolicyManifest,
                       SessionCreate, SessionStateRequest, ToolCall, Identifier, IncidentStatusRequest,
                       MemoryReadRequest, MemoryWriteRequest, RuntimeObservation, AnalystRequest, OperatorCreate,
                       PolicyDraftRequest, PolicyRollbackRequest, PolicyReviewRequest, PolicyActivateRequest, ResponsePolicyRequest,
@@ -217,8 +217,13 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
     def posture(request: Request, operator: Reader):
         return build_posture(core_for(request), operator)
 
-    @app.get("/admin/audit/verify")
+    @app.get("/admin/audit/verify", responses={200: {"model": AuditVerification}})
     def audit_integrity(request: Request, operator: Reader):
+        """Verify a read-only snapshot of the local journal.
+
+        An integrity failure returns a failed status in the response and blocks
+        protected writes until recovery. No event payloads are returned.
+        """
         db = core_for(request).db
         with db.read_store() as c:
             if not operator_active(c, operator):

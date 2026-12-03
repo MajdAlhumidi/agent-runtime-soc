@@ -9,9 +9,10 @@ _VERSIONLESS = {
     Statement.AUDIT_CHECKPOINT: "SELECT * FROM audit_checkpoint WHERE singleton=1",
     Statement.EVENT_TAIL: "SELECT * FROM events ORDER BY seq DESC LIMIT 1",
     Statement.INTEGRITY_TAIL: "SELECT * FROM audit_integrity ORDER BY seq DESC LIMIT 1",
-    Statement.JOURNAL_SCAN: """SELECT e.*,j.previous_digest,j.digest FROM events e
+    Statement.JOURNAL_SCAN: """SELECT * FROM events e
         LEFT JOIN audit_integrity j USING(seq) ORDER BY e.seq""",
-    Statement.INTEGRITY_COUNT: "SELECT COUNT(*) FROM audit_integrity",
+    Statement.EARLIEST_ORPHAN_INTEGRITY: """SELECT j.seq FROM audit_integrity j
+        LEFT JOIN events e USING(seq) WHERE e.seq IS NULL ORDER BY j.seq LIMIT 1""",
     Statement.INTEGRITY_EXISTS: "SELECT 1 FROM audit_integrity LIMIT 1",
     Statement.JOURNAL_EVENTS: "SELECT * FROM events ORDER BY seq",
     Statement.INSERT_INTEGRITY: "INSERT INTO audit_integrity VALUES(?,?,?)",

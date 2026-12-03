@@ -20,13 +20,17 @@ class Statement(Enum):
     AUDIT_CHECKPOINT = "SELECT * FROM audit_checkpoint WHERE tenant_id=?1 AND singleton=1"
     EVENT_TAIL = "SELECT * FROM events WHERE tenant_id=?1 ORDER BY seq DESC LIMIT 1"
     INTEGRITY_TAIL = "SELECT * FROM audit_integrity WHERE tenant_id=?1 ORDER BY seq DESC LIMIT 1"
-    JOURNAL_SCAN = """SELECT e.*,j.previous_digest,j.digest FROM events e
+    JOURNAL_SCAN = """SELECT * FROM events e
         LEFT JOIN audit_integrity j USING(tenant_id,seq)
         WHERE e.tenant_id=?1 ORDER BY e.seq"""
-    INTEGRITY_COUNT = "SELECT COUNT(*) FROM audit_integrity WHERE tenant_id=?1"
+    EARLIEST_ORPHAN_INTEGRITY = """SELECT j.seq FROM audit_integrity j
+        LEFT JOIN events e USING(tenant_id,seq)
+        WHERE j.tenant_id=?1 AND e.seq IS NULL ORDER BY j.seq LIMIT 1"""
     INTEGRITY_EXISTS = "SELECT 1 FROM audit_integrity WHERE tenant_id=?1 LIMIT 1"
     JOURNAL_EVENTS = "SELECT * FROM events WHERE tenant_id=?1 ORDER BY seq"
     INSERT_INTEGRITY = "INSERT INTO audit_integrity(tenant_id,seq,previous_digest,digest) VALUES(?1,?2,?3,?4)"
+    INSERT_CANONICAL_INTEGRITY = """INSERT INTO audit_integrity
+        (tenant_id,seq,previous_digest,digest,canonical_version,chain_id) VALUES(?1,?2,?3,?4,?5,?6)"""
     INSERT_CHECKPOINT = """INSERT INTO audit_checkpoint(tenant_id,singleton,baseline_seq,last_seq,head_digest,initialized_at)
         VALUES(?1,1,?2,?3,?4,?5)"""
     JOURNAL_EVENT_BY_ID = "SELECT * FROM events WHERE tenant_id=?1 AND event_id=?2"

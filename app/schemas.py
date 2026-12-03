@@ -199,6 +199,21 @@ class SecurityEvent(Contract):
     details: dict[str, JsonValue] = Field(default_factory=dict)
 
 
+class AuditVerification(BaseModel):
+    status: Literal["verified", "failed"]
+    checked_events: int
+    baseline_seq: int | None
+    last_seq: int | None
+    head_digest: str | None
+    first_inconsistent_seq: int | None
+    scope: Literal["local_unanchored"]
+    verified_at: float
+    reason_code: str
+    writes_blocked: bool
+    chain_id: str | None = None
+    canonical_versions: list[int] = Field(default_factory=list)
+
+
 class ToolOutcome(Contract):
     decision_id: str
     request_id: str

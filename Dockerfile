@@ -17,7 +17,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
 COPY app ./app
 COPY runtime_sdk ./runtime_sdk
 COPY demo_agents ./demo_agents
-COPY scripts/backup_sqlite.py ./scripts/backup_sqlite.py
+COPY scripts/backup_sqlite.py scripts/verify_audit.py ./scripts/
 COPY --from=dashboard /build/dist ./frontend/dist
 USER 10001:10001
 EXPOSE 8765

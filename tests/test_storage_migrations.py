@@ -1,8 +1,11 @@
 """Exercise a populated versionless upgrade and recovery through real storage."""
 from contextlib import closing
+import json
 import secrets
 import shutil
 import sqlite3
+import subprocess
+import sys
 
 from fastapi.testclient import TestClient
 import pytest
@@ -132,7 +135,7 @@ def test_populated_wal_upgrade_preserves_historical_rows_and_restores(tmp_path):
         ledger = [tuple(row) for row in connection.execute("SELECT * FROM schema_migrations ORDER BY version")]
         assert [(row[0], row[1]) for row in ledger] == [
             ("0001", "baseline"), ("0002", "tenant_keys"), ("0003", "policy_shadowing"),
-            ("0004", "credential_brokering"),
+            ("0004", "credential_brokering"), ("0005", "audit_canonical_versioning"),
         ]
 
     raw.initialize()
@@ -199,7 +202,7 @@ def test_additive_shadow_migration_preserves_populated_tenant_store(tmp_path, mo
         latest = projected_rows(connection, domain)
         ledger = latest.pop("schema_migrations")
         assert ledger[:2] == rows.pop("schema_migrations")
-        assert [row[1] for row in ledger[2:]] == ["0003", "0004"]
+        assert [row[1] for row in ledger[2:]] == ["0003", "0004", "0005"]
         assert latest == rows
         assert connection.execute("SELECT COUNT(*) FROM policy_shadow_candidates").fetchone()[0] == 0
     assert journal_identity(verify_database(before)) == initial_journal
@@ -228,7 +231,9 @@ def test_credential_reference_migration_and_wal_restore(tmp_path, monkeypatch):
     rollback = tmp_path / "before-brokering.sqlite3"
     assert journal_identity(backup_database(source, rollback)) == before_journal
 
-    database.initialize()
+    with monkeypatch.context() as upgrade:
+        upgrade.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[:4])
+        database.initialize()
     with database.read() as connection:
         after_rows = projected_rows(connection, domain)
         ledger = after_rows.pop("schema_migrations")
@@ -278,6 +283,85 @@ def test_credential_reference_migration_and_wal_restore(tmp_path, monkeypatch):
         assert connection.execute("SELECT COUNT(*) FROM schema_migrations WHERE version='0004'").fetchone()[0] == 1
 
 
+def verify_audit_cli(path):
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.verify_audit", "--db", str(path)],
+        capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    return json.loads(result.stdout)
+
+
+def test_v0004_audit_upgrade_preserves_history_and_restores_mixed_wal(tmp_path, monkeypatch):
+    path = tmp_path / "phase-1.3.sqlite3"
+    populate_versionless(path)
+    source = Database(path)
+    with monkeypatch.context() as pre_upgrade:
+        pre_upgrade.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[:4])
+        source.initialize()
+    with source.read() as connection:
+        original_schema = domain_columns(connection)
+        original_rows = projected_rows(connection, original_schema)
+        old_journal = journal_identity(verify_journal(connection))
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert "canonical_version" not in original_schema["audit_integrity"]
+        assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0004"
+        rollback = tmp_path / "before-audit-upgrade.sqlite3"
+        assert journal_identity(backup_database(path, rollback)) == old_journal
+    assert old_journal == (LEGACY_DIGESTS[-1], 8, 8, 2)
+    assert journal_identity(verify_audit_cli(rollback)) == old_journal
+
+    upgraded_path = tmp_path / "upgrade-copy.sqlite3"
+    shutil.copy2(rollback, upgraded_path)
+    database = Database(upgraded_path)
+    database.initialize()
+    database.initialize()
+    with database.read() as connection:
+        current = projected_rows(connection, original_schema)
+        assert current["schema_migrations"][:-1] == original_rows["schema_migrations"]
+        assert current.pop("schema_migrations")[-1][1:3] == ("0005", "audit_canonical_versioning")
+        assert current == {table: rows for table, rows in original_rows.items() if table != "schema_migrations"}
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute("SELECT canonical_v1_start_seq FROM audit_checkpoint").fetchone()[0] == 15
+    assert journal_identity(verify_audit_cli(upgraded_path)) == old_journal
+
+    snapshot = tmp_path / "mixed-backup.sqlite3"
+    with database.read() as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM audit_integrity").fetchone()[0] == 2
+        with database.write_store() as repository:
+            EventCollector.append(repository, event_type="session.created", source="registry",
+                                  actor_type="operator", details={"fixture": "mixed canonical versions"})
+        assert reader.execute("SELECT COUNT(*) FROM audit_integrity").fetchone()[0] == 2
+        assert upgraded_path.with_suffix(".sqlite3-wal").stat().st_size > 0
+        backup = subprocess.run(
+            [sys.executable, "-m", "scripts.backup_sqlite", "--db", str(upgraded_path),
+             "--output", str(snapshot), "--require-journal"],
+            capture_output=True, text=True, timeout=20,
+        )
+        assert backup.returncode == 0, (backup.stdout, backup.stderr)
+
+    restored_path = tmp_path / "mixed-restore.sqlite3"
+    shutil.copy2(snapshot, restored_path)
+    mixed_journal = journal_identity(verify_audit_cli(restored_path))
+    assert mixed_journal[0] != old_journal[0]
+    assert mixed_journal[1:] == (8, 15, 3)
+    assert journal_identity(verify_audit_cli(upgraded_path)) == mixed_journal
+    with Database(restored_path).read() as connection:
+        rows = [tuple(row) for row in connection.execute(
+            "SELECT seq,chain_id,canonical_version,previous_digest,digest FROM audit_integrity ORDER BY seq")]
+        assert [row[:3] for row in rows] == [(4, "default", 0), (8, "default", 0), (15, "default", 1)]
+        assert tuple(row[-1] for row in rows[:2]) == LEGACY_DIGESTS
+        assert rows[2][3:] == (LEGACY_DIGESTS[-1], mixed_journal[0])
+    settings = Settings(db_path=restored_path, admin_key=secrets.token_urlsafe(32))
+    with TestClient(create_app(settings)) as client:
+        assert client.get("/health").raise_for_status().json()["status"] == "ready"
+        admin = {"Authorization": f"Bearer {settings.admin_key}"}
+        assert journal_identity(client.get("/admin/audit/verify", headers=admin).raise_for_status().json()) == mixed_journal
+    assert journal_identity(verify_audit_cli(rollback)) == old_journal
+    assert journal_identity(verify_audit_cli(path)) == old_journal
+
+
 def test_failed_foreign_key_check_rolls_back_all_pending_versions(tmp_path):
     source = tmp_path / "versionless.sqlite3"
     populate_versionless(source, orphan=True)
@@ -291,6 +375,28 @@ def test_failed_foreign_key_check_rolls_back_all_pending_versions(tmp_path):
         assert domain_columns(connection) == domain
         assert projected_rows(connection, domain) == before
         assert journal_identity(verify_journal(connection)) == (LEGACY_DIGESTS[-1], 8, 8, 2)
+
+
+def test_audit_migration_rejects_historical_damage_without_partial_upgrade(tmp_path, monkeypatch):
+    path = tmp_path / "tampered-before-0005.sqlite3"
+    populate_versionless(path)
+    database = Database(path)
+    with monkeypatch.context() as pre_upgrade:
+        pre_upgrade.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[:4])
+        database.initialize()
+    with database.write() as connection:
+        connection.execute("UPDATE events SET payload='{}' WHERE tenant_id='default' AND seq=4")
+    with database.read() as connection:
+        original_schema = domain_columns(connection)
+        original_rows = projected_rows(connection, original_schema)
+        with pytest.raises(sqlite3.DatabaseError, match="MIGRATION_JOURNAL_VERIFICATION_FAILED"):
+            run_migrations(connection)
+        assert not connection.in_transaction
+        assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert domain_columns(connection) == original_schema
+        assert projected_rows(connection, original_schema) == original_rows
+        report = verify_journal(connection)
+        assert report["status"] == "failed" and report["first_inconsistent_seq"] == 4
 
 
 def test_tenant_schema_constraints_and_sensitive_registry(environment):

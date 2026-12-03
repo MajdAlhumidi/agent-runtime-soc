@@ -34,7 +34,13 @@ CHECKS = (
     ("app/core.py", "authenticate_agent", "hmac.compare_digest", None),
     ("app/identity.py", "authenticate_operator", "hmac.compare_digest", None),
     ("app/security.py", "equal_secret", "hmac.compare_digest", None),
-    ("app/audit.py", "verify_journal", "hmac.compare_digest", None),
+    ("app/audit.py", "_digest_matches", "hmac.compare_digest", None),
+    ("app/audit.py", "verify_journal", "_digest_matches", None),
+    ("app/audit.py", "digest_event", "canonical_bytes_v1", None),
+    ("app/db.py", "verify_integrity", "self.read_store", None),
+    ("app/db.py", "verify_integrity", "repository.begin_snapshot", None),
+    ("app/main.py", "audit_integrity", "operator_active", None),
+    ("app/main.py", "audit_integrity", "db.verify_integrity", None),
     ("app/storage/repository.py", "__init__", "current_tenant", None),
 )
 MIGRATION_PATH = "app/storage/migrations/__init__.py"
@@ -149,6 +155,42 @@ def check_offline_evaluation(root, modules):
     check_call({runner_path: runner}, runner_path, "step", "_side_effect_delta", None)
 
 
+def check_versioned_audit(root, modules):
+    migration = modules[MIGRATION_PATH]
+    registrations = next(node.value.elts for node in migration.body if isinstance(node, ast.Assign)
+                         and any(isinstance(target, ast.Name) and target.id == "MIGRATIONS" for target in node.targets))
+    versions = [ast.literal_eval(registration.elts[0]) for registration in registrations]
+    if versions[:5] != ["0001", "0002", "0003", "0004", "0005"] or ast.unparse(registrations[4].elts[2]) != "v0005.apply":
+        raise ValueError("Audit version migration must follow the existing installation history")
+
+    event_path = "app/events.py"
+    tail = check_call(modules, event_path, "append", "journal_tail_matches", None)
+    append = check_call(modules, event_path, "append", "append_integrity", None)
+    if tail >= append:
+        raise ValueError("Audit tail verification must precede the integrity append")
+
+    audit = modules["app/audit.py"]
+    writer = next(node for node in audit.body if isinstance(node, ast.FunctionDef) and node.name == "append_integrity")
+    statements = sorted((call.lineno, ast.unparse(call.args[0])) for call in ast.walk(writer)
+                        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                        and call.func.attr == "run" and call.args)
+    writes = [name for _, name in statements
+              if name in {"Statement.INSERT_CANONICAL_INTEGRITY", "Statement.ADVANCE_CHECKPOINT"}]
+    if writes != ["Statement.INSERT_CANONICAL_INTEGRITY", "Statement.ADVANCE_CHECKPOINT"]:
+        raise ValueError("Live audit appends must write versioned integrity before advancing the checkpoint")
+
+    paths = ("scripts/verify_audit.py", "scripts/backup_sqlite.py")
+    offline = {path: ast.parse((root / path).read_text(encoding="utf-8")) for path in paths}
+    check_call(offline, paths[0], "main", "verify_database", None)
+    check_call(offline, paths[1], "verify_database", "connection.execute", "BEGIN")
+    check_call(offline, paths[1], "verify_database", "verify_journal", None)
+    reader = next(node for node in offline[paths[1]].body
+                  if isinstance(node, ast.FunctionDef) and node.name == "verify_database")
+    if not any(isinstance(node, ast.Constant) and node.value == "?mode=ro" for node in ast.walk(reader)):
+        raise ValueError("Offline journal verification must open SQLite read-only")
+    print("Versioned journal appends precede checkpoint updates, and offline verification uses a read-only snapshot")
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     modules = {path.relative_to(root).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
@@ -169,6 +211,7 @@ def main() -> int:
         check_shadow_evidence(modules["app/shadow.py"])
         check_broker_boundary(modules)
         check_offline_evaluation(root, modules)
+        check_versioned_audit(root, modules)
     except ValueError as exc:
         print(exc)
         return 1

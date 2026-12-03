@@ -222,9 +222,13 @@ jobs:
               assert expected["checked_events"] > 0, "Expected demo audit records in the backup"
 
               shutil.copy2(snapshot, restored)
-              actual = verify(restored)
+              actual = json.loads(subprocess.check_output(
+                  [sys.executable, "scripts/verify_audit.py", "--db", str(restored)], text=True,
+              ))
               for field in ("head_digest", "last_seq", "checked_events"):
                   assert actual[field] == expected[field], f"Restored journal differs in {field}"
+              assert actual["chain_id"] == expected["chain_id"] == "default"
+              assert actual["canonical_versions"] == expected["canonical_versions"] == [1]
 
               settings = Settings(db_path=restored, admin_key=secrets.token_urlsafe(32))
               admin = {"Authorization": f"Bearer {settings.admin_key}"}

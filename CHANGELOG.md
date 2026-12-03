@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Phase 1.4 local audit integrity
+
+- Added canonical version `1` and explicit chain metadata with additive SQLite migration `0005`. Historical rows keep their digests and remain verifiable.
+- Added a read-only CLI and improved API detection of the first inconsistent sequence, including missing v1 rows.
+- Added frozen canonical fixtures, direct SQLite damage tests, audit rollback coverage and mixed-version WAL restore verification. See the [journal operator guide](docs/audit-integrity.md).
+
 ### Phase 1.3 offline control evaluation
 
 - Added a hand-structured, versioned corpus for policy enforcement, data protection, authorization, replay and hard-benign workflows.
