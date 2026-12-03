@@ -1,7 +1,7 @@
 """Explicit, bounded adapters and normalized action arguments."""
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
-from .schemas import ActionRequest, CatalogueArgs, DiscountArgs, MemoryArgs, Identifier
+from .schemas import ActionRequest, CatalogueArgs, DiscountArgs, MemoryArgs, Identifier, PolicyManifest, PolicyRule
 from .security import canonical_json
 
 
@@ -95,6 +95,11 @@ def normalize_action(action: ActionRequest) -> ActionRequest:
     else:
         raise ValueError("Unsupported action")
     return action.model_copy(update={"arguments": args})
+
+
+def match_policy_rule(manifest: PolicyManifest, approved_task: str, action: ActionRequest) -> PolicyRule | None:
+    return next((rule for rule in manifest.rules if rule.kind == action.kind and rule.name == action.name
+                 and action.target in rule.targets and approved_task in rule.tasks), None)
 
 
 def action_cost(action: ActionRequest, base_units: int) -> int:

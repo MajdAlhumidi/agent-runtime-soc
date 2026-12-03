@@ -15,9 +15,9 @@ commit boundary.
 | Ownership | Data |
 | --- | --- |
 | Installation | `schema_migrations` records each installed version, name and time. Bootstrap and upstream settings come from host configuration. |
-| Default tenant | Agents, agent and operator credentials, issuer scopes, policies and drafts, sessions, approvals, decisions, outcomes, events and audit state, incidents and evidence, memory, detector state, response rules and actions, and the synthetic catalogue and its executions. |
+| Default tenant | Agents, agent and operator credentials, issuer scopes, policies and drafts, sessions, approvals, decisions, outcomes, events and audit state, incidents and evidence, memory, detector state, response rules and actions, policy shadow selections, and the synthetic catalogue and its executions. |
 
-The 21 domain tables all carry `tenant_id TEXT NOT NULL DEFAULT 'default'`.
+Domain tables all carry `tenant_id TEXT NOT NULL DEFAULT 'default'`.
 The leading column of each primary, unique and foreign key is `tenant_id`.
 Request uniqueness is `(tenant_id, agent_id, session_id, request_id)`.
 Conversation-scoped idempotency still checks earlier leases within the same
@@ -58,7 +58,7 @@ versions. Event cursors and verification fields retain their historical values.
    and rowids into tenant-owned tables, recreates indexes, and compares
    every original table's row count and SHA-256 checksum. The runner
    disables SQLite foreign-key enforcement before the transaction, checks
-   all foreign keys before commit, and restores enforcement afterward.
+   all foreign keys before commit, and restores enforcement afterward. See the [shadow policy upgrade](shadow-policy.md#upgrade-and-recovery) for additive migration `0003`.
 4. Before resuming writes, check `GET /health`, then compare the snapshot
    values with the operator's `GET /admin/audit/verify` result. Historical
    event order, payload bytes, chain fields and head are preserved.

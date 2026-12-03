@@ -204,6 +204,32 @@ class Statement(Enum):
     INSERT_RESPONSE_ACTION = """INSERT INTO response_actions(tenant_id,response_id,triggering_event_id,agent_id,session_id,decision_id,policy_version,response_version,action,executed_at,event_id)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"""
 
+    # Policy shadow selection and reports
+    ACTIVE_POLICY_SHADOW = """SELECT p.*,s.selected_at,s.candidate_digest AS selected_digest
+        FROM policy_shadow_candidates s
+        JOIN policy_changes p USING(tenant_id,agent_id,change_id)
+        WHERE s.tenant_id=?1 AND s.agent_id=?2 AND s.stopped_at IS NULL
+          AND p.base_version=?3 AND p.state IN ('draft','reviewed')"""
+    SHADOW_HISTORY_BY_DIGEST = """SELECT 1 FROM policy_shadow_candidates
+        WHERE tenant_id=?1 AND agent_id=?2 AND candidate_digest=?3 LIMIT 1"""
+    SHADOW_PINNED_DIGEST = """SELECT candidate_digest FROM policy_shadow_candidates
+        WHERE tenant_id=?1 AND agent_id=?2 AND change_id=?3"""
+    SELECT_POLICY_SHADOW = """INSERT INTO policy_shadow_candidates
+        (tenant_id,agent_id,change_id,candidate_digest,selected_at) VALUES(?1,?2,?3,?4,?5)
+        ON CONFLICT(tenant_id,change_id) DO UPDATE SET selected_at=excluded.selected_at,stopped_at=NULL"""
+    STOP_SHADOW_BY_CHANGE = """UPDATE policy_shadow_candidates SET stopped_at=?2
+        WHERE tenant_id=?1 AND agent_id=?3 AND change_id=?4 AND stopped_at IS NULL"""
+    STOP_SHADOW_FOR_AGENT = """UPDATE policy_shadow_candidates SET stopped_at=?2
+        WHERE tenant_id=?1 AND agent_id=?3 AND stopped_at IS NULL"""
+    SHADOW_REPORT_PAGE = """SELECT seq,agent_id,payload FROM events
+        WHERE tenant_id=?1 AND event_type='policy.shadow_evaluated'
+          AND seq <= COALESCE(?2-1,9223372036854775807)
+        ORDER BY seq DESC LIMIT ?3"""
+    SHADOW_REPORT_AGENT_PAGE = """SELECT seq,agent_id,payload FROM events
+        WHERE tenant_id=?1 AND event_type='policy.shadow_evaluated' AND agent_id=?2
+          AND seq <= COALESCE(?3-1,9223372036854775807)
+        ORDER BY seq DESC LIMIT ?4"""
+
     # Incidents and observation
     DETECTOR_CURSOR = "SELECT cursor FROM detector_state WHERE tenant_id=?1 AND name='review_rules'"
     ADVANCE_DETECTOR = """INSERT INTO detector_state(tenant_id,name,cursor)

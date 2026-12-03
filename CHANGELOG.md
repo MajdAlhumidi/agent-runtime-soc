@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Phase 1.1 candidate policy shadowing
+
+- Added owner-controlled candidate shadowing with audited deterministic
+  evaluations alongside the effective policy.
+- Added bounded shadow reports by policy, tool, or agent, with JSON and CSV
+  exports and operator access checks.
+- Added reviewed promotion with an audit reason for previously shadowed
+  policy digests, with additive SQLite migration `0003`.
+- Documented the [operator workflow, API and recovery](docs/shadow-policy.md).
+
 ### Phase 1.0 storage foundations
 
 - Added transaction-scoped SQLite repositories and a fixed, server-owned

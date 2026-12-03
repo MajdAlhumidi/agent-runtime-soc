@@ -137,13 +137,56 @@ try {
   await page.getByTestId('nav-governance').click();
   await page.getByTestId('policy-editor').waitFor();
   const candidate=JSON.parse(await page.getByTestId('policy-editor').inputValue());
-  candidate.rules.find(rule=>rule.name==='memory_write').cost_units=2;
+  candidate.rules.find(rule=>rule.name==='memory_write').tasks=['support'];
   await page.getByTestId('policy-editor').fill(JSON.stringify(candidate,null,2));
   await page.getByTestId('create-policy-draft').click();
   const change=page.getByTestId('policy-change');
   await change.getByText('Awaiting a different operator credential.').waitFor();
   await change.getByText('Rule changes (1)',{exact:true}).waitFor();
   assert.match(await change.innerText(),/memory write/i);
+  await change.getByRole('button',{name:'Evaluate in shadow'}).click();
+  const selectedCandidate=page.getByTestId('selected-shadow-candidate');
+  await selectedCandidate.waitFor();
+  await selectedCandidate.getByRole('button',{name:'Stop shadow evaluation'}).click();
+  await selectedCandidate.waitFor({state:'hidden'});
+  await change.getByRole('button',{name:'Evaluate in shadow'}).click();
+  await selectedCandidate.waitFor();
+
+  const shadowMemory='shadow-browser-private-value';
+  const shadowAction=await fetch(`${base}/v1/memory/write`,{
+    method:'POST',headers:{Authorization:`Bearer ${agent}`,'Content-Type':'application/json'},
+    body:JSON.stringify({session_id:session,request_id:'browser-shadow-memory',key:'shadow-browser',value:shadowMemory}),
+  });
+  assert.equal(shadowAction.status,200);
+  const liveResult=await shadowAction.json();
+  assert.equal(liveResult.decision.decision,'ALLOW');
+  assert.equal(liveResult.outcome.status,'SUCCEEDED');
+  await page.getByTestId('nav-shadow-report').click();
+  const shadowReport=page.getByTestId('shadow-report-view');
+  const shadowGroup=shadowReport.getByLabel('Group shadow evaluations by');
+  await shadowReport.getByText(/Effective v1/).waitFor();
+  assert.equal(await shadowReport.getByTestId('shadow-would-deny').textContent(),'1');
+  assert.equal(await shadowReport.getByTestId('shadow-differences').textContent(),'1');
+  await shadowGroup.selectOption('agent');
+  await shadowReport.getByRole('rowheader',{name:'Browser demo agent',exact:true}).waitFor();
+  await shadowGroup.selectOption('tool');
+  await shadowReport.getByRole('rowheader',{name:'memory / memory write',exact:true}).waitFor();
+  for(const format of ['csv','json']){
+    const exportedShadow=page.waitForEvent('download');
+    await shadowReport.getByRole('button',{name:`Export ${format.toUpperCase()}`,exact:true}).click();
+    const download=await exportedShadow;
+    assert.equal(download.suggestedFilename(),`agent-soc-shadow-report.${format}`);
+    const contents=await readFile(await download.path(),'utf8');
+    assert.ok(![admin,agent,shadowMemory].some(value=>contents.includes(value)));
+    if(format==='csv'){
+      assert.match(contents,/would_deny/);
+      assert.match(contents,/memory_write/);
+    }else{
+      const exportedReport=JSON.parse(contents);
+      assert.equal(exportedReport.group_by,'tool');
+      assert.equal(exportedReport.rows[0].would_deny,1);
+    }
+  }
   await page.getByTestId('nav-identity').click();
   await page.getByTestId('identity-view').waitFor();
   await page.getByLabel('Operator label').fill('browser-analyst');
@@ -196,14 +239,18 @@ try {
   await reviewer.getByTestId('nav-governance').click();
   await reviewer.getByRole('button',{name:'Approve exact policy'}).waitFor();
   assert.equal(await reviewer.getByTestId('create-policy-draft').count(),0);
+  assert.equal(await reviewer.getByRole('button',{name:'Stop shadow evaluation'}).count(),0);
   await reviewer.getByRole('button',{name:'Approve exact policy'}).click();
   await reviewer.getByTestId('policy-change').getByText('reviewed',{exact:true}).waitFor();
   await reviewer.close();
   await page.getByTestId('nav-governance').click();
   await page.getByRole('button',{name:'Activate reviewed policy'}).waitFor();
+  assert.equal(await page.getByRole('button',{name:'Activate reviewed policy'}).isDisabled(),true);
+  await page.getByRole('textbox',{name:'Promotion reason'}).fill('Validated shadow results in browser smoke');
   page.once('dialog',dialog=>dialog.accept());
   await page.getByRole('button',{name:'Activate reviewed policy'}).click();
   await page.getByRole('heading',{name:'Version 2',exact:true}).waitFor();
+  await selectedCandidate.waitFor({state:'hidden'});
   await page.evaluate(()=>window.scrollTo(0,0));
   await captureScreenshot(page, {path:`${output}/governance-v2.png`,fullPage:true});
 
@@ -315,18 +362,19 @@ try {
   await page.getByRole('group',{name:'Approval queue filter'}).getByRole('button',{name:'Awaiting review',exact:true}).click();
   assert.equal(await page.getByTestId('pending-approval').count(),3);
 
-  // Mobile navigation and all nine views must remain within the viewport.
+  // Mobile navigation and all console views must remain within the viewport.
   const mobile=await localPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
   mobile.on('pageerror',()=>pageErrors.push('Mobile page error'));
   await mobile.goto(base);await mobile.getByTestId('admin-key').fill(admin);await mobile.getByRole('button',{name:'Open security console'}).click();
   await mobile.getByTestId('activity-chart').waitFor();
   async function fits(){assert.ok(await mobile.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),'Mobile page overflow');}
   await fits();await captureScreenshot(mobile, {path:`${output}/mobile-redesign.png`});
-  for(const tab of ['events','incidents','decisions','agents','security-posture','approvals','governance','identity','overview']) {
+  for(const tab of ['events','incidents','decisions','agents','security-posture','approvals','governance','identity','shadow-report','overview']) {
     await mobile.getByRole('button',{name:'Open navigation',exact:true}).click();await mobile.getByTestId(`nav-${tab}`).click();
     if(tab==='security-posture')await mobile.getByTestId('posture-view').waitFor();
     if(tab==='governance')await mobile.getByTestId('governance-view').waitFor();
     if(tab==='identity')await mobile.getByTestId('identity-view').waitFor();
+    if(tab==='shadow-report')await mobile.getByTestId('shadow-report-view').getByRole('table').waitFor();
     await mobile.waitForTimeout(200);await fits();
   }
   await mobile.close();
@@ -340,7 +388,9 @@ try {
   assert.equal(await viewerPage.getByTestId('approve-action').first().isDisabled(),true);
   await viewerPage.getByTestId('nav-agents').click();await viewerPage.getByRole('button',{name:'Freeze session',exact:true}).first().waitFor();
   assert.equal(await viewerPage.getByRole('button',{name:'Freeze session',exact:true}).first().isDisabled(),true);
+  await viewerPage.getByTestId('nav-shadow-report').click();
+  await viewerPage.getByTestId('shadow-report-view').getByRole('table').waitFor();
   await viewerPage.close();
   assert.equal(pageErrors.length,0);
-  console.log(`${useChromium ? 'Chromium' : 'Chrome'} smoke passed: issuer login isolation, responder unfreeze, decision parity, bootstrap guidance, approvals, governance, NDJSON, keyboard drawer, and nine mobile views.`);
+  console.log(`${useChromium ? 'Chromium' : 'Chrome'} smoke passed: issuer login isolation, responder unfreeze, decision parity, bootstrap guidance, approvals, governance, shadow reporting and exports, NDJSON, keyboard drawer, and ten mobile views.`);
 } finally { await browser.close(); }

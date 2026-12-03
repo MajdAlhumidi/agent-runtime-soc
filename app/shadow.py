@@ -1,0 +1,79 @@
+"""Candidate selection and evidence-only evaluation inside the live transaction."""
+import hmac
+
+from .actions import match_policy_rule
+from .errors import SocError
+from .governance import _base, manifest_from_row, require_shadow_binding, require_supported, shadow_candidate_view
+from .identity import require_capability
+from .security import now
+from .storage.statements import Statement
+
+
+def select_candidate(core, operator, agent_id, data):
+    with core.db.write_store() as repository:
+        require_capability(repository, operator, "manage")
+        change = repository.run(Statement.POLICY_CHANGE_BY_ID, (data.change_id,)).fetchone()
+        if not change or change["agent_id"] != agent_id:
+            raise SocError("POLICY_CHANGE_NOT_FOUND", 404)
+        if not hmac.compare_digest(change["candidate_digest"], data.candidate_digest):
+            raise SocError("POLICY_CANDIDATE_CHANGED", 409)
+        require_shadow_binding(repository, agent_id, data.change_id, data.candidate_digest)
+        if change["state"] not in {"draft", "reviewed"}:
+            raise SocError("SHADOW_CANDIDATE_UNAVAILABLE", 409)
+        base = _base(repository, agent_id, change["base_version"], change["base_digest"])
+        require_supported(core, manifest_from_row(change, "candidate_manifest", "candidate_digest"))
+
+        active_args = (agent_id, base["version"])
+        previous = repository.run(Statement.ACTIVE_POLICY_SHADOW, active_args).fetchone()
+        if previous and previous["change_id"] == data.change_id:
+            return shadow_candidate_view(previous)
+
+        selected = now()
+        repository.run(Statement.STOP_SHADOW_FOR_AGENT, (selected, agent_id))
+        repository.run(Statement.SELECT_POLICY_SHADOW, (agent_id, data.change_id, data.candidate_digest, selected))
+        core.events.append(repository, event_type="policy.shadow_selected", source="governance",
+            actor_type="operator", actor_id=operator.operator_id, agent_id=agent_id, policy_version=base["version"],
+            details={"candidate_version": data.change_id, "candidate_digest": data.candidate_digest,
+                     "previous_candidate_version": previous["change_id"] if previous else None})
+        return shadow_candidate_view(repository.run(Statement.ACTIVE_POLICY_SHADOW, active_args).fetchone())
+
+
+def stop_candidate(core, operator, agent_id, change_id):
+    with core.db.write_store() as repository:
+        require_capability(repository, operator, "manage")
+        stopped = repository.run(Statement.STOP_SHADOW_BY_CHANGE, (now(), agent_id, change_id))
+        if stopped.rowcount != 1:
+            raise SocError("SHADOW_CANDIDATE_NOT_SELECTED", 409)
+        core.events.append(repository, event_type="policy.shadow_stopped", source="governance",
+            actor_type="operator", actor_id=operator.operator_id, agent_id=agent_id,
+            details={"candidate_version": change_id})
+
+
+def record_evaluation(core, repository, session, action, decision):
+    """Observe an eligible first decision. The return path has no authority."""
+    candidate = repository.run(
+        Statement.ACTIVE_POLICY_SHADOW, (decision["agent_id"], session["policy_version"])
+    ).fetchone()
+    if candidate is None:
+        return
+    try:
+        if (not hmac.compare_digest(candidate["base_digest"], session["digest"])
+                or not hmac.compare_digest(candidate["selected_digest"], candidate["candidate_digest"])):
+            raise SocError("INVALID_POLICY", 409)
+        manifest = manifest_from_row(candidate, "candidate_manifest", "candidate_digest")
+    except (SocError, TypeError):
+        result = "unavailable"
+    else:
+        rule = match_policy_rule(manifest, session["approved_task"], action)
+        if rule is None:
+            result = "would_deny"
+        elif rule.require_approval:
+            result = "would_require_approval"
+        else:
+            result = "would_allow"
+    core.events.append(repository, event_type="policy.shadow_evaluated", source="policy_shadow",
+        actor_type="service", agent_id=decision["agent_id"], decision_id=decision["decision_id"],
+        policy_version=session["policy_version"], dedup_key=f"shadow:{decision['decision_id']}",
+        details={"kind": action.kind, "action": action.name, "effective_version": session["policy_version"],
+                 "effective_result": decision["decision"], "effective_reason_code": decision["reason_code"],
+                 "candidate_version": candidate["change_id"], "would_be_decision": result})

@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -15,7 +15,8 @@ from .ops_log import operational_error
 from .schemas import (ActionRequest, AgentCreate, ApprovalRequest, CredentialCreate, PolicyManifest,
                       SessionCreate, SessionStateRequest, ToolCall, Identifier, IncidentStatusRequest,
                       MemoryReadRequest, MemoryWriteRequest, RuntimeObservation, AnalystRequest, OperatorCreate,
-                      PolicyDraftRequest, PolicyRollbackRequest, PolicyReviewRequest, PolicyActivateRequest, ResponsePolicyRequest)
+                      PolicyDraftRequest, PolicyRollbackRequest, PolicyReviewRequest, PolicyActivateRequest, ResponsePolicyRequest,
+                      ShadowCandidateRequest, ShadowCandidateView)
 from .actions import ChatRequest
 from .gateways.tools import ToolGateway
 from .gateways.llm import LLMGateway
@@ -28,6 +29,8 @@ from .security import canonical_json, now
 from .identity import (OperatorPrincipal, operator_active, list_operators, issue_operator, revoke_operator,
                        require_capability, require_session_scope)
 from .governance import policy_history, create_draft, review_draft, activate_draft
+from .shadow import select_candidate, stop_candidate
+from .shadow_report import ShadowGroup, ShadowReport, build_shadow_report, shadow_report_csv
 from .response import set_response_policy
 from .posture import build_posture
 import json
@@ -256,6 +259,29 @@ def create_app(settings: Settings | None = None):
     @app.get("/admin/agents/{agent_id}/policies")
     def policies(agent_id: str, request: Request, operator: Reader):
         return policy_history(core_for(request), operator, agent_id)
+
+    @app.put("/admin/agents/{agent_id}/shadow", response_model=ShadowCandidateView)
+    def choose_shadow_candidate(agent_id: Identifier, data: ShadowCandidateRequest, request: Request, operator: Owner):
+        return select_candidate(core_for(request), operator, agent_id, data)
+
+    @app.delete("/admin/agents/{agent_id}/shadow/{change_id}", status_code=204)
+    def stop_shadow_candidate(agent_id: Identifier, change_id: Identifier, request: Request, operator: Owner):
+        stop_candidate(core_for(request), operator, agent_id, change_id)
+        return Response(status_code=204)
+
+    @app.get("/admin/shadow/report", response_model=ShadowReport,
+             responses={200: {"content": {"text/csv": {"schema": {"type": "string"}}}}})
+    def shadow_report(request: Request, operator: Reader, group_by: ShadowGroup = "policy",
+                      agent_id: Identifier | None = None,
+                      before: int | None = Query(default=None, ge=1, le=9_223_372_036_854_775_807),
+                      limit: int = Query(default=1000, ge=1, le=5000), format: Literal["json", "csv"] = "json"):
+        """Aggregate a bounded window of candidate evidence for operators."""
+        report = build_shadow_report(core_for(request), operator, group_by=group_by,
+                                     agent_id=agent_id, before=before, limit=limit)
+        if format == "csv":
+            return Response(shadow_report_csv(report), media_type="text/csv",
+                            headers={"Content-Disposition": 'attachment; filename="soc-shadow-report.csv"'})
+        return report
 
     @app.post("/admin/agents/{agent_id}/policy-drafts", status_code=201)
     def policy_draft(agent_id: str, data: PolicyDraftRequest, request: Request, operator: Owner):

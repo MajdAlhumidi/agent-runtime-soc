@@ -12,6 +12,14 @@ CHECKS = (
     ("app/db.py", "write", "operational_error", "AUDIT_OR_STORE_WRITE_FAILED"),
     ("app/db.py", "read_store", "connection.execute", "PRAGMA query_only=ON"),
     ("app/core.py", "authorize", "self.db.write_store", None),
+    ("app/core.py", "_decision_event", "record_evaluation", None),
+    ("app/core.py", "set_policy", "shadowed_digest", None),
+    ("app/governance.py", "activate_draft", "shadowed_digest", None),
+    ("app/governance.py", "activate_draft", "require_shadow_binding", None),
+    ("app/shadow.py", "select_candidate", "core.db.write_store", None),
+    ("app/shadow.py", "stop_candidate", "core.db.write_store", None),
+    ("app/shadow_report.py", "build_shadow_report", "core.db.read_store", None),
+    ("app/shadow_report.py", "build_shadow_report", "require_capability", None),
     ("app/core.py", "authenticate_agent", "hmac.compare_digest", None),
     ("app/identity.py", "authenticate_operator", "hmac.compare_digest", None),
     ("app/security.py", "equal_secret", "hmac.compare_digest", None),
@@ -76,6 +84,30 @@ def check_statement_scope(module):
     print("Every runtime SQL statement binds a server tenant parameter")
 
 
+def check_shadow_evidence(module):
+    evaluator = next(node for node in module.body
+                     if isinstance(node, ast.FunctionDef) and node.name == "record_evaluation")
+    operations = [call for call in ast.walk(evaluator) if isinstance(call, ast.Call)]
+    statements = [ast.unparse(call.args[0]) for call in operations
+                  if ast.unparse(call.func) == "repository.run"]
+    if statements != ["Statement.ACTIVE_POLICY_SHADOW"]:
+        raise ValueError("Shadow evaluation may only read the bound candidate and append evidence")
+    append = next(call for call in operations if ast.unparse(call.func) == "core.events.append")
+    event = {argument.arg: argument.value for argument in append.keywords}
+    fields = {ast.literal_eval(key) for key in event["details"].keys}
+    if (ast.literal_eval(event["event_type"]) != "policy.shadow_evaluated"
+            or ast.literal_eval(event["source"]) != "policy_shadow"
+            or ast.literal_eval(event["actor_type"]) != "service"
+            or fields != {"kind", "action", "effective_version", "effective_result", "effective_reason_code",
+                          "candidate_version", "would_be_decision"}
+            or {"actor_id", "request_id", "decision"} & event.keys()):
+        raise ValueError("Shadow evidence exposes data outside the approved envelope")
+    if any(isinstance(node, ast.Attribute) and ast.unparse(node) in {"action.arguments", "action.target"}
+           for node in ast.walk(evaluator)):
+        raise ValueError("Shadow evaluation must keep action data out of evidence")
+    print("Shadow evaluation reads the selected manifest and emits only scoped evidence")
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     modules = {path.relative_to(root).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
@@ -93,6 +125,7 @@ def main() -> int:
             raise ValueError("Legacy audit digest fields changed")
         check_runtime_storage(modules)
         check_statement_scope(modules["app/storage/statements.py"])
+        check_shadow_evidence(modules["app/shadow.py"])
     except ValueError as exc:
         print(exc)
         return 1

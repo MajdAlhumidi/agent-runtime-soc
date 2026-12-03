@@ -2,7 +2,7 @@ import hmac
 import json
 from dataclasses import dataclass
 from pydantic import ValidationError
-from .actions import action_cost, normalize_action, review_details, TOOL_MODELS, tool_definition
+from .actions import action_cost, match_policy_rule, normalize_action, review_details, TOOL_MODELS, tool_definition
 from .config import Settings
 from .db import Database
 from .errors import SocError
@@ -10,6 +10,8 @@ from .events import EventCollector
 from .guardrails import inspect_for_core
 from .identity import authenticate_operator, require_capability, require_session_scope, credential_status
 from .response import apply_budget_containment
+from .governance import shadowed_digest
+from .shadow import record_evaluation
 from .schemas import (ActionRequest, AgentCreate, AgentSecurityContext, PolicyDecision,
                       PolicyManifest, SessionCreate, ToolOutcome, RuntimeObservation)
 from .security import (bearer, canonical_json, fingerprint, issue_key,
@@ -149,9 +151,13 @@ class SecurityCore:
             row = c.run(Statement.AGENT_POLICY_VERSION, (agent_id,)).fetchone()
             if not row:
                 raise SocError("AGENT_NOT_FOUND", 404)
+            digest = fingerprint(manifest)
+            if shadowed_digest(c, agent_id, digest):
+                raise SocError("SHADOW_REVIEW_REQUIRED", 409)
             version = row["policy_version"] + 1
-            c.run(Statement.INSERT_POLICY, (agent_id, version, canonical_json(manifest), fingerprint(manifest), now()))
+            c.run(Statement.INSERT_POLICY, (agent_id, version, canonical_json(manifest), digest, now()))
             c.run(Statement.SET_POLICY_VERSION, (version, agent_id))
+            c.run(Statement.STOP_SHADOW_FOR_AGENT, (now(), agent_id))
             self.events.append(c, event_type="policy.updated", source="registry", actor_type="operator", actor_id=operator.operator_id,
                                agent_id=agent_id, policy_version=version, reason_code="OWNER_DIRECT_UPDATE")
         return {"agent_id": agent_id, "policy_version": version}
@@ -226,8 +232,7 @@ class SecurityCore:
     @staticmethod
     def _rule(session, action):
         manifest = SecurityCore._manifest(session)
-        return next((rule for rule in manifest.rules if rule.kind == action.kind and rule.name == action.name
-                     and action.target in rule.targets and session["approved_task"] in rule.tasks), None)
+        return match_policy_rule(manifest, session["approved_task"], action)
 
     def _unbound_denial(self, c, action, reason, principal=None, session=None):
         fields = {"agent_id": principal.agent_id, "actor_id": principal.key_id} if principal else {}
@@ -245,12 +250,16 @@ class SecurityCore:
             action_fingerprint=row["fingerprint"], approval_id=row["approval_id"], cost_units=row["cost_units"],
             budget_remaining=session["budget_limit"] - session["budget_used"], replayed=replayed)
 
-    def _decision_event(self, c, row, principal):
-        return self.events.append(c, event_type="policy.decision", source="security_core", actor_type="agent", actor_id=principal.key_id,
+    def _decision_event(self, c, row, principal, *, shadow_context=None):
+        event_id = self.events.append(c, event_type="policy.decision", source="security_core", actor_type="agent", actor_id=principal.key_id,
             agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"], request_id=row["request_id"],
             decision_id=row["decision_id"], policy_version=row["policy_version"], decision=row["decision"], reason_code=row["reason_code"],
             details={"kind": row["kind"], "action": row["name"], "target": row["target"], "state": row["state"],
                      "approval_id": row["approval_id"], "cost_units": row["cost_units"]})
+        if shadow_context is not None:
+            session, action = shadow_context
+            record_evaluation(self, c, session, action, row)
+        return event_id
 
     def _create_decision(self, c, principal, session, action, digest, *, decision, reason, state, permitted=False):
         decision_id = new_id()
@@ -260,7 +269,7 @@ class SecurityCore:
              canonical_json(review_details(action) if permitted else {}), decision, reason, state, now(), now()))
         return c.run(Statement.DECISION_BY_ID, (decision_id,)).fetchone()
 
-    def _deny(self, c, principal, session, action, digest, existing, reason, *, guard_categories=None):
+    def _deny(self, c, principal, session, action, digest, existing, reason, *, guard_categories=None, shadow_context=None):
         if existing is None:
             row = self._create_decision(c, principal, session, action, digest, decision="DENY", reason=reason, state="denied")
         else:
@@ -269,7 +278,7 @@ class SecurityCore:
             c.run(Statement.DENY_UNCLAIMED_DECISION,
                       (reason, now(), existing["decision_id"]))
             row = c.run(Statement.DECISION_BY_ID, (existing["decision_id"],)).fetchone()
-        event_id = self._decision_event(c, row, principal)
+        event_id = self._decision_event(c, row, principal, shadow_context=shadow_context)
         if guard_categories:
             self.events.append(c, event_type="data.guard_blocked", source="content_guard", actor_type="service",
                 agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"], request_id=row["request_id"],
@@ -327,14 +336,18 @@ class SecurityCore:
                 rule = self._rule(session, action)
             except (ValidationError, ValueError):
                 return self._deny(c, principal, session, action, digest, existing, "INVALID_POLICY")
+            shadow_context = (session, action) if existing is None else None
             if rule is None:
-                return self._deny(c, principal, session, action, digest, existing, "ACTION_NOT_PERMITTED")
+                return self._deny(c, principal, session, action, digest, existing, "ACTION_NOT_PERMITTED",
+                                  shadow_context=shadow_context)
             if action.kind == "llm" and action.target != "soc-fixture-sales" and not (
                     self.settings.enable_external_llm and action.target == self.settings.upstream_model):
-                return self._deny(c, principal, session, action, digest, existing, "MODEL_NOT_CONFIGURED")
+                return self._deny(c, principal, session, action, digest, existing, "MODEL_NOT_CONFIGURED",
+                                  shadow_context=shadow_context)
             if rule.require_approval and action.kind != "tool":
                 # Only the strict, fully reviewable tool arguments can receive HITL in this MVP.
-                return self._deny(c, principal, session, action, digest, existing, "APPROVAL_MODE_UNSUPPORTED")
+                return self._deny(c, principal, session, action, digest, existing, "APPROVAL_MODE_UNSUPPORTED",
+                                  shadow_context=shadow_context)
             cost = action_cost(action, rule.cost_units)
             if existing is None:
                 existing = self._create_decision(c, principal, session, action, digest, decision="REQUIRE_APPROVAL",
@@ -347,7 +360,7 @@ class SecurityCore:
                     # Repeated pending checks return the durable decision without duplicating events.
                     seen = c.run(Statement.DECISION_EVENT_EXISTS, (existing["decision_id"],)).fetchone()
                     if not seen:
-                        self._decision_event(c, existing, principal)
+                        self._decision_event(c, existing, principal, shadow_context=shadow_context)
                     return Authorization(self._response(c, existing, replayed=bool(seen)))
             if existing["state"] == "reserved" and not claim:
                 return Authorization(self._response(c, existing, replayed=True))
@@ -355,7 +368,8 @@ class SecurityCore:
                 reserved = c.run(Statement.CHARGE_ACTIVE_SESSION,
                     (cost, session["session_id"], principal.agent_id, now(), cost)).rowcount
                 if reserved != 1:
-                    return self._deny(c, principal, session, action, digest, existing, "BUDGET_EXHAUSTED")
+                    return self._deny(c, principal, session, action, digest, existing, "BUDGET_EXHAUSTED",
+                                  shadow_context=shadow_context)
             approval_id = existing["approval_id"]
             if approval is not None:
                 approval_id = approval["approval_id"]
@@ -371,7 +385,7 @@ class SecurityCore:
             c.run(Statement.ALLOW_DECISION,
                       (state, cost, approval_id, now() if claim else None, now(), existing["decision_id"]))
             row = c.run(Statement.DECISION_BY_ID, (existing["decision_id"],)).fetchone()
-            self._decision_event(c, row, principal)
+            self._decision_event(c, row, principal, shadow_context=shadow_context)
             return Authorization(self._response(c, row), dispatch=claim)
 
     def approve(self, decision_id: str, expected_fingerprint: str, operator):

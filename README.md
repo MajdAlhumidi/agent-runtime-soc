@@ -93,8 +93,9 @@ For a non-interactive synthetic smoke demo, use `.\scripts\demo.ps1 -AutoApprove
 1. **Security Posture:** seven evidence-linked control assessments, an agent-by-agent declaration/observation matrix, active/expiring keys, local journal status, response records, and a residual-risk register. Open any evidence link to inspect the original event. A configured path is not proof of interception; runtime SDK reports are observation only.
 2. **Identity:** log in as the bootstrap owner and issue a scoped, expiring operator key for each authorized operator. A new key is shown once and kept only in the current browser view. Use separate credentials for review and response; rotate/revoke agent keys through the same page. Rotation immediately revokes the old key in the same transaction as issuance and audit.
 3. **Governance:** as owner, select an agent, edit the candidate policy JSON, and create a draft against its active version. Review the before/after rule comparison, exact candidate and digest using a *different* authorized credential (for example an analyst in a separate browser profile). Return as owner to activate. A rollback proposes the old manifest as a new version and follows the same review. A stale candidate or changed digest cannot activate. The legacy owner-only `PUT /admin/agents/{id}/policy` remains a separately audited direct-update API; the UI uses staged review.
-4. **Response authorization:** manual review is the default. An owner may explicitly enable **budget freeze** for an individual agent and its current policy version. Only a new, core-generated `BUDGET_EXHAUSTED` denial can freeze that exact active session. The denial, containment, and linked response event commit together. A policy revision makes the playbook ineffective until reauthorized. A risk score, model, reported concern, or historical event cannot invoke this playbook.
-5. **Local audit integrity:** choose **Verify full journal**. The full local chain is scanned against a consistent SQLite snapshot. An inconsistency blocks protected writes in the service and makes its health state degraded. Full verification also occurs at startup; a damaged chain prevents startup. Preserve the database and investigate a verified backup rather than rewriting history.
+4. **Candidate Policy Shadowing:** select a draft in **Policy Governance**, then compare the effective decision and candidate result in **Shadow Report**. Promote a shadowed policy after an independent review and provide a reason for the audit journal. [Shadow operator guide and API reference](docs/shadow-policy.md)
+5. **Response authorization:** manual review is the default. An owner may explicitly enable **budget freeze** for an individual agent and its current policy version. Only a new, core-generated `BUDGET_EXHAUSTED` denial can freeze that exact active session. The denial, containment, and linked response event commit together. A policy revision makes the playbook ineffective until reauthorized. A risk score, model, reported concern, or historical event cannot invoke this playbook.
+6. **Local audit integrity:** choose **Verify full journal**. The full local chain is scanned against a consistent SQLite snapshot. An inconsistency blocks protected writes in the service and makes its health state degraded. Full verification also occurs at startup; a damaged chain prevents startup. Preserve the database and investigate a verified backup rather than rewriting history.
 
 | Local operator role | Capabilities |
 |---|---|
@@ -150,6 +151,7 @@ Rotate the expiring issuer and agent credentials separately. Conversation renewa
 | Decision core | `POST /v1/decisions`, `GET /v1/context/{session_id}` | Durable policy result/reservation; execution still requires a gateway claim |
 | Operator API | `/admin/me`, `/admin/operators`, `/admin/agents/{id}/credentials`, `/admin/stream` and existing review routes | Separate local role-scoped bearer credentials, credential lifecycle, evidence, session responses, NDJSON export |
 | Posture / governance | `/admin/posture`, `/admin/audit/verify`, `/admin/agents/{id}/policies`, `/policy-drafts`, `/policy-rollbacks`, `/admin/policy-changes/{change_id}/review`, `/activate`, `/admin/agents/{id}/response-policy` | Evidence-backed assessment, local integrity verification, explicit version-bound review/activation/rollback and containment authorization |
+| Candidate policy shadowing | `PUT /admin/agents/{agent_id}/shadow`, `DELETE /admin/agents/{agent_id}/shadow/{change_id}`, `GET /admin/shadow/report` | Owner-selected draft evaluation, audited evidence, grouped JSON/CSV report and reviewed promotion |
 
 The discovery and execution routes support only registered handlers. Integration configuration is distinct from observed adapter activity. The system does not observe arbitrary agent network traffic, hidden model reasoning, uninstrumented local code, or direct memory access outside its adapter. It does not grant agent-supplied identities, permissions, budget overrides or approvals. Use stable opaque request IDs that contain no sensitive values.
 
@@ -241,7 +243,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8876:127.0.0.1:8765 user@SERVER_
 
 Open [http://127.0.0.1:8876](http://127.0.0.1:8876/) in a browser on your workstation. Use `SOC_ADMIN_KEY` for initial sign-in and issue a named `Owner` key under **Identity**. Verify access with the named key before rotating `SOC_ADMIN_KEY` in the private `.env`. Apply the new key with `docker compose up -d --wait soc` from the checkout. Use the named owner day to day and keep bootstrap access for recovery.
 
-For the Phase 1.0 schema upgrade, follow the [SQLite migration and recovery guide](docs/storage-migrations.md) to verify a backup and compare the audit journal after startup.
+For schema upgrades, follow the [SQLite migration and recovery guide](docs/storage-migrations.md) to verify a backup and compare the audit journal after startup. See the [Phase 1.1 upgrade notes](docs/shadow-policy.md#upgrade-and-recovery) for the candidate shadow migration.
 
 For a volume created by the previous image, take a verified backup and stop the old writer before upgrading. If the existing files have a different owner, migrate permissions on that volume once with the rebuilt image.
 
@@ -272,6 +274,7 @@ Add the cron entry to the deployment account's crontab. The backup runs at 02:15
 | `app/core.py`, `app/db.py`, `app/schemas.py` | Identity, trusted context, policy, durable claims, budgets, approvals and contracts |
 | `app/storage/` | Server-scoped repository, SQLite schema migrations, and sensitive field registry |
 | `app/identity.py`, `app/governance.py`, `app/response.py` | Local RBAC, exact policy change lifecycle and one scoped preauthorized response |
+| `app/shadow.py`, `app/shadow_report.py` | Candidate policy selection and evaluation, plus grouped journal reports |
 | `app/guardrails.py`, `app/audit.py`, `app/posture.py`, `scripts/backup_sqlite.py` | Limited content protection, local integrity chain, evidence inventory and verified online SQLite snapshots |
 | `app/gateways/` | Model, MCP, synthetic tools and memory execution adapters |
 | `app/events.py`, `app/detection.py`, `app/cases.py` | Normalized journal, review correlation and evidence views |

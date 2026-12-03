@@ -208,7 +208,7 @@ pre { margin: 9px 0; padding: 14px; background: #0a1320; border: 1px solid var(-
 .search { width: 100%; min-width: 0; outline: 0 !important; background: transparent; border: 0; color: #dfebf8; padding: 8px 7px 8px 0; font-size: 12px; }
 .search::placeholder { color: #8a9fb6; }
 .clear-search { width: 27px; min-height: 27px; height: 27px; background: none; border: 0; margin-right: 3px; color: #9bb0c7; }
-select, .security-body input, .policy-editor, .key-input input { min-width: 0; min-height: 36px; max-width: 100%; border: 1px solid #34475e; border-radius: 6px; padding: 8px 10px; background: #0b1524; color: #d9e5f2; font-size: 12px; }
+select, .security-body input, .policy-editor, .key-input input, .policy-promotion input { min-width: 0; min-height: 36px; max-width: 100%; border: 1px solid #34475e; border-radius: 6px; padding: 8px 10px; background: #0b1524; color: #d9e5f2; font-size: 12px; }
 select { cursor: pointer; }
 .filter-toolbar { padding: 13px 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--line-soft); background: #142134; }
 .filter-fields { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; min-width: 0; }
@@ -497,6 +497,12 @@ td .small { margin-top: 3px; }
 .diff-columns { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 11px; margin-top: 10px; }
 .diff-columns > div { min-width: 0; padding: 11px; border: 1px solid #3b5067; border-radius: 6px; background: #172739; }
 .rule-facts { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: #bdcee0; margin-top: 8px; overflow-wrap: anywhere; }
+.policy-promotion { display: flex; align-items: end; gap: 10px; flex-wrap: wrap; margin-top: 13px; }
+.policy-promotion label { display: grid; gap: 5px; flex: 1 1 220px; min-width: 0; }
+.shadow-selection { display: flex; align-items: center; justify-content: space-between; gap: 9px; flex-wrap: wrap; padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--line-soft); }
+.shadow-selection p { margin: 4px 0 0; }
+[data-testid="shadow-report-view"] .table-footer { flex-wrap: wrap; }
+[data-testid="shadow-report-view"] tbody th { text-transform: none; letter-spacing: normal; font-size: 12px; }
 .form-grid { display: grid; grid-template-columns: minmax(0,1.7fr) minmax(100px,1fr) minmax(100px,1fr) auto; gap: 13px; align-items: end; }
 .form-grid label { display: flex; flex-direction: column; gap: 7px; font-size: 12px; color: #b5c9dc; font-weight: 550; }
 .form-grid button { min-height: 36px; }

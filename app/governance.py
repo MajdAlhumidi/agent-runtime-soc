@@ -75,6 +75,25 @@ def rule_diff(base, candidate):
     return changes
 
 
+def shadowed_digest(c, agent_id, digest):
+    return c.run(Statement.SHADOW_HISTORY_BY_DIGEST, (agent_id, digest)).fetchone() is not None
+
+
+def require_shadow_binding(c, agent_id, change_id, digest):
+    binding = c.run(Statement.SHADOW_PINNED_DIGEST, (agent_id, change_id)).fetchone()
+    if binding and (not isinstance(binding["candidate_digest"], str)
+                    or not hmac.compare_digest(binding["candidate_digest"], digest)):
+        raise SocError("POLICY_CANDIDATE_CHANGED", 409)
+
+
+def shadow_candidate_view(row):
+    if row is None:
+        return None
+    return {"change_id": row["change_id"], "candidate_digest": row["selected_digest"],
+            "effective_version": row["base_version"], "candidate_version": row["change_id"],
+            "selected_at": row["selected_at"]}
+
+
 def change_view(core, c, row, active_version):
     manifest = manifest_from_row(row, "candidate_manifest", "candidate_digest")
     base = c.run(Statement.POLICY_BY_VERSION, (row["agent_id"],row["base_version"])).fetchone()
@@ -86,7 +105,7 @@ def change_view(core, c, row, active_version):
         diff = None
     return {**{key: row[key] for key in row.keys() if key not in {"candidate_manifest", "tenant_id"}},
             "policy": manifest.model_dump(mode="json"), "validation": inspect_manifest(core, manifest),
-            "rule_diff": diff,
+            "rule_diff": diff, "shadowed": shadowed_digest(c, row["agent_id"], row["candidate_digest"]),
             "stale": row["state"] in {"draft", "reviewed"} and row["base_version"] != active_version}
 
 
@@ -106,7 +125,9 @@ def policy_history(core, operator, agent_id):
                 versions.append({"version":row["version"], "digest":row["digest"], "created_at":row["created_at"],
                                  "policy":None, "validation":{"supported":False,"errors":["INVALID_POLICY"],"warnings":[],"rule_count":0}})
         changes = c.run(Statement.POLICY_CHANGE_HISTORY, (agent_id,)).fetchall()
+        shadow = c.run(Statement.ACTIVE_POLICY_SHADOW, (agent_id, active)).fetchone()
         return {"agent_id":agent_id, "active_version":active, "versions":versions,
+                "shadow_candidate": shadow_candidate_view(shadow),
                 "changes":[change_view(core, c, row, active) for row in changes]}
 
 
@@ -158,8 +179,9 @@ def review_draft(core, operator, change_id, data):
         if data.verdict == "approve":
             require_supported(core, manifest)
         state = "reviewed" if data.verdict == "approve" else "rejected"
-        c.run(Statement.REVIEW_POLICY_CHANGE,
-                  (state, operator.operator_id, now(), change_id))
+        c.run(Statement.REVIEW_POLICY_CHANGE, (state, operator.operator_id, now(), change_id))
+        if state == "rejected":
+            c.run(Statement.STOP_SHADOW_BY_CHANGE, (now(), row["agent_id"], change_id))
         core.events.append(c, event_type="policy.reviewed" if state == "reviewed" else "policy.rejected",
             source="governance", actor_type="operator", actor_id=operator.operator_id, agent_id=row["agent_id"],
             policy_version=row["base_version"], details={"change_id":change_id, "candidate_digest":data.candidate_digest, "verdict":data.verdict})
@@ -175,13 +197,23 @@ def activate_draft(core, operator, change_id, data):
         base = _base(c, row["agent_id"], row["base_version"], row["base_digest"])
         manifest = manifest_from_row(row, "candidate_manifest", "candidate_digest")
         require_supported(core, manifest)
+        require_shadow_binding(c, row["agent_id"], change_id, data.candidate_digest)
+        if data.reason is None and shadowed_digest(c, row["agent_id"], row["candidate_digest"]):
+            raise SocError("SHADOW_PROMOTION_REASON_REQUIRED", 422)
+        if data.reason is not None and inspect_for_core(core, data.reason):
+            raise SocError("SENSITIVE_METADATA_BLOCKED", 422)
         next_version = base["version"] + 1
         c.run(Statement.INSERT_POLICY, (row["agent_id"], next_version,
                   canonical_json(manifest.model_dump(mode="json")), row["candidate_digest"], now()))
         c.run(Statement.SET_POLICY_VERSION, (next_version, row["agent_id"]))
         c.run(Statement.ACTIVATE_POLICY_CHANGE,
                   (operator.operator_id, now(), next_version, change_id))
+        c.run(Statement.STOP_SHADOW_FOR_AGENT, (now(), row["agent_id"]))
+        details = {"change_id": change_id, "candidate_digest": row["candidate_digest"],
+                   "reviewed_by": row["reviewed_by"], "previous_version": base["version"],
+                   "source_version": row["source_version"]}
+        if data.reason is not None:
+            details["reason"] = data.reason
         core.events.append(c, event_type="policy.activated", source="governance", actor_type="operator", actor_id=operator.operator_id,
-            agent_id=row["agent_id"], policy_version=next_version, details={"change_id":change_id, "candidate_digest":row["candidate_digest"],
-            "reviewed_by":row["reviewed_by"], "previous_version":base["version"], "source_version":row["source_version"]})
+            agent_id=row["agent_id"], policy_version=next_version, details=details)
         return change_view(core, c, c.run(Statement.POLICY_CHANGE_BY_ID, (change_id,)).fetchone(), next_version)

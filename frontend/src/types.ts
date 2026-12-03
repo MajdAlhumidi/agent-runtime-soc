@@ -45,5 +45,21 @@ export type ConsoleData = {
   agents: Agent[]; sessions: Session[]; events: EventRecord[]; pending: Pending[];
   incidents: Incident[]; decisions: Decision[]; health: Health | null; me: OperatorIdentity | null;
 };
-export type Tab = 'Overview' | 'Security Posture' | 'Agents' | 'Governance' | 'Identity' | 'Events' | 'Incidents' | 'Approvals' | 'Decisions';
+export type Tab = 'Overview' | 'Security Posture' | 'Agents' | 'Governance' | 'Identity' | 'Events' | 'Incidents' | 'Approvals' | 'Decisions' | 'Shadow Report';
+export type ShadowGroup = 'policy' | 'tool' | 'agent';
+export type ShadowReportRow = {
+  agent_id: string | null; kind: string | null; action: string | null;
+  effective_version: number | null; candidate_version: string | null;
+  evaluations: number; differences: number; unavailable: number;
+  effective_allow: number; effective_deny: number; effective_require_approval: number;
+  would_allow: number; would_deny: number; would_require_approval: number;
+};
+export type ShadowReport = {
+  group_by: ShadowGroup; agent_id: string | null;
+  window: {
+    oldest_seq: number | null; newest_seq: number | null; has_more: boolean;
+    next_before: number | null; scanned: number; skipped: number;
+  };
+  rows: ShadowReportRow[];
+};
 export type Drawer = {kind: 'timeline'; value: Timeline} | {kind: 'incident'; value: IncidentDetail} | {kind: 'event'; value: EventRecord};

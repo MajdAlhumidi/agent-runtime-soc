@@ -48,7 +48,10 @@ Run `python scripts/benchmark_gateway.py --strict` for the strict p95 gate in
 the installed environment. The checks verify one durable decision and
 outcome per successful operation, exactly one mock upstream invocation, the
 charged budget, WAL mode and journal integrity. A gate failure exits
-nonzero. Use an idle machine for comparative measurements.
+nonzero. Use an idle machine for comparative measurements. For the same workload with a
+candidate policy attached, run `python scripts/benchmark_gateway.py --strict --shadow`.
+The mock completions must still dispatch through the effective policy. The
+report must also record one hypothetical denial for each completion.
 
 [Repository CI](../.github/workflows/ci.yml) compares separate checkouts at
 the PR base and head, or the parent and head on a push to `main`, using one
@@ -58,5 +61,6 @@ the PR base and head, or the parent and head on a push to `main`, using one
 `v*` tags. Run it against the release candidate ref before publishing, or
 call it from a release workflow as a required predecessor to publishing.
 It measures inside the candidate Docker image as the image's non-root user,
-with an isolated named volume and networking disabled. The
+with an isolated named volume and networking disabled. It measures both an
+effective-only run and a run with shadowing enabled. The
 `gateway-strict` artifact records the report and image ID.

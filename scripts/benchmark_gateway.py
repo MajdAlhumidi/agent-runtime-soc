@@ -38,7 +38,7 @@ def percentiles(samples):
             for p in (50, 95, 99)}
 
 
-def provision(client, admin):
+def provision(client, admin, *, shadow):
     rules = [
         {"kind": "tool", "name": "catalog_lookup", "targets": ["SKU-100"], "tasks": ["sales"], "cost_units": 1},
         {"kind": "tool", "name": "discount_apply", "targets": ["SKU-100"], "tasks": ["sales"], "cost_units": 3,
@@ -53,6 +53,18 @@ def provision(client, admin):
     })
     require(response.status_code == 201, f"Agent setup returned HTTP {response.status_code}")
     agent = response.json()
+    if shadow:
+        agent_path = f"/admin/agents/{agent['agent_id']}"
+        candidate_rules = [rule for rule in rules if rule["kind"] != "llm"]
+        draft = client.post(f"{agent_path}/policy-drafts", headers=admin, json={
+            "expected_version": 1, "policy": {"rules": candidate_rules},
+        })
+        require(draft.status_code == 201, f"Shadow draft returned HTTP {draft.status_code}")
+        change = draft.json()
+        selected = client.put(f"{agent_path}/shadow", headers=admin, json={
+            "change_id": change["change_id"], "candidate_digest": change["candidate_digest"],
+        })
+        require(selected.status_code == 200, f"Shadow selection returned HTTP {selected.status_code}")
     response = client.post("/admin/sessions", headers=admin, json={
         "agent_id": agent["agent_id"], "approved_task": "sales", "budget_limit": 200_000,
     })
@@ -60,7 +72,7 @@ def provision(client, admin):
     return {"Authorization": f"Bearer {agent['agent_token']}", "X-SOC-Session": response.json()["session_id"]}
 
 
-def measure(db_path):
+def measure(db_path, *, shadow):
     import httpx
     from fastapi.testclient import TestClient
     from app.config import Settings
@@ -97,7 +109,7 @@ def measure(db_path):
                                     TimeoutException=httpx.TimeoutException, HTTPStatusError=httpx.HTTPStatusError)
     app = create_app(settings)
     with patch.object(llm, "httpx", provider_http), TestClient(app) as client:
-        headers = provision(client, admin)
+        headers = provision(client, admin, shadow=shadow)
         for index in range(WARMUP + SAMPLES):
             headers["X-SOC-Request-ID"] = f"phase0-perf-{index:04d}"
             start = perf_counter_ns()
@@ -113,6 +125,12 @@ def measure(db_path):
                 overheads.append(elapsed - provider_times[-1])
         audit = client.get("/admin/audit/verify", headers=admin)
         require(audit.status_code == 200 and audit.json()["status"] == "verified", "Audit verification failed")
+        if shadow:
+            report = client.get("/admin/shadow/report?group_by=tool", headers=admin)
+            require(report.status_code == 200, "Shadow report unavailable")
+            (row,) = report.json()["rows"]
+            require(row["would_deny"] == row["effective_allow"] == WARMUP + SAMPLES,
+                    "Shadow report did not record one hypothetical denial per effective ALLOW")
         with app.state.core.db.read() as connection:
             require(connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal", "SQLite WAL unavailable")
             decisions, charge = connection.execute(
@@ -125,10 +143,10 @@ def measure(db_path):
     return {"samples": len(overheads), "warmup": WARMUP, "errors": 0,
             "overhead": percentiles(overheads), "end_to_end": percentiles(totals),
             "mock_callback": percentiles(provider_times[WARMUP:]), "journal": "verified",
-            "decisions_and_outcomes": decisions}
+            "decisions_and_outcomes": decisions, "shadow_enabled": shadow}
 
 
-def suite(repo, db_dir, revision):
+def suite(repo, db_dir, revision, *, shadow=False):
     if revision is None:
         revision = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     # Choose the checked-out implementation before importing the app.
@@ -136,7 +154,7 @@ def suite(repo, db_dir, revision):
     runs = []
     for _ in range(RUNS):
         with TemporaryDirectory(prefix="soc-gateway-perf-", dir=db_dir) as temporary:
-            runs.append(measure(Path(temporary) / "soc.sqlite3"))
+            runs.append(measure(Path(temporary) / "soc.sqlite3", shadow=shadow))
     return {
         "revision": revision,
         "environment": {
@@ -155,6 +173,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--baseline", type=Path, help="Clean reference checkout on the same runner")
     mode.add_argument("--strict", action="store_true", help="Require the nightly and pre-release budget")
+    parser.add_argument("--shadow", action="store_true", help="Measure the candidate with policy shadowing enabled")
     parser.add_argument("--db-dir", type=Path, help="Parent of isolated, temporary SQLite directories")
     parser.add_argument("--revision", help="Image's source revision when running outside a Git worktree")
     args = parser.parse_args()
@@ -168,7 +187,7 @@ def main():
             command.extend(("--db-dir", str(args.db_dir.resolve(strict=True))))
         baseline = json.loads(subprocess.check_output(command, cwd=base, text=True))
 
-    candidate = suite(repo, args.db_dir, args.revision)
+    candidate = suite(repo, args.db_dir, args.revision, shadow=args.shadow)
     if baseline is not None:
         require(baseline["environment"] == candidate["environment"], "Runner or dependency environment changed")
         relative_delta = 100 * (candidate["p95_ms"] / baseline["p95_ms"] - 1)

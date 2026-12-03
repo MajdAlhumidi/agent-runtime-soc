@@ -1,7 +1,8 @@
 import {useEffect, useState} from 'react';
 import type {FormEvent} from 'react';
-import {api,post,label,short,timestamp,RequestError} from './api';
+import {api,apiResponse,post,label,short,timestamp,RequestError} from './api';
 import type {OperatorIdentity} from './api';
+import type {ShadowGroup,ShadowReport,ShadowReportRow} from './types';
 import {Badge,Empty,Panel,Metric} from './ui';
 import {Icon} from './icons';
 import type {IconName} from './icons';
@@ -20,8 +21,9 @@ type PolicyRule={kind:string;name:string;targets:string[];tasks:string[];cost_un
 type PolicyManifest={schema_version:number;rules:PolicyRule[]};
 type RuleChange={kind:string;name:string;change:string;before:PolicyRule|null;after:PolicyRule|null};
 type PolicyVersion={version:number;digest:string;created_at:number;policy:PolicyManifest|null;validation:PolicyValidation};
-type PolicyChange={change_id:string;agent_id:string;base_version:number;candidate_digest:string;state:string;created_by:string;reviewed_by:string|null;source_version:number|null;activated_version:number|null;stale:boolean;policy:PolicyManifest;validation:PolicyValidation;rule_diff:RuleChange[]|null};
-type History={agent_id:string;active_version:number;versions:PolicyVersion[];changes:PolicyChange[]};
+type PolicyChange={change_id:string;agent_id:string;base_version:number;candidate_digest:string;state:string;created_by:string;reviewed_by:string|null;source_version:number|null;activated_version:number|null;stale:boolean;policy:PolicyManifest;validation:PolicyValidation;rule_diff:RuleChange[]|null;shadowed:boolean};
+type ShadowCandidate={change_id:string;candidate_digest:string;effective_version:number;candidate_version:string;selected_at:number};
+type History={agent_id:string;active_version:number;versions:PolicyVersion[];changes:PolicyChange[];shadow_candidate:ShadowCandidate|null};
 type OperatorCredential={operator_id:string;label:string;role:string;expires_at:number;status:string;allowed_agent_ids?:string[]};
 type AgentCredential={key_id:string;expires_at:number;status:string};
 type Issued={token:string;id:string;description:string;expires_at:number};
@@ -89,6 +91,58 @@ function PolicyDiff({changes}:{changes:RuleChange[]|null}){
   return <details className="policy-diff" open><summary>Rule changes ({changes.length})</summary>{changes.map(change=><div className="diff-item" key={`${change.kind}:${change.name}`}><div className="split"><strong>{change.kind} / {label(change.name)}</strong><Badge value={change.change}/></div><div className="diff-columns"><div><span className="eyebrow">PREVIOUS</span><RuleFacts rule={change.before}/></div><div><span className="eyebrow">CANDIDATE</span><RuleFacts rule={change.after}/></div></div></div>)}</details>;
 }
 
+type PolicyMutation=(path:string,body:unknown,message:string,method?:'POST'|'PUT'|'DELETE')=>Promise<void>;
+
+function PolicyPromotion({change,busy,mutate}:{change:PolicyChange;busy:boolean;mutate:PolicyMutation}){
+  const [reason,setReason]=useState('');
+
+  function activate(event:FormEvent){
+    event.preventDefault();
+    const justification=reason.trim();
+    if(change.shadowed&&!justification)return;
+    if(!window.confirm('Activate this exact reviewed policy? Pending approvals and automatic response authorization from the previous version will no longer apply.'))return;
+    const body={candidate_digest:change.candidate_digest,...(change.shadowed?{reason:justification}:{})};
+    void mutate(`/admin/policy-changes/${change.change_id}/activate`,body,'Reviewed policy activated.');
+  }
+
+  return <form className="policy-promotion" onSubmit={activate}>
+    {change.shadowed&&<label>Promotion reason<input value={reason} maxLength={240} required onChange={e=>setReason(e.target.value)}/></label>}
+    <button className="primary" disabled={busy||(change.shadowed&&!reason.trim())}>Activate reviewed policy</button>
+  </form>;
+}
+
+function PolicyChangeCard({change,operator,shadow,busy,mutate}:{
+  change:PolicyChange;operator:OperatorIdentity;shadow:ShadowCandidate|null;busy:boolean;mutate:PolicyMutation;
+}){
+  const canManage=operator.capabilities.includes('manage');
+  const canReview=operator.capabilities.includes('review_policy');
+  const reviewable=change.state==='draft'&&!change.stale;
+  const selected=shadow?.change_id===change.change_id;
+  const eligible=!change.stale&&(change.state==='draft'||change.state==='reviewed');
+  const shadowPath=`/admin/agents/${change.agent_id}/shadow`;
+
+  return <article className="change-card" data-testid="policy-change">
+    <div className="split">
+      <strong>{change.source_version?`Rollback proposal from v${change.source_version}`:`Policy draft from v${change.base_version}`}</strong>
+      <div className="chip-row"><Badge value={change.stale?'stale':change.state}/>{selected&&<Badge value="evaluating in shadow"/>}</div>
+    </div>
+    <p className="small muted-text">Created by {short(change.created_by)}{change.reviewed_by?` · Reviewed by ${short(change.reviewed_by)}`:''}{change.activated_version?` · Activated v${change.activated_version}`:''}</p>
+    <code>{change.candidate_digest}</code>
+    {change.validation.warnings.map(warning=><p className="warning-text small" key={warning}>{label(warning)}</p>)}
+    <PolicyDiff changes={change.rule_diff}/>
+    <details><summary>Exact candidate ({change.validation.rule_count} rules)</summary><pre>{JSON.stringify(change.policy,null,2)}</pre></details>
+    <div className="card-actions">
+      {reviewable&&canReview&&change.created_by!==operator.operator_id&&<>
+        <button className="primary" disabled={busy} onClick={()=>void mutate(`/admin/policy-changes/${change.change_id}/review`,{candidate_digest:change.candidate_digest,verdict:'approve'},'Independent review recorded.')}>Approve exact policy</button>
+        <button className="danger-outline" disabled={busy} onClick={()=>void mutate(`/admin/policy-changes/${change.change_id}/review`,{candidate_digest:change.candidate_digest,verdict:'reject'},'Policy change rejected.')}>Reject draft</button>
+      </>}
+      {reviewable&&change.created_by===operator.operator_id&&<span className="small muted-text">Awaiting a different operator credential.</span>}
+      {canManage&&!selected&&eligible&&<button className="secondary" disabled={busy} onClick={()=>void mutate(shadowPath,{change_id:change.change_id,candidate_digest:change.candidate_digest},'Shadow candidate selected. The effective policy stays enforced.','PUT')}>{shadow?'Replace shadow candidate':'Evaluate in shadow'}</button>}
+    </div>
+    {canManage&&change.state==='reviewed'&&!change.stale&&<PolicyPromotion change={change} busy={busy} mutate={mutate}/>}
+  </article>;
+}
+
 export function GovernanceView(props:SharedProps){
   const [selected,setSelected]=useState(''),[reload,setReload]=useState(0),[busy,setBusy]=useState(false);
   const agentId=props.agents.some(a=>a.agent_id===selected)?selected:props.agents[0]?.agent_id||'';
@@ -96,16 +150,120 @@ export function GovernanceView(props:SharedProps){
   const [editor,setEditor]=useState<{agentId:string;version:number;text:string}|null>(null);
   const current=history?.agent_id===agentId?history:null;
   const active=current?.versions.find(v=>v.version===current.active_version);
-  const canManage=props.me.capabilities.includes('manage'),canReview=props.me.capabilities.includes('review_policy');
+  const canManage=props.me.capabilities.includes('manage');
   useEffect(()=>{if(active?.policy&&(!editor||editor.agentId!==agentId))setEditor({agentId,version:active.version,text:JSON.stringify(active.policy,null,2)});},[agentId,active?.version]);
-  async function mutate(path:string,body:unknown,message:string){setBusy(true);try{await post(props.adminKey,path,body);props.onNotice(message);setReload(x=>x+1);await props.onRefresh();}catch(e){report(props,e);}finally{setBusy(false);}}
+  const mutate:PolicyMutation=async(path,body,message,method='POST')=>{
+    setBusy(true);
+    try{
+      await apiResponse(props.adminKey,path,{method,body:JSON.stringify(body)});
+      props.onNotice(message);
+      setReload(x=>x+1);
+      await props.onRefresh();
+    }catch(e){report(props,e);}finally{setBusy(false);}
+  };
   async function submit(e:FormEvent){e.preventDefault();if(!editor||!current)return;let policy:unknown;try{policy=JSON.parse(editor.text);}catch{props.onError('Policy must be valid JSON.');return;}await mutate(`/admin/agents/${agentId}/policy-drafts`,{expected_version:editor.version,policy},'Draft saved. A different authorized credential must review its exact digest.');}
   if(!props.agents.length)return <Panel title="Policy governance" icon="governance"><Empty>Register an agent first. Policy review is scoped to that agent.</Empty></Panel>;
   return <div data-testid="governance-view"><RemoteWarning failure={failure} onRetry={()=>setReload(x=>x+1)}/><div className="context-banner"><div><span className="eyebrow">POLICY CHANGE CONTROL</span><h2>Draft, review, activate</h2><p>Review is bound to the candidate digest and current base version. Rollback creates a new monotonic revision; existing approvals cannot authorize a changed policy.</p></div><Badge value={props.me.role}/></div><div className="governance-steps"><div className="governance-step"><span className="agent-avatar"><Icon name="terminal" size={19}/></span><div><strong>01 · Create draft</strong><small>Owner proposes exact rules</small></div></div><div className="governance-step"><span className="agent-avatar"><Icon name="approval" size={19}/></span><div><strong>02 · Independent review</strong><small>Different authorized credential</small></div></div><div className="governance-step"><span className="agent-avatar"><Icon name="shield" size={19}/></span><div><strong>03 · Activate version</strong><small>Owner commits reviewed candidate</small></div></div></div><Panel title="Agent policy" icon="governance" action={<select aria-label="Select policy agent" value={agentId} onChange={e=>{setSelected(e.target.value);setEditor(null);}}>{props.agents.map(a=><option key={a.agent_id} value={a.agent_id}>{a.name}</option>)}</select>}>
-    {!current?<Empty>{loading?'Loading policy history…':'Policy history unavailable.'}</Empty>:<div className="security-body"><div className="split"><div><span className="eyebrow">ACTIVE POLICY</span><h3>Version {current.active_version}</h3><code>{active?.digest}</code></div>{active&&<Badge value={active.validation.supported?'supported':'needs_attention'}/>}</div>{active&&[...active.validation.errors,...active.validation.warnings].map(code=><p className="warning-text small" key={code}>{label(code)}</p>)}<p className="small muted-text">The legacy owner-direct API remains available for compatibility and is separately audited. The console uses independent credential review.</p></div>}</Panel>
+    {!current?<Empty>{loading?'Loading policy history…':'Policy history unavailable.'}</Empty>:<div className="security-body"><div className="split"><div><span className="eyebrow">ACTIVE POLICY</span><h3>Version {current.active_version}</h3><code>{active?.digest}</code></div>{active&&<Badge value={active.validation.supported?'supported':'needs_attention'}/>}</div>{active&&[...active.validation.errors,...active.validation.warnings].map(code=><p className="warning-text small" key={code}>{label(code)}</p>)}<p className="small muted-text">The legacy owner-direct API remains available for compatibility and is separately audited. The console uses independent credential review.</p>{current.shadow_candidate&&<div className="shadow-selection" data-testid="selected-shadow-candidate">
+      <div><strong>Candidate in shadow</strong><p className="small muted-text">
+        <code title={current.shadow_candidate.candidate_version}>{short(current.shadow_candidate.candidate_version)}</code>
+        {' · Selected '}{timestamp(current.shadow_candidate.selected_at)}
+      </p></div>
+      {canManage&&<button className="secondary" disabled={busy} onClick={()=>void mutate(
+        `/admin/agents/${agentId}/shadow/${current.shadow_candidate?.change_id}`,undefined,'Shadow evaluation stopped.','DELETE'
+      )}>Stop shadow evaluation</button>}
+    </div>}</div>}</Panel>
     {canManage&&current&&<Panel title="Create policy draft" icon="terminal" subtitle="No runtime policy changes until reviewed and activated."><form className="security-body" onSubmit={submit}>{editor&&editor.agentId===agentId?<><div className="split"><span className="small">Base version {editor.version}</span><button type="button" className="secondary" disabled={!active?.policy} onClick={()=>active?.policy&&setEditor({agentId,version:active.version,text:JSON.stringify(active.policy,null,2)})}>Reload active policy</button></div>{editor.version!==current.active_version&&<p className="warning-text small">The base version changed. Reload it before submitting.</p>}<textarea data-testid="policy-editor" aria-label="Candidate policy JSON" className="policy-editor" value={editor.text} onChange={e=>setEditor({...editor,text:e.target.value})} spellCheck={false} maxLength={100000} required/><button data-testid="create-policy-draft" className="primary" disabled={busy||editor.version!==current.active_version}><Icon name="governance" size={16}/>Create draft</button></>:<Empty>No valid active manifest. Review the integrity finding.</Empty>}</form></Panel>}
-    {current&&<Panel title="Change requests" icon="approval" subtitle="Review the exact candidate. Another authorized operator credential must review the draft.">{current.changes.length?<div className="change-list">{current.changes.map(change=><article className="change-card" key={change.change_id} data-testid="policy-change"><div className="split"><strong>{change.source_version?`Rollback proposal from v${change.source_version}`:`Policy draft from v${change.base_version}`}</strong><Badge value={change.stale?'stale':change.state}/></div><p className="small muted-text">Created by {short(change.created_by)}{change.reviewed_by?` · Reviewed by ${short(change.reviewed_by)}`:''}{change.activated_version?` · Activated v${change.activated_version}`:''}</p><code>{change.candidate_digest}</code>{change.validation.warnings.map(w=><p className="warning-text small" key={w}>{label(w)}</p>)}<PolicyDiff changes={change.rule_diff}/><details><summary>Exact candidate ({change.validation.rule_count} rules)</summary><pre>{JSON.stringify(change.policy,null,2)}</pre></details><div className="card-actions">{change.state==='draft'&&!change.stale&&canReview&&change.created_by!==props.me.operator_id&&<><button className="primary" disabled={busy} onClick={()=>void mutate(`/admin/policy-changes/${change.change_id}/review`,{candidate_digest:change.candidate_digest,verdict:'approve'},'Independent review recorded.')}>Approve exact policy</button><button className="danger-outline" disabled={busy} onClick={()=>void mutate(`/admin/policy-changes/${change.change_id}/review`,{candidate_digest:change.candidate_digest,verdict:'reject'},'Policy change rejected.')}>Reject draft</button></>}{change.state==='draft'&&!change.stale&&change.created_by===props.me.operator_id&&<span className="small muted-text">Awaiting a different operator credential.</span>}{canManage&&change.state==='reviewed'&&!change.stale&&<button className="primary" disabled={busy} onClick={()=>{if(window.confirm('Activate this exact reviewed policy? Pending approvals and automatic response authorization from the previous version will no longer apply.'))void mutate(`/admin/policy-changes/${change.change_id}/activate`,{candidate_digest:change.candidate_digest},'Reviewed policy activated.');}}>Activate reviewed policy</button>}</div></article>)}</div>:<Empty>No policy change requests. The current manifest remains active.</Empty>}</Panel>}
+    {current&&<Panel title="Change requests" icon="approval" subtitle="Select an exact change for shadow evaluation or request independent review.">
+      {current.changes.length?<div className="change-list">
+        {current.changes.map(change=><PolicyChangeCard key={change.change_id} change={change} operator={props.me}
+          shadow={current.shadow_candidate} busy={busy} mutate={mutate}/>)}
+      </div>:<Empty>No policy change requests. The current manifest remains active.</Empty>}
+    </Panel>}
     {current&&<Panel title="Policy version history" icon="clock" subtitle="Rollback is a proposal, not a pointer reset."><div className="table-scroll"><table><thead><tr><th>Version</th><th>Created</th><th>Rules / status</th><th>Digest</th><th>Action</th></tr></thead><tbody>{current.versions.map(v=><tr key={v.version}><td><strong>v{v.version}</strong> {v.version===current.active_version&&<Badge value="active"/>}</td><td>{timestamp(v.created_at)}</td><td>{v.validation.rule_count} · <Badge value={v.validation.supported?'supported':'needs_attention'}/></td><td><code title={v.digest}>{short(v.digest)}</code></td><td>{canManage&&v.version<current.active_version&&v.policy&&<button className="secondary" disabled={busy} onClick={()=>void mutate(`/admin/agents/${agentId}/policy-rollbacks`,{expected_version:current.active_version,source_version:v.version},'Rollback draft created for independent review.')}>Propose rollback</button>}</td></tr>)}</tbody></table></div></Panel>}
+  </div>;
+}
+
+function ShadowGroupLabel({row,group,agents}:{row:ShadowReportRow;group:ShadowGroup;agents:AgentRef[]}){
+  if(group==='tool')return <>{label(row.kind||'unknown')} / {label(row.action||'unknown')}</>;
+  const agentName=agents.find(agent=>agent.agent_id===row.agent_id)?.name||short(row.agent_id);
+  if(group==='agent')return <>{agentName}</>;
+  return <>{agentName}<div className="small muted-text">Effective v{row.effective_version} · Candidate <code title={row.candidate_version||undefined}>{short(row.candidate_version)}</code></div></>;
+}
+
+export function ShadowReportView(props:SharedProps){
+  const [group,setGroup]=useState<ShadowGroup>('policy');
+  const [agentId,setAgentId]=useState('');
+  const [cursors,setCursors]=useState<(number|null)[]>([null]);
+  const [reload,setReload]=useState(0);
+  const [exporting,setExporting]=useState(false);
+  const filters=new URLSearchParams({group_by:group});
+  if(agentId)filters.set('agent_id',agentId);
+  const before=cursors.at(-1);
+  if(before!=null)filters.set('before',String(before));
+  // Report scans run on navigation, filter changes, and explicit refresh.
+  const {data,loading,failure}=useRemote<ShadowReport>({...props,revision:0},`/admin/shadow/report?${filters}`,reload);
+  const windowState=data?.window;
+
+  async function exportReport(format:'csv'|'json'){
+    if(windowState?.newest_seq==null)return;
+    const exportFilters=new URLSearchParams(filters);
+    exportFilters.set('before',String(windowState.newest_seq+1));
+    exportFilters.set('format',format);
+    setExporting(true);
+    try{
+      const response=await apiResponse(props.adminKey,`/admin/shadow/report?${exportFilters}`);
+      const url=URL.createObjectURL(await response.blob());
+      const link=document.createElement('a');
+      link.href=url;
+      link.download=`agent-soc-shadow-report.${format}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(()=>URL.revokeObjectURL(url),1000);
+    }catch(e){report(props,e);}finally{setExporting(false);}
+  }
+
+  return <div data-testid="shadow-report-view">
+    <RemoteWarning failure={failure} onRetry={()=>setReload(x=>x+1)}/>
+    <Panel title="Candidate evaluations" icon="scope" subtitle="The effective policy governs authorization and execution. Candidate results describe a hypothetical policy decision.">
+      <div className="filter-toolbar">
+        <div className="filter-fields">
+          <select aria-label="Group shadow evaluations by" value={group} onChange={e=>setGroup(e.target.value as ShadowGroup)}>
+            <option value="policy">By policy</option><option value="tool">By tool or action</option><option value="agent">By agent</option>
+          </select>
+          <select aria-label="Shadow report agent" value={agentId} onChange={e=>{setAgentId(e.target.value);setCursors([null]);}}>
+            <option value="">All agents</option>{props.agents.map(agent=><option key={agent.agent_id} value={agent.agent_id}>{agent.name}</option>)}
+          </select>
+          <button className="secondary" disabled={loading} onClick={()=>setReload(x=>x+1)}><Icon name="refresh" size={16}/>Refresh report</button>
+          {(['csv','json'] as const).map(format=><button key={format} className="secondary" disabled={loading||!!failure||exporting||windowState?.newest_seq==null} onClick={()=>void exportReport(format)}><Icon name="download" size={16}/>Export {format.toUpperCase()}</button>)}
+        </div>
+      </div>
+      {data?.rows.length?<div className="table-scroll"><table aria-label="Shadow policy evaluation counts">
+        <colgroup span={3}/><colgroup span={3}/><colgroup span={4}/>
+        <thead>
+          <tr><th scope="col" rowSpan={2}>Group</th><th scope="col" rowSpan={2}>Evaluations</th><th scope="col" rowSpan={2}>Differences</th><th scope="colgroup" colSpan={3}>Effective</th><th scope="colgroup" colSpan={4}>Candidate</th></tr>
+          <tr><th scope="col">Allow</th><th scope="col">Deny</th><th scope="col">Requires approval</th><th scope="col">Would allow</th><th scope="col">Would deny</th><th scope="col">Would require approval</th><th scope="col">Unavailable</th></tr>
+        </thead><tbody>{data.rows.map(row=><tr key={JSON.stringify([row.agent_id,row.effective_version,row.candidate_version,row.kind,row.action])}>
+          <th scope="row"><ShadowGroupLabel row={row} group={data.group_by} agents={props.agents}/></th>
+          <td>{row.evaluations}</td><td data-testid="shadow-differences">{row.differences}</td>
+          <td>{row.effective_allow}</td><td>{row.effective_deny}</td><td>{row.effective_require_approval}</td>
+          <td>{row.would_allow}</td><td data-testid="shadow-would-deny">{row.would_deny}</td><td>{row.would_require_approval}</td><td>{row.unavailable}</td>
+        </tr>)}</tbody>
+      </table></div>:<Empty>{loading?'Loading shadow report…':failure?'Shadow report unavailable.':'No candidate evaluations in this journal window.'}</Empty>}
+      <div className="table-footer">
+        <span role="status">{windowState?.newest_seq!=null
+          ? `${windowState.scanned.toLocaleString()} journal records · Sequences ${windowState.oldest_seq}–${windowState.newest_seq}${windowState.skipped?` · ${windowState.skipped} skipped`:''}`
+          : 'No journal records in this window'}</span>
+        <div className="pagination">
+          <button className="quiet" disabled={loading||cursors.length<=1} onClick={()=>setCursors(all=>all.slice(0,-1))}>Newer window</button>
+          <button className="quiet" disabled={loading||!!failure||!windowState?.has_more||windowState.next_before==null} onClick={()=>{
+            const next=windowState?.next_before;
+            if(next!=null)setCursors(all=>[...all,next]);
+          }}>Older window</button>
+        </div>
+      </div>
+    </Panel>
   </div>;
 }
 

@@ -79,6 +79,28 @@ class PolicyReviewRequest(Contract):
 
 class PolicyActivateRequest(Contract):
     candidate_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    reason: Annotated[str, Field(strict=True, min_length=1, max_length=240)] | None = None
+
+    @model_validator(mode="after")
+    def validate_reason(self):
+        if self.reason is not None:
+            if not self.reason.strip() or not self.reason.isprintable():
+                raise ValueError("Use a printable promotion reason")
+            self.reason = self.reason.strip()
+        return self
+
+
+class ShadowCandidateRequest(Contract):
+    change_id: Identifier
+    candidate_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class ShadowCandidateView(BaseModel):
+    change_id: str
+    candidate_digest: str
+    effective_version: int
+    candidate_version: str
+    selected_at: float
 
 
 class ResponsePolicyRequest(Contract):

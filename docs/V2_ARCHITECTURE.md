@@ -54,6 +54,12 @@ stateDiagram-v2
 
 `Stale` is a computed state for a prior draft/review whose base is no longer active. The compatibility direct-update endpoint is owner-only and audited with `OWNER_DIRECT_UPDATE`; it is intentionally not represented as a reviewed change.
 
+## Candidate policy shadowing
+
+An owner selects an exact draft for one agent. For the first eligible durable decision on a normalized request, the security core records the effective decision and the candidate's deterministic rule result in the same transaction. The effective policy alone authorizes dispatch, budget charges, approvals, and containment. A shadow journal write failure follows the existing fail-closed path. Reports aggregate bounded windows from the local tenant's journal and preserve the candidate change ID as the historical version.
+
+Promotion of a candidate digest with shadow history requires the normal independent review and an audited reason. Selection history binds that requirement to the digest across pause and redrafting. See the [shadow operator guide](shadow-policy.md) for reporting semantics, limits, and migration recovery.
+
 ## Scoped containment
 
 The only automatic response is **freeze the precise session of a confirmed core budget denial**. Its default is manual review; an owner must configure it for one agent and the active policy version. The core creates and audits a denied decision, checks the current response authorization, freezes the still-active matching session, and writes the linked response record and event in one transaction. A repeated request cannot dispatch or register the same containment again. The detector links this recorded response to the incident; it does not choose or perform a response. Risk, confidence and response authorization remain independent.

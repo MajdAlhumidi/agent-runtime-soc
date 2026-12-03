@@ -14,6 +14,7 @@ from app.events import EventCollector
 from app.main import create_app
 from app.schemas import PolicyManifest
 from app.security import canonical_json, fingerprint
+from app.storage import migrations
 from app.storage.migrations import run_migrations
 from app.storage.migrations.v0001 import migrate_session_operations
 from app.storage.sensitive_columns import SENSITIVE_COLUMNS
@@ -128,7 +129,9 @@ def test_populated_wal_upgrade_preserves_historical_rows_and_restores(tmp_path):
         assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         ledger = [tuple(row) for row in connection.execute("SELECT * FROM schema_migrations ORDER BY version")]
-        assert [(row[0], row[1]) for row in ledger] == [("0001", "baseline"), ("0002", "tenant_keys")]
+        assert [(row[0], row[1]) for row in ledger] == [
+            ("0001", "baseline"), ("0002", "tenant_keys"), ("0003", "policy_shadowing"),
+        ]
 
     raw.initialize()
     with raw.read() as connection:
@@ -172,7 +175,34 @@ def test_populated_wal_upgrade_preserves_historical_rows_and_restores(tmp_path):
     assert journal_identity(verify_database(source)) == old_journal
 
 
-def test_failed_foreign_key_check_rolls_back_both_versions(tmp_path):
+def test_additive_shadow_migration_preserves_populated_tenant_store(tmp_path, monkeypatch):
+    source = tmp_path / "legacy.sqlite3"
+    populate_versionless(source)
+    database = Database(source)
+    with monkeypatch.context() as frozen:
+        frozen.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[:2])
+        database.initialize()
+
+    before = tmp_path / "before-shadow.sqlite3"
+    initial_journal = journal_identity(backup_database(source, before))
+    with database.read() as connection:
+        domain = domain_columns(connection)
+        rows = projected_rows(connection, domain)
+        assert "policy_shadow_candidates" not in domain
+
+    database.initialize()
+    with database.read() as connection:
+        assert journal_identity(verify_journal(connection)) == initial_journal
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        latest = projected_rows(connection, domain)
+        assert latest.pop("schema_migrations")[:2] == rows.pop("schema_migrations")
+        assert latest == rows
+        assert connection.execute("SELECT version FROM schema_migrations ORDER BY version DESC").fetchone()[0] == "0003"
+        assert connection.execute("SELECT COUNT(*) FROM policy_shadow_candidates").fetchone()[0] == 0
+    assert journal_identity(verify_database(before)) == initial_journal
+
+
+def test_failed_foreign_key_check_rolls_back_all_pending_versions(tmp_path):
     source = tmp_path / "versionless.sqlite3"
     populate_versionless(source, orphan=True)
     with Database(source).read() as connection:
@@ -192,7 +222,7 @@ def test_tenant_schema_constraints_and_sensitive_registry(environment):
     with core.db.read() as connection:
         tables = domain_columns(connection)
         assert "tenant_id" not in tables.pop("schema_migrations")
-        assert len(tables) == 21 and SENSITIVE_COLUMNS.keys() <= tables.keys()
+        assert len(tables) == 22 and SENSITIVE_COLUMNS.keys() <= tables.keys()
         for name, columns in tables.items():
             tenant = next(col for col in connection.execute(f"PRAGMA table_info({name})") if col["name"] == "tenant_id")
             assert (tenant["type"], tenant["notnull"], tenant["dflt_value"], tenant["pk"]) == ("TEXT", 1, "'default'", 1)

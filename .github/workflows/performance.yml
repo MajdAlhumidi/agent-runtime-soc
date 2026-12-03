@@ -32,11 +32,15 @@ jobs:
           docker image inspect --format '{{.Id}}' "$image" > "$RUNNER_TEMP/gateway-image-id.txt"
           volume="$(docker volume create)"
           trap 'docker volume rm "$volume" >/dev/null' EXIT
-          docker run --rm --network none \
-            --volume "$volume:/app/data" \
-            --mount "type=bind,src=$GITHUB_WORKSPACE/scripts/benchmark_gateway.py,dst=/app/scripts/benchmark_gateway.py,readonly" \
-            "$image" python /app/scripts/benchmark_gateway.py --strict --db-dir /app/data --revision "$GITHUB_SHA" \
-            | tee "$RUNNER_TEMP/gateway-strict.json"
+          for mode in effective shadow; do
+            flags=()
+            if [ "$mode" = shadow ]; then flags+=(--shadow); fi
+            docker run --rm --network none \
+              --volume "$volume:/app/data" \
+              --mount "type=bind,src=$GITHUB_WORKSPACE/scripts/benchmark_gateway.py,dst=/app/scripts/benchmark_gateway.py,readonly" \
+              "$image" python /app/scripts/benchmark_gateway.py --strict --db-dir /app/data --revision "$GITHUB_SHA" "${flags[@]}" \
+              | tee "$RUNNER_TEMP/gateway-strict-$mode.json"
+          done
 
       - name: Upload image and performance evidence
         if: always()
@@ -44,6 +48,6 @@ jobs:
         with:
           name: gateway-strict
           path: |
-            ${{ runner.temp }}/gateway-strict.json
+            ${{ runner.temp }}/gateway-strict-*.json
             ${{ runner.temp }}/gateway-image-id.txt
           if-no-files-found: warn
