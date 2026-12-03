@@ -305,11 +305,12 @@ class SecurityCore:
             action_fingerprint=row["fingerprint"], approval_id=row["approval_id"], cost_units=row["cost_units"],
             budget_remaining=session["budget_limit"] - session["budget_used"], replayed=replayed)
 
-    def _decision_event(self, c, row, principal, session, *, shadow_action=None, history=None, intake=None):
+    def _decision_event(self, c, row, principal, session, *, shadow_action=None, history=None, intake=None,
+                        prior_rate=None):
         if shadow_action is not None:
             # A candidate-only rule can load history here. It sees the same
             # pre-decision steps as the effective rule even for this first claim.
-            record_evaluation(self, c, session, shadow_action, row, history=history)
+            record_evaluation(self, c, session, shadow_action, row, history=history, prior_rate=prior_rate)
         event_id = self.events.append(c, event_type="policy.decision", source="security_core", actor_type="agent", actor_id=principal.key_id,
             agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"], request_id=row["request_id"],
             decision_id=row["decision_id"], policy_version=row["policy_version"], decision=row["decision"], reason_code=row["reason_code"],
@@ -523,7 +524,10 @@ class SecurityCore:
             c.run(Statement.ALLOW_DECISION,
                       (state, cost, approval_id, captured if claim else None, now(), existing["decision_id"], scope))
             row = c.run(Statement.DECISION_BY_ID, (existing["decision_id"],)).fetchone()
-            event_id = self._decision_event(c, row, principal, session, **decision_evidence)
+            # A successful quota check has an exact pre-claim count. Shadow
+            # can reuse it only when it evaluates the same window.
+            prior_rate = (limit.window_seconds, rate_count) if limit is not None else None
+            event_id = self._decision_event(c, row, principal, session, prior_rate=prior_rate, **decision_evidence)
             if first_decision and dlp_operation == "mask":
                 self.record_dlp(c, row, inspection, "mask", direction="input", reason="DLP_MASKED", decision_event_id=event_id)
             return Authorization(self._response(c, row), dispatch=claim, action=action, dlp_policy=dlp_policy)

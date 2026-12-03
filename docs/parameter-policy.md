@@ -95,7 +95,7 @@ The preview routes use read-only snapshots for successful, malformed and unautho
 ## Upgrade and recovery
 
 1. Back up the populated WAL database before applying migration `0009`. Verify the backup's sequence and chain head with `verify_audit.py`.
-2. Start the updated application. The migration installs immutable version and candidate guards, backfills the server-derived rate scope on prior tool claims, and creates counters and indexes. It checks that stored decisions have an existing tenant-scoped policy version. Audit event bytes and canonical version `1` digests are preserved.
+2. Start the updated application. The migration installs immutable version and candidate guards, backfills the server-derived rate scope on prior tool claims, and indexes tool claim history. Dry-run reuses the existing journal indexes. It checks that stored decisions have an existing tenant-scoped policy version. Audit event bytes and canonical version `1` digests are preserved.
 3. Verify the upgraded journal and take a new consistent WAL backup. Restore it into a disposable database and compare the head, sequence and canonical versions. Check that already-claimed conversation quota is still enforced after lease rotation.
 4. To revert the active rules, use a reviewed policy rollback. To revert the application and schema, stop writers and restore the verified pre-upgrade backup with the matching release in a new data path. The older backup lacks post-snapshot writes, so retain the newer database and journal evidence.
 

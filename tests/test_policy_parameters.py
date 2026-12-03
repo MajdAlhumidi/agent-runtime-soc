@@ -243,11 +243,14 @@ def test_counter_commit_failure_rolls_back_audit_budget_and_approval(environment
     assert tool(client, auth, sid, "claim-commit", name="discount_apply", **args)["outcome"]["status"] == "SUCCEEDED"
 
 
-def test_shadow_uses_prior_claims_and_sequence_without_spending_quota(environment):
+@pytest.mark.parametrize("candidate_window", [3600, 86400])
+def test_shadow_uses_prior_claims_and_sequence_without_spending_quota(environment, monkeypatch, candidate_window):
     client, admin, core = environment
+    captured = core_module.now()
+    monkeypatch.setattr(core_module, "now", lambda: captured)
     agent, auth = register(client, admin, agent_policy=limited(4))
     sid = agent["session_id"]
-    candidate = attach(limited(1), "catalog_lookup", count("claimed", at_least=3, effect="deny"))
+    candidate = attach(limited(1, candidate_window), "catalog_lookup", count("claimed", at_least=3, effect="deny"))
     select_candidate(client, admin, agent["agent_id"], candidate)
     assert all(tool(client, auth, sid, f"shadow-rate-{i}")["outcome"]["status"] == "SUCCEEDED" for i in range(3))
     assert [event["details"]["would_be_decision"] for event in reversed(shadow_events(client, admin))] == [
@@ -256,8 +259,18 @@ def test_shadow_uses_prior_claims_and_sequence_without_spending_quota(environmen
     assert counter_values(core) == [3]
 
 
-def test_policy_files_compare_replay_and_invalid_attempts_are_read_only(environment, monkeypatch):
-    client, admin, core = environment
+@pytest.fixture
+def preview_environment(tmp_path):
+    settings = Settings(tmp_path / "preview.sqlite3", secrets.token_urlsafe(32))
+    app = create_app(settings)
+    # Exercise the real routes without the independent detector writing during
+    # the preview transaction probe.
+    with closing(TestClient(app)) as client:
+        yield client, {"Authorization": f"Bearer {settings.admin_key}"}, app.state.core
+
+
+def test_policy_files_compare_replay_and_invalid_attempts_are_read_only(preview_environment, monkeypatch):
+    client, admin, core = preview_environment
     agent, auth = register(client, admin)
     sid = agent["session_id"]
     for index, percentage in enumerate((5, 15)):

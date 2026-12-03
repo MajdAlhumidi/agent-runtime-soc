@@ -44,10 +44,8 @@ def apply(connection):
     connection.execute("""CREATE INDEX decisions_tool_rate_claims ON decisions
         (tenant_id,agent_id,rate_scope,name,claimed_at,decision_id)
         WHERE rate_scope IS NOT NULL AND claimed_at IS NOT NULL""")
-    connection.execute("""CREATE INDEX events_agent_policy_replay ON events
-        (tenant_id,agent_id,seq DESC) WHERE event_type='policy.decision' AND decision_id IS NOT NULL""")
-    connection.execute("""CREATE INDEX events_decision_claim_sequence ON events
-        (tenant_id,decision_id,seq) WHERE event_type='policy.decision' AND sequence_steps=1""")
+    # Policy replay uses event_type_agent and event_decision from migration 0002.
+    # It does not need additional indexes on the gateway's audit write path.
 
     connection.execute("""CREATE TABLE tool_rate_counters (
         tenant_id TEXT NOT NULL DEFAULT 'default',

@@ -52,7 +52,7 @@ def stop_candidate(core, operator, agent_id, change_id):
             details={"candidate_version": change_id})
 
 
-def _candidate_result(core, repository, manifest, session, action, mask, history, decision):
+def _candidate_result(core, repository, manifest, session, action, mask, history, decision, prior_rate):
     rule = match_policy_rule(manifest, session["approved_task"], kind=action.kind, name=action.name, target=action.target)
     if rule is None:
         return "would_deny"
@@ -69,15 +69,19 @@ def _candidate_result(core, repository, manifest, session, action, mask, history
             return "would_deny"
         limit = parameters.rate_limit
         if limit is not None:
-            window = ToolRateWindow(repository, session, action.name, captured=decision["claimed_at"])
-            if window.historical_count(limit, excluding=decision["decision_id"]) >= limit.max_calls:
+            if prior_rate is not None and prior_rate[0] == limit.window_seconds:
+                count = prior_rate[1]
+            else:
+                window = ToolRateWindow(repository, session, action.name, captured=decision["claimed_at"])
+                count = window.historical_count(limit, excluding=decision["decision_id"])
+            if count >= limit.max_calls:
                 return "would_deny"
     if sequence is not None or restriction is not None or rule.require_approval:
         return "would_require_approval"
     return "would_allow"
 
 
-def record_evaluation(core, repository, session, action, decision, *, history=None):
+def record_evaluation(core, repository, session, action, decision, *, history=None, prior_rate=None):
     """Observe an eligible first decision. The return path has no authority."""
     candidate = repository.run(
         Statement.ACTIVE_POLICY_SHADOW, (decision["agent_id"], session["policy_version"])
@@ -94,7 +98,7 @@ def record_evaluation(core, repository, session, action, decision, *, history=No
         result = "unavailable"
     else:
         result = _candidate_result(core, repository, manifest, session, action, mask,
-                                   history or SequenceHistory(repository, session), decision)
+                                   history or SequenceHistory(repository, session), decision, prior_rate)
     core.events.append(repository, event_type="policy.shadow_evaluated", source="policy_shadow",
         actor_type="service", agent_id=decision["agent_id"], decision_id=decision["decision_id"],
         policy_version=session["policy_version"], dedup_key=f"shadow:{decision['decision_id']}",
