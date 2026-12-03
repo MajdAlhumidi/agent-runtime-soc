@@ -58,10 +58,13 @@ def test_api_and_cli_report_the_exact_first_damaged_sequence(environment, damage
         middle, successor = sequences[1:3]
         broken = middle
         if damage == "modify_payload":
-            payload, = connection.execute("SELECT payload FROM events WHERE seq=?", (middle,)).fetchone()
-            changed = json.loads(payload)
-            changed["details"]["fixture"] = "tampered audit fixture"
-            connection.execute("UPDATE events SET payload=? WHERE seq=?", (json.dumps(changed), middle))
+            with core.db.read() as protected:
+                payload, = protected.execute("SELECT payload FROM soc_read_events WHERE seq=?", (middle,)).fetchone()
+                changed = json.loads(payload)
+                changed["details"]["fixture"] = "tampered audit fixture"
+                sealed, = protected.execute("SELECT soc_seal('default','events','payload',?)",
+                                            (json.dumps(changed),)).fetchone()
+            connection.execute("UPDATE events SET payload=? WHERE seq=?", (sealed, middle))
         elif damage == "remove_event":
             connection.execute("DELETE FROM events WHERE seq=?", (middle,))
         elif damage == "remove_integrity":
@@ -148,8 +151,8 @@ def test_v1_integrity_write_failure_rolls_back_before_dispatch(environment, monk
     assert downstream_calls == []
     assert client.get(f"/v1/context/{session}", headers=auth).raise_for_status().json()["budget_used"] == 0
     with core.db.read() as connection:
-        assert connection.execute("SELECT 1 FROM decisions WHERE request_id=?", (request_id,)).fetchone() is None
-        assert connection.execute("SELECT 1 FROM outcomes WHERE request_id=?", (request_id,)).fetchone() is None
+        assert connection.execute("SELECT 1 FROM soc_read_decisions WHERE request_id=?", (request_id,)).fetchone() is None
+        assert connection.execute("SELECT 1 FROM soc_read_outcomes WHERE request_id=?", (request_id,)).fetchone() is None
         assert connection.execute("SELECT MAX(seq) FROM events").fetchone()[0] == baseline["last_seq"]
     unchanged = client.get(AUDIT_ROUTE, headers=admin).raise_for_status().json()
     assert unchanged["status"] == "verified" and unchanged["head_digest"] == baseline["head_digest"]

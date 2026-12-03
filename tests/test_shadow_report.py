@@ -5,7 +5,7 @@ import io
 
 import pytest
 
-from .conftest import action, policy, register
+from .conftest import fixture_tenant_key, action, policy, register
 from .test_session_issuance import issuer
 
 
@@ -92,10 +92,12 @@ def test_report_uses_a_bounded_cursor_and_does_not_read_another_tenants_evidence
                            actor_type="service", agent_id=agent["agent_id"],
                            details={**details, "action": "=fixture-invalid-label"})
     with core.db.write() as connection:
+        fixture_tenant_key(connection, core.db.key_provider, "synthetic-other-tenant")
         connection.execute(
             """INSERT INTO events(tenant_id,seq,event_id,occurred_at,event_type,agent_id,payload)
-               SELECT 'synthetic-other-tenant',seq+100,event_id,occurred_at,event_type,agent_id,payload
-               FROM events WHERE tenant_id='default' AND event_id=?""", (first_event,),
+               SELECT 'synthetic-other-tenant',seq+100,event_id,occurred_at,event_type,agent_id,
+                      soc_seal('synthetic-other-tenant','events','payload',payload)
+               FROM soc_read_events WHERE tenant_id='default' AND event_id=?""", (first_event,),
         )
 
     for filter_params in ({}, {"agent_id": agent["agent_id"]}):

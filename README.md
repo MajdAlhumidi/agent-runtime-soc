@@ -72,7 +72,7 @@ Once V2 is running, these commands make and verify a new, non-overwriting local 
 .\.venv\Scripts\python.exe .\scripts\verify_audit.py --db data/soc.sqlite3
 ```
 
-Backups contain the full database, including credential digests and protected memory values. Keep `data/backups` under trusted local access controls; neither the database nor backups are encrypted by this application.
+Migration `0011` encrypts registered sensitive fields in SQLite and its backups. Restore with the wrapping keys that match the snapshot. Keep the key directory separate from database backups. See the [encryption, upgrade and recovery guide](docs/encryption-at-rest.md).
 
 In another PowerShell terminal:
 

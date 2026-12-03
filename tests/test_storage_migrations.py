@@ -23,7 +23,7 @@ from app.storage.migrations.v0001 import migrate_session_operations
 from app.storage.sensitive_columns import SENSITIVE_COLUMNS
 from app.storage.statements import Statement
 from scripts.backup_sqlite import backup_database, verify_database
-from tests.conftest import policy, register
+from tests.conftest import fixture_tenant_key, policy, register
 
 
 LEGACY_EVENTS = (
@@ -103,8 +103,15 @@ def domain_columns(connection):
 
 
 def projected_rows(connection, domain):
+    encrypted = connection.execute("SELECT 1 FROM sqlite_schema WHERE name='storage_keys'").fetchone()
+
+    def project(table, column):
+        if encrypted and column in SENSITIVE_COLUMNS.get(table, ()):
+            return f"soc_open(tenant_id,'{table}','{column}',{column})"
+        return column
+
     return {table: [tuple(row) for row in connection.execute(
-        f"SELECT rowid,{','.join(columns)} FROM {table} ORDER BY rowid")]
+        f"SELECT rowid,{','.join(project(table, column) for column in columns)} FROM {table} ORDER BY rowid")]
         for table, columns in domain.items()}
 
 
@@ -138,6 +145,7 @@ def test_populated_wal_upgrade_preserves_historical_rows_and_restores(tmp_path):
             ("0004", "credential_brokering"), ("0005", "audit_canonical_versioning"),
             ("0006", "dlp_policies"),
             ("0007", "taint_provenance"), ("0008", "sequence_history"), ("0009", "parameter_policy"), ("0010", "mcp_registry"),
+            ("0011", "encryption_at_rest"),
         ]
 
     raw.initialize()
@@ -157,7 +165,7 @@ def test_populated_wal_upgrade_preserves_historical_rows_and_restores(tmp_path):
     shutil.copy2(snapshot, restored)
     settings = Settings(db_path=restored, admin_key=secrets.token_urlsafe(32))
     admin = {"Authorization": f"Bearer {settings.admin_key}"}
-    app = create_app(settings)
+    app = create_app(settings, key_provider=raw.key_provider)
     with TestClient(app) as client:
         assert client.get("/health").raise_for_status().json()["status"] == "ready"
         audit = client.get("/admin/audit/verify", headers=admin).raise_for_status().json()
@@ -204,7 +212,7 @@ def test_additive_shadow_migration_preserves_populated_tenant_store(tmp_path, mo
         latest = projected_rows(connection, domain)
         ledger = latest.pop("schema_migrations")
         assert ledger[:2] == rows.pop("schema_migrations")
-        assert [row[1] for row in ledger[2:]] == ["0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010"]
+        assert [row[1] for row in ledger[2:]] == ["0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011"]
         assert latest == rows
         assert connection.execute("SELECT COUNT(*) FROM policy_shadow_candidates").fetchone()[0] == 0
     assert journal_identity(verify_database(before)) == initial_journal
@@ -280,14 +288,15 @@ def test_credential_reference_migration_and_wal_restore(tmp_path, monkeypatch):
         assert repository.run(Statement.CREDENTIAL_REFERENCE, (scope,)).fetchone() is None
     with restored.read() as connection:
         remaining = connection.execute("""SELECT tenant_id, scope, provider, locator, audience_digest
-            FROM credential_references""").fetchall()
+            FROM soc_read_credential_references""").fetchall()
         assert [tuple(row) for row in remaining] == [("second-tenant", *initial)]
         assert connection.execute("SELECT COUNT(*) FROM schema_migrations WHERE version='0004'").fetchone()[0] == 1
 
 
-def verify_audit_cli(path):
+def verify_audit_cli(path, *, key_dir=None):
+    arguments = ["--key-dir", str(key_dir)] if key_dir is not None else []
     result = subprocess.run(
-        [sys.executable, "-m", "scripts.verify_audit", "--db", str(path)],
+        [sys.executable, "-m", "scripts.verify_audit", "--db", str(path), *arguments],
         capture_output=True, text=True, timeout=20,
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
@@ -408,7 +417,7 @@ def test_tenant_schema_constraints_and_sensitive_registry(environment):
     with core.db.read() as connection:
         tables = domain_columns(connection)
         assert "tenant_id" not in tables.pop("schema_migrations")
-        assert len(tables) == 32 and SENSITIVE_COLUMNS.keys() <= tables.keys()
+        assert len(tables) == 34 and SENSITIVE_COLUMNS.keys() <= tables.keys()
         for name, columns in tables.items():
             tenant = next(col for col in connection.execute(f"PRAGMA table_info({name})") if col["name"] == "tenant_id")
             assert (tenant["type"], tenant["notnull"], tenant["dflt_value"], tenant["pk"]) == ("TEXT", 1, "'default'", 1)
@@ -430,16 +439,22 @@ def test_server_scope_isolated_under_colliding_keys(environment):
     original = client.post("/v1/tools/call", headers=auth, json=action).raise_for_status().json()
     decision_id = original["decision"]["decision_id"]
     with core.db.write() as connection:
+        fixture_tenant_key(connection, core.db.key_provider, scope)
         for table in ("agents", "policies", "sessions", "decisions", "outcomes", "events"):
-            columns = ",".join(row["name"] for row in connection.execute(f"PRAGMA table_info({table})")
-                               if row["name"] != "tenant_id")
-            connection.execute(f"""INSERT INTO {table}(tenant_id,{columns})
-                SELECT ?,{columns} FROM {table} WHERE tenant_id='default'""", (scope,))
-        connection.execute("UPDATE agents SET name='Secondary fixture' WHERE tenant_id=?", (scope,))
+            columns = [row["name"] for row in connection.execute(f"PRAGMA table_info({table})")
+                       if row["name"] != "tenant_id"]
+            sealed = ",".join(f"soc_seal(?1,'{table}','{col}',{col})" if col in SENSITIVE_COLUMNS[table] else col
+                              for col in columns)
+            connection.execute(f"""INSERT INTO {table}(tenant_id,{','.join(columns)})
+                SELECT ?1,{sealed} FROM soc_read_{table} WHERE tenant_id='default'""", (scope,))
+        connection.execute("""UPDATE agents SET name=soc_seal(tenant_id,'agents','name','Secondary fixture')
+                            WHERE tenant_id=?""", (scope,))
         connection.execute("UPDATE outcomes SET status='UNKNOWN' WHERE tenant_id=?", (scope,))
-        with pytest.raises(sqlite3.IntegrityError):
+        fixture_tenant_key(connection, core.db.key_provider, "scope-without-agent")
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
             connection.execute("""INSERT INTO credentials(tenant_id,key_id,agent_id,secret_digest,created_at,expires_at)
-                               VALUES('scope-without-agent','synthetic-key',?,'synthetic-digest',1,2)""", (agent_id,))
+                VALUES('scope-without-agent','synthetic-key',?,
+                       soc_seal('scope-without-agent','credentials','secret_digest','synthetic-digest'),1,2)""", (agent_id,))
 
     requested_scope = {"X-SOC-Tenant": scope}
     agents = client.get("/admin/agents", headers=admin | requested_scope).raise_for_status().json()

@@ -12,8 +12,9 @@ import sys
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "backup_sqlite.py"
 
 
-def run_backup(source, output, *flags):
-    return subprocess.run([sys.executable, "-I", "-S", str(SCRIPT), "--db", str(source),
+def run_backup(source, output, *flags, encrypted=False):
+    python_flags = ["-I"] if encrypted else ["-I", "-S"]
+    return subprocess.run([sys.executable, *python_flags, str(SCRIPT), "--db", str(source),
                            "--output-dir", str(output), *flags], capture_output=True, text=True, timeout=20)
 
 
@@ -62,10 +63,11 @@ def test_backup_cli_verifies_soc_journal_before_publishing(environment, tmp_path
     client, admin, core = environment
     recorded = client.get("/admin/audit/verify", headers=admin).json()["head_digest"]
     output = tmp_path / "verified"
-    created = run_backup(core.db.path, output, "--require-journal")
+    created = run_backup(core.db.path, output, "--require-journal", encrypted=True)
     assert created.returncode == 0, created.stderr
     snapshot, = output.iterdir()
-    verified = subprocess.run([sys.executable, "-I", "-S", str(SCRIPT), "--verify-only", "--db", str(snapshot)],
+    verified = subprocess.run([sys.executable, "-I", str(SCRIPT), "--verify-only", "--db", str(snapshot),
+                               "--key-dir", str(core.db.key_provider.directory)],
                               capture_output=True, text=True, timeout=20)
     assert verified.returncode == 0, verified.stderr
     report = json.loads(verified.stdout)
@@ -76,5 +78,5 @@ def test_backup_cli_verifies_soc_journal_before_publishing(environment, tmp_path
     with core.db.write() as connection:
         connection.execute("UPDATE audit_checkpoint SET head_digest=?", ("f" * 64,))
     rejected = tmp_path / "rejected"
-    assert run_backup(core.db.path, rejected).returncode != 0
+    assert run_backup(core.db.path, rejected, encrypted=True).returncode != 0
     assert not list(rejected.iterdir())

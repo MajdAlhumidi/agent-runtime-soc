@@ -101,4 +101,4 @@ def test_response_and_audit_roll_back_together(environment,monkeypatch):
     assert client.get(f"/v1/context/{a['session_id']}",headers=auth).json()["status"]=="active"
     with core.db.read() as c:
         assert c.execute("SELECT COUNT(*) FROM response_actions").fetchone()[0]==0
-        assert c.execute("SELECT COUNT(*) FROM decisions WHERE request_id='response-store-failure'").fetchone()[0]==0
+        assert c.execute("SELECT COUNT(*) FROM soc_read_decisions WHERE request_id='response-store-failure'").fetchone()[0]==0

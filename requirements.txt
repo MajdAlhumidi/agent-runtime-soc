@@ -9,3 +9,4 @@ langchain==1.5.2
 langchain-openai==1.8.5
 openai==3.60.0
 pytest==9.2.0
+cryptography==50.0.2

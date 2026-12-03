@@ -44,7 +44,7 @@ def test_scoped_operator_permissions_and_audit(environment):
     for issued in (viewer,analyst,responder):
         assert issued["operator_token"] not in str(events)+str(registry)
     with core.db.read() as c:
-        assert all(len(row[0])==64 for row in c.execute("SELECT secret_digest FROM operator_credentials"))
+        assert all(len(row[0])==64 for row in c.execute("SELECT secret_digest FROM soc_read_operator_credentials"))
 
 
 def test_operator_revocation_expiry_and_recheck(environment):

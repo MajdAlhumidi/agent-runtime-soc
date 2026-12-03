@@ -6,6 +6,8 @@ services:
     environment:
       SOC_ADMIN_KEY: ${SOC_ADMIN_KEY:?Set a strong local operator key}
       SOC_DB_PATH: /app/data/soc.sqlite3
+      SOC_DATA_KEY_ID: "${SOC_DATA_KEY_ID:-local-1}"
+      SOC_DATA_KEY_DIR: "${SOC_DATA_KEY_DIR:-/app/data/soc.sqlite3.keys}"
       SOC_MCP_ENDPOINTS: "${SOC_MCP_ENDPOINTS:-}"
       SOC_DEPLOYMENT_MODE: "${SOC_DEPLOYMENT_MODE:-production}"
       SOC_POLICY_OPERATOR_SUBJECTS: "${SOC_POLICY_OPERATOR_SUBJECTS:-}"

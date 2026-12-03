@@ -187,7 +187,7 @@ def test_masked_memory_approval_binds_effective_parameters_and_is_single_use(env
     assert_absent((EMAIL,), result)
     with core.db.read() as connection:
         assert connection.execute("SELECT COUNT(*) FROM approvals WHERE consumed_at IS NOT NULL").fetchone()[0] == 1
-        stored, = connection.execute("SELECT value FROM memory_entries").fetchone()
+        stored, = connection.execute("SELECT value FROM soc_read_memory_entries").fetchone()
         assert stored == result["value"]
         assert_absent((EMAIL,), "\n".join(connection.iterdump()))
 

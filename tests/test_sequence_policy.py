@@ -384,7 +384,7 @@ def test_populated_0007_upgrade_and_online_wal_restore(tmp_path, monkeypatch):
     with database.read() as c:
         assert projected_rows(c, columns) == historical_rows
         assert c.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert c.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0010"
+        assert c.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0011"
         assert c.execute("SELECT COUNT(*) FROM schema_migrations WHERE version='0008'").fetchone()[0] == 1
         assert [row[0] for row in c.execute("SELECT sequence_steps FROM events WHERE sequence_steps>0 ORDER BY seq")] == [1, 8]
     assert journal_identity(verify_audit_cli(rollback)) == before
@@ -408,9 +408,9 @@ def test_populated_0007_upgrade_and_online_wal_restore(tmp_path, monkeypatch):
 
     restored = tmp_path / "restored-0008.sqlite3"
     shutil.copy2(snapshot, restored)
-    report = verify_audit_cli(restored)
+    report = verify_audit_cli(restored, key_dir=database.key_provider.directory)
     assert report["canonical_versions"] == [0, 1] and journal_identity(report) == after
-    with TestClient(create_app(replace(settings, db_path=restored))) as client:
+    with TestClient(create_app(replace(settings, db_path=restored), key_provider=database.key_provider)) as client:
         auth = {"Authorization": f"Bearer {credential['agent_token']}"}
         sid = lease(client, admin, "legacy-agent", "legacy-conversation").raise_for_status().json()["session_id"]
         denied = tool(client, auth, sid, "restored-history")

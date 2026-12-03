@@ -80,8 +80,8 @@ def test_dlp_policy_wal_upgrade_and_restore(tmp_path, monkeypatch):
 
     restored = tmp_path / "restored.sqlite3"
     shutil.copy2(snapshot, restored)
-    assert journal_identity(verify_audit_cli(restored)) == journal_identity(live_report)
-    with Database(restored).read_store() as c:
+    assert journal_identity(verify_audit_cli(restored, key_dir=client.app.state.core.db.key_provider.directory)) == journal_identity(live_report)
+    with Database(restored, key_provider=client.app.state.core.db.key_provider).read_store() as c:
         assert current_policy(c).public() == updated
     with Database(rollback).read() as connection:
         assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0005"
@@ -113,7 +113,7 @@ def test_dlp_policy_admin_scope_cas_and_closed_actions(environment):
     with core.db.read() as connection:
         rows = connection.execute("SELECT tenant_id,version FROM dlp_policies ORDER BY version").fetchall()
         assert [tuple(row) for row in rows] == [("default", 1), ("default", 2)]
-        evidence, = connection.execute("SELECT payload FROM events WHERE event_type='data.dlp_policy_changed'")
+        evidence, = connection.execute("SELECT payload FROM soc_read_events WHERE event_type='data.dlp_policy_changed'")
         assert json.loads(evidence["payload"])["details"] == {
             "previous_version": 1, "version": 2, "changed_classes": ["phone"],
         }

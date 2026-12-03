@@ -316,7 +316,7 @@ def test_policy_files_compare_replay_and_invalid_attempts_are_read_only(preview_
 
     # Simulate unsafe legacy review evidence. Dry-run must never return it or use it as rule input.
     with core.db.write() as c:
-        c.execute("UPDATE decisions SET review_json=? WHERE request_id='history-1'",
+        c.execute("UPDATE decisions SET review_json=soc_seal(tenant_id,'decisions','review_json',?) WHERE decision_id IN (SELECT decision_id FROM soc_read_decisions WHERE request_id='history-1')",
                   (json.dumps({"sku": canary, "percentage": 15}),))
     with monkeypatch.context() as patch:
         patch.setattr(core.db, "write_store", forbid_write)
@@ -413,14 +413,13 @@ def test_migration_0009_preserves_history_and_restores_counters(tmp_path, monkey
         phase_23.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[:8])
         # Phase 2.3 does not set rate_scope in its claim UPDATE. Seed the
         # populated historical row through the pre-0009 equivalent statement.
-        from enum import Enum
         from app.storage import repository, statements
-        legacy = Enum("LegacyStatement", {item.name: item.value.replace(",rate_scope=?8", "") for item in statements.Statement})
+        legacy = repository._LEGACY_SQL[statements.Statement.ALLOW_DECISION].replace(",rate_scope=?8", "")
         run = repository.SQLiteRepository.run
 
         def pre_upgrade_run(self, statement, params=()):
             if statement == statements.Statement.ALLOW_DECISION:
-                return run(self, legacy.ALLOW_DECISION, params[:-1])
+                return self._connection.execute(legacy, (self._tenant, *params[:-1]))
             return run(self, statement, params)
 
         phase_23.setattr(repository.SQLiteRepository, "run", pre_upgrade_run)
@@ -442,7 +441,7 @@ def test_migration_0009_preserves_history_and_restores_counters(tmp_path, monkey
             assert projected_rows(connection, columns) == historical
             assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
             assert [r[0] for r in connection.execute("SELECT version FROM schema_migrations WHERE version>='0009' ORDER BY version")] == [
-                "0009", "0010",
+                "0009", "0010", "0011",
             ]
             for statement in (
                 "UPDATE policies SET digest='changed'",
@@ -464,8 +463,8 @@ def test_migration_0009_preserves_history_and_restores_counters(tmp_path, monkey
             expected = journal_identity(backup_database(settings.db_path, snapshot))
     restored = tmp_path / "restored-0009.sqlite3"
     shutil.copy2(snapshot, restored)
-    assert journal_identity(verify_audit_cli(restored)) == expected
-    with TestClient(create_app(replace(settings, db_path=restored))) as client:
+    assert journal_identity(verify_audit_cli(restored, key_dir=core.db.key_provider.directory)) == expected
+    with TestClient(create_app(replace(settings, db_path=restored), key_provider=core.db.key_provider)) as client:
         new_lease = lease(client, admin, agent["agent_id"], "restore-rate").raise_for_status().json()["session_id"]
         blocked(tool(client, auth, new_lease, "after-restore"), "TOOL_RATE_LIMITED")
         assert counter_values(client.app.state.core) == [2]

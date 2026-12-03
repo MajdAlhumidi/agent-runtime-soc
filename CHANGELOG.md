@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Phase 2.6 encryption at rest
+
+- Encrypt every registered SQLite sensitive column with versioned AES-256-GCM envelopes and wrapped tenant keys. Add a pluggable KMS interface, local key custody and a bounded data-key cache.
+- Backfill populated databases in migration `0011` and preserve indexed equality and tenant constraints. Verify the frozen canonical audit chain before and after migration and rotation.
+- Add retryable KEK rewrap and data-key rotation, raw SQLite encryption checks and verified encrypted WAL restore. See the [encryption and recovery runbook](docs/encryption-at-rest.md).
+
 ### Phase 2.5 MCP registry and descriptor pinning
 
 - Require reviewed, tenant-scoped upstream MCP server identities and immutable SHA-256 tool pins. Bind the live descriptor version to MCP decisions and single-use approvals.

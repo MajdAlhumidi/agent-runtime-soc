@@ -153,7 +153,7 @@ def test_local_effect_rolls_back_when_outcome_audit_fails(environment, monkeypat
     assert r.status_code == 503
     with core.db.read() as c:
         assert c.execute("SELECT COUNT(*) FROM mock_tool_runs").fetchone()[0] == 0
-        assert c.execute("SELECT state FROM decisions WHERE request_id='outcome-failure'").fetchone()[0] == "claimed"
+        assert c.execute("SELECT state FROM soc_read_decisions WHERE request_id='outcome-failure'").fetchone()[0] == "claimed"
     retry = call(client, auth, a["session_id"], "outcome-failure").json()
     assert retry["decision"]["replayed"] and retry["outcome"] is None
 

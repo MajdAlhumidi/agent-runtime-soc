@@ -2,6 +2,8 @@ import secrets
 import pytest
 from fastapi.testclient import TestClient
 from app.config import Settings
+from app.crypto import DataKeys
+from app.storage.sqlite import insert_keys
 from app.main import create_app
 
 
@@ -37,3 +39,7 @@ def register(client, admin, *, budget=50000, agent_policy=None, name="Fixture sa
 def action(session_id, request_id, name="catalog_lookup", sku="SKU-100", **arguments):
     return {"session_id": session_id, "request_id": request_id, "kind": "tool", "name": name,
             "target": sku, "arguments": {"sku": sku, **arguments}}
+
+
+def fixture_tenant_key(connection, provider, tenant):
+    insert_keys(connection, DataKeys.generate().wrap(provider, tenant, "local-1"))

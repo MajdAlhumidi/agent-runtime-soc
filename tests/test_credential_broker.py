@@ -110,9 +110,9 @@ def audit_surfaces(client, app, admin, canaries, capsys, caplog):
     assert audit_check["status"] == "verified"
     assert export.text and events.json()
     with app.state.core.db.read() as connection:
-        journal = [row[0] for row in connection.execute("SELECT payload FROM events")]
+        journal = [row[0] for row in connection.execute("SELECT payload FROM soc_read_events")]
         stored_results = [row[0] for row in connection.execute("SELECT safe_result FROM outcomes WHERE safe_result IS NOT NULL")]
-        locators = [row[0] for row in connection.execute("SELECT locator FROM credential_references")]
+        locators = [row[0] for row in connection.execute("SELECT locator FROM soc_read_credential_references")]
     assert journal
     output = capsys.readouterr()
     verify_clean(canaries, events.content, export.content, decisions.content, *timelines,
@@ -193,7 +193,7 @@ def test_broker_failure_blocks_both_upstreams(tmp_path, monkeypatch, capsys, cap
         lease_environment(monkeypatch, "TEST_BROKER_UNAPPROVED_MODEL", canary, "llm.inference", MODEL_URL)
         lease_environment(monkeypatch, "TEST_BROKER_UNAPPROVED_STORE", canary, "catalogue.read", STORE_URL)
         with app.state.core.db.write() as connection:
-            connection.executemany("UPDATE credential_references SET locator=? WHERE scope=?", [
+            connection.executemany("UPDATE credential_references SET locator=soc_seal(tenant_id,'credential_references','locator',?) WHERE scope=?", [
                 ("TEST_BROKER_UNAPPROVED_MODEL", "llm.inference"),
                 ("TEST_BROKER_UNAPPROVED_STORE", "catalogue.read"),
             ])

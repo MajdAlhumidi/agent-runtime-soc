@@ -18,7 +18,9 @@ The CLI opens a read-only SQLite snapshot, prints a JSON report, and exits `0`
 for a verified journal or `1` for verification failure. Its report contains
 integrity metadata without event payloads. It can verify backups with legacy
 hashes before the schema is upgraded. Use the console or administrator API to
-check a running service and apply its write latch on failure.
+check a running service and apply its write latch on failure. For an encrypted
+restore, supply `--key-dir` or `SOC_DATA_KEY_DIR` for the snapshot's wrapping
+keys. See the [encryption and restore guide](encryption-at-rest.md).
 
 ## API
 

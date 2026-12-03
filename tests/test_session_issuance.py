@@ -143,7 +143,7 @@ def test_concurrent_get_or_create_reuses_the_lease_and_persists_a_freeze(environ
     with core.db.read() as c:
         assert c.execute("SELECT COUNT(*) FROM events WHERE event_type='session.created' AND session_id=?",
                          (session_id,)).fetchone()[0] == 1
-        assert c.execute("SELECT conversation_digest FROM sessions WHERE session_id=?", (session_id,)).fetchone()[0] != args["external_conversation_id"]
+        assert c.execute("SELECT conversation_digest FROM soc_read_sessions WHERE session_id=?", (session_id,)).fetchone()[0] != args["external_conversation_id"]
     assert args["external_conversation_id"] not in client.get("/admin/events", headers=admin).text
 
 
@@ -253,7 +253,7 @@ def test_stable_request_ids_charge_and_dispatch_once_even_across_conversation_ro
     assert trace["confirmed_mock_executions"] == 1
     assert len([e for e in trace["events"] if e["event_type"] == "approval.consumed"]) == 1
     with core.db.read() as c:
-        rows = c.execute("SELECT request_id,cost_units FROM decisions WHERE session_id=?", (session_id,)).fetchall()
+        rows = c.execute("SELECT request_id,cost_units FROM soc_read_decisions WHERE session_id=?", (session_id,)).fetchall()
         assert {row["request_id"] for row in rows} == {llm_id, tool_id} and len(rows) == 2
         assert c.execute("SELECT budget_used FROM sessions WHERE session_id=?", (session_id,)).fetchone()[0] == sum(
             row["cost_units"] for row in rows
@@ -311,7 +311,7 @@ def test_commit_failure_denies_allow_and_preserves_a_session_during_rotation(env
     class FailingCommit(sqlite3.Connection):
         def commit(self):
             if self.execute(
-                "SELECT 1 FROM decisions WHERE request_id=? UNION ALL SELECT 1 FROM sessions WHERE budget_limit=777",
+                "SELECT 1 FROM soc_read_decisions WHERE request_id=? UNION ALL SELECT 1 FROM sessions WHERE budget_limit=777",
                 (request_id,),
             ).fetchone():
                 raise sqlite3.OperationalError("Synthetic commit failure")
@@ -330,6 +330,6 @@ def test_commit_failure_denies_allow_and_preserves_a_session_during_rotation(env
     state = client.get(f"/v1/context/{session_id}", headers=auth).json()
     assert state["status"] == "active" and state["budget_used"] == 0
     with core.db.read() as c:
-        assert c.execute("SELECT 1 FROM decisions WHERE request_id=?", (request_id,)).fetchone() is None
+        assert c.execute("SELECT 1 FROM soc_read_decisions WHERE request_id=?", (request_id,)).fetchone() is None
         assert c.execute("SELECT 1 FROM sessions WHERE budget_limit=777").fetchone() is None
     assert client.get("/admin/audit/verify", headers=admin).json()["status"] == "verified"

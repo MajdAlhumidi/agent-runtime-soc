@@ -76,11 +76,11 @@ class MockMCP:
 
 
 @contextmanager
-def mcp_fixture(tmp_path, *, mock=None, settings=None):
+def mcp_fixture(tmp_path, *, mock=None, settings=None, key_provider=None):
     mock = mock or MockMCP()
     settings = settings or Settings(tmp_path / "mcp.sqlite3", secrets.token_urlsafe(32),
                                     mcp_endpoints={"catalog": ENDPOINT, "unapproved": ENDPOINT})
-    app = create_app(settings, mcp_transport=httpx.MockTransport(mock.handle))
+    app = create_app(settings, mcp_transport=httpx.MockTransport(mock.handle), key_provider=key_provider)
     with closing(TestClient(app)) as client:
         try:
             yield client, {"Authorization": f"Bearer {settings.admin_key}"}, mock, app.state.core
@@ -334,7 +334,7 @@ def test_failed_claim_commit_does_not_dispatch_mcp(registry_fixture, monkeypatch
 
     class FailCommit(sqlite3.Connection):
         def commit(self):
-            if self.execute("SELECT 1 FROM decisions WHERE request_id='mcp-commit-fault'").fetchone():
+            if self.execute("SELECT 1 FROM soc_read_decisions WHERE request_id='mcp-commit-fault'").fetchone():
                 raise sqlite3.OperationalError("fixture commit failure")
             return super().commit()
 
@@ -443,7 +443,7 @@ def test_populated_0010_upgrade_and_quarantine_survive_wal_restore(tmp_path, mon
         assert journal_identity(verify_audit_cli(settings.db_path)) == before
         with core.db.read() as c:
             assert projected_rows(c, columns) == historical
-            assert c.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0010"
+            assert c.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0011"
             assert c.execute("PRAGMA foreign_key_check").fetchall() == []
             assert "descriptor" in SENSITIVE_COLUMNS["mcp_tool_versions"] and "author_subject" in SENSITIVE_COLUMNS["mcp_pin_changes"]
         install(client, admin, mock)
@@ -458,13 +458,13 @@ def test_populated_0010_upgrade_and_quarantine_survive_wal_restore(tmp_path, mon
             snapshot = tmp_path / "online-0010.sqlite3"
             after = journal_identity(backup_database(settings.db_path, snapshot))
         with core.db.read() as c:
-            for sql in ("UPDATE mcp_tool_versions SET descriptor='changed'", "DELETE FROM mcp_servers",
+            for sql in ("UPDATE mcp_tool_versions SET descriptor=soc_seal(tenant_id,'mcp_tool_versions','descriptor','changed')", "DELETE FROM mcp_servers",
                         "INSERT OR REPLACE INTO mcp_tool_versions SELECT * FROM mcp_tool_versions"):
                 with pytest.raises(sqlite3.IntegrityError, match="MCP_RECORD_IMMUTABLE"):
                     c.execute(sql)
     shutil.copy2(snapshot, restored := tmp_path / "restored-0010.sqlite3")
-    assert journal_identity(verify_audit_cli(restored)) == after
-    with mcp_fixture(tmp_path, settings=replace(settings, db_path=restored)) as (client, admin, mock, _):
+    assert journal_identity(verify_audit_cli(restored, key_dir=core.db.key_provider.directory)) == after
+    with mcp_fixture(tmp_path, settings=replace(settings, db_path=restored), key_provider=core.db.key_provider) as (client, admin, mock, _):
         assert registry(client, admin)["pins"][0]["status"] == "quarantined"
         assert invoke(client, auth, agent["session_id"], "restored-denial")["decision"]["reason_code"] == "MCP_TOOL_QUARANTINED"
         assert mock.methods == []

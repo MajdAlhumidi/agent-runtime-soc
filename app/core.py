@@ -6,6 +6,7 @@ from .actions import (FIXTURE_MODEL, STORE_CATALOG_LOOKUP, TOOL_MODELS, action_c
                       is_mcp_tool, mcp_route, normalize_action, review_details, tool_definition, tool_destination)
 from .config import Settings
 from .credential_broker import CredentialBroker, CredentialReference
+from .key_provider import KeyProvider
 from .db import Database
 from .dlp import action_for
 from .dlp_policy import DLPPolicy, policy_from_session
@@ -49,9 +50,10 @@ def session_status(row, captured):
 
 
 class SecurityCore:
-    def __init__(self, settings: Settings, *, broker: CredentialBroker | None = None):
+    def __init__(self, settings: Settings, *, broker: CredentialBroker | None = None,
+                 key_provider: KeyProvider | None = None):
         self.settings = settings
-        self.db = Database(settings.db_path)
+        self.db = Database(settings.db_path, key_provider=key_provider, initial_key_id=settings.data_key_id)
         self.events = EventCollector(known_secrets=(settings.admin_key, settings.upstream_key))
         self.broker = broker if broker is not None else CredentialBroker(legacy_key=settings.upstream_key)
         self._credential_references = settings.credential_references()

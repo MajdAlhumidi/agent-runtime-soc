@@ -91,7 +91,8 @@ def test_legacy_memory_output_is_guarded(environment):
     _,fixture,_=issue_key()
     with core.db.write() as c:
         c.execute("""INSERT INTO memory_entries(agent_id,session_id,namespace,item_key,value,classification,provenance_id,updated_at)
-                  VALUES(?,?,?,?,?,?,?,?)""",(a["agent_id"],a["session_id"],"demo_memory",
+                  VALUES(?,?,soc_seal('default','memory_entries','namespace',?),
+                    soc_seal('default','memory_entries','item_key',?),soc_seal('default','memory_entries','value',?),?,?,?)""",(a["agent_id"],a["session_id"],"demo_memory",
             "legacy-demo",fixture,"synthetic",new_id(),now()))
     result=client.post("/v1/memory/read",headers=auth,json={"session_id":a["session_id"],"request_id":"legacy-read","key":"legacy-demo"}).json()
     assert result["outcome"]["dlp_signal"]=="BLOCKED" and result["outcome"]["release_status"]=="withheld"
@@ -108,10 +109,10 @@ def test_local_chain_and_verified_online_backup(environment,tmp_path):
     target=tmp_path/"verified-backup.sqlite3"
     copied=backup_database(core.db.path,target)
     assert copied["verified"] and copied["head_digest"]==check["head_digest"]
-    assert verify_database(target)["verified"]
+    assert verify_database(target, key_provider=core.db.key_provider)["verified"]
     with pytest.raises(FileExistsError):
         backup_database(core.db.path,target)
-    assert verify_database(target)["verified"]
+    assert verify_database(target, key_provider=core.db.key_provider)["verified"]
     with pytest.raises(ValueError):
         backup_database(core.db.path,core.db.path)
 
@@ -122,7 +123,7 @@ def test_chain_detects_inconsistent_fixture_and_denies_new_record(environment):
     # Controlled accidental-damage fixture: no deployed or external target.
     with core.db.write() as c:
         latest=c.execute("SELECT MAX(seq) FROM events").fetchone()[0]
-        c.execute("UPDATE events SET payload=? WHERE seq=?",(canonical_json({"fixture":"inconsistent journal record"}),latest))
+        c.execute("UPDATE events SET payload=soc_seal(tenant_id,'events','payload',?) WHERE seq=?",(canonical_json({"fixture":"inconsistent journal record"}),latest))
     denied=client.post("/v1/decisions",headers=auth,json=action(a["session_id"],"journal-unavailable"))
     assert denied.status_code==503
     check=client.get("/admin/audit/verify",headers=admin).json()
@@ -139,9 +140,9 @@ def test_full_verification_latches_older_integrity_failure(environment):
     a,auth=register(client,admin,budget=5)
     # A prior fixture record is inconsistent while the newest checkpoint remains intact.
     with core.db.write() as c:
-        first=c.execute("SELECT seq,payload FROM events ORDER BY seq LIMIT 1").fetchone()
+        first=c.execute("SELECT seq,payload FROM soc_read_events ORDER BY seq LIMIT 1").fetchone()
         changed=json.loads(first["payload"]);changed["details"]={"fixture":"changed metadata"}
-        c.execute("UPDATE events SET payload=? WHERE seq=?",(canonical_json(changed),first["seq"]))
+        c.execute("UPDATE events SET payload=soc_seal(tenant_id,'events','payload',?) WHERE seq=?",(canonical_json(changed),first["seq"]))
     check=client.get("/admin/audit/verify",headers=admin).json()
     assert check["status"]=="failed" and check["writes_blocked"]
     assert client.get("/admin/posture",headers=admin).json()["journal"]["status"]=="needs_attention"
@@ -187,7 +188,7 @@ def test_existing_v1_records_are_baselined_without_rewrite(tmp_path):
         c.execute("INSERT INTO events(event_id,occurred_at,event_type,payload) VALUES(?,?,?,?)",("v1-synthetic-event",1.0,"agent.registered",payload))
     db=Database(path);db.initialize()
     with db.write() as c:
-        assert c.execute("SELECT payload FROM events WHERE seq=1").fetchone()[0]==payload
+        assert c.execute("SELECT payload FROM soc_read_events WHERE seq=1").fetchone()[0]==payload
         EventCollector.append(c,event_type="session.created",source="registry",actor_type="operator",actor_id="bootstrap")
         verified=verify_journal(c)
         assert verified["status"]=="verified" and verified["baseline_seq"]==1 and verified["checked_events"]==2

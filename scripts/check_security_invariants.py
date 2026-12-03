@@ -2,6 +2,8 @@
 import ast
 from pathlib import Path
 import re
+import subprocess
+import sys
 
 
 CHECKS = (
@@ -498,6 +500,27 @@ def check_mcp_boundaries(modules):
     print("MCP tools require bounded live proof, durable pinned claims, quarantine and independently reviewed activation")
 
 
+def check_encryption_at_rest(root, modules):
+    registrations = migration_registrations(modules)
+    migration = registrations[10].elts if len(registrations) >= 11 else ()
+    if not migration or (ast.literal_eval(migration[0]), ast.unparse(migration[2])) != ("0011", "v0011.apply"):
+        raise ValueError("Encryption must run in migration 0011 after the MCP registry")
+    apply_path = "app/storage/migrations/v0011.py"
+    for call in ("encrypt_existing_fields", "register_ciphertext_guards", "register_live_views"):
+        check_call(modules, apply_path, "apply", call, None)
+    storage = "app/storage/sqlite.py"
+    check_call(modules, storage, "cleanup_backfill", "connection.execute", "PRAGMA wal_checkpoint(TRUNCATE)")
+    check_call(modules, storage, "rotate_keys", "rewrite_fields", None)
+    check_call(modules, "app/crypto.py", "seal", "os.urandom", None)
+    check_call(modules, "app/crypto.py", "open", "self._cipher.decrypt", None)
+    probe = subprocess.run([sys.executable, "-m", "pytest", "-q",
+                            "tests/test_encryption_at_rest.py::test_all_registered_fields_are_ciphertext"],
+                           cwd=root, timeout=90, check=False)
+    if probe.returncode != 0:
+        raise ValueError("Raw SQLite encryption coverage failed for the sensitive column registry")
+    print("Every registered sensitive column stores a versioned envelope on live writes and legacy backfill")
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     modules = {path.relative_to(root).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
@@ -524,7 +547,8 @@ def main() -> int:
         check_sequence_boundaries(modules)
         check_parameter_policy_boundaries(modules)
         check_mcp_boundaries(modules)
-    except ValueError as exc:
+        check_encryption_at_rest(root, modules)
+    except (ValueError, subprocess.TimeoutExpired) as exc:
         print(exc)
         return 1
     return 0

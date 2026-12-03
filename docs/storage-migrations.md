@@ -69,8 +69,8 @@ For migration `0008`, see [sequence history upgrade and recovery](sequence-polic
 For migration `0009`, see [immutable policy versions and counter recovery](parameter-policy.md#upgrade-and-recovery).
 
 For migration `0010`, see [MCP registry recovery and journal verification](mcp-registry.md#migration-backup-and-performance).
-It populates a covering index from retained gateway events and preserves the
-original audit bytes.
+
+For migration `0011`, follow the [encrypted backfill and key recovery runbook](encryption-at-rest.md#upgrade-and-rollback).
 
 For a V1 database without an audit checkpoint, keep a protected copy with
 SQLite's online backup API. Before relying on a journal-verified backup,

@@ -229,7 +229,7 @@ def test_shadow_audit_commit_fault_denies_and_rolls_back_before_dispatch(environ
         def commit(self):
             shadow = self.execute(
                 """SELECT 1 FROM events e
-                   JOIN decisions d ON e.tenant_id=d.tenant_id AND e.decision_id=d.decision_id
+                   JOIN soc_read_decisions d ON e.tenant_id=d.tenant_id AND e.decision_id=d.decision_id
                    WHERE e.event_type='policy.shadow_evaluated' AND d.request_id=?""",
                 (request_id,),
             ).fetchone()
@@ -251,7 +251,7 @@ def test_shadow_audit_commit_fault_denies_and_rolls_back_before_dispatch(environ
     assert budget_used(client, auth, session) == 0
     assert shadow_events(client, admin) == []
     with core.db.read() as connection:
-        assert connection.execute("SELECT 1 FROM decisions WHERE request_id=?", (request_id,)).fetchone() is None
+        assert connection.execute("SELECT 1 FROM soc_read_decisions WHERE request_id=?", (request_id,)).fetchone() is None
     confirmed = call(client, auth, session, request_id).raise_for_status().json()
     assert confirmed["outcome"]["status"] == "SUCCEEDED"
     assert executions == [confirmed["decision"]["decision_id"]]
@@ -363,7 +363,7 @@ def test_corrupt_candidate_yields_unavailable_evidence_and_keeps_effective_polic
     with core.db.write() as connection:
         connection.execute("DROP TRIGGER policy_change_candidate_immutable")  # Simulate out-of-band corruption.
         connection.execute(
-            "UPDATE policy_changes SET candidate_manifest=?,candidate_digest=? WHERE change_id=?",
+            "UPDATE policy_changes SET candidate_manifest=soc_seal(tenant_id,'policy_changes','candidate_manifest',?),candidate_digest=? WHERE change_id=?",
             (canonical_json(altered), altered_digest, candidate["change_id"]),
         )
 
@@ -427,9 +427,9 @@ def test_selected_shadow_and_evidence_survive_verified_wal_restore(environment, 
 
     restored_path = tmp_path / "shadow-restored.sqlite3"
     shutil.copy2(snapshot, restored_path)
-    restored = verify_database(restored_path)
+    restored = verify_database(restored_path, key_provider=core.db.key_provider)
     assert restored["verified"]
-    restore_app = create_app(replace(core.settings, db_path=restored_path))
+    restore_app = create_app(replace(core.settings, db_path=restored_path), key_provider=core.db.key_provider)
     with TestClient(restore_app) as recovered:
         current = recovered.get("/admin/audit/verify", headers=admin).raise_for_status().json()
         assert current["status"] == "verified"

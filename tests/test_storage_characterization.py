@@ -117,7 +117,7 @@ def test_commit_fault_denies_before_dispatch_rolls_back_and_alerts(environment, 
 
     class FailingCommit(sqlite3.Connection):
         def commit(self):
-            if self.execute("SELECT 1 FROM decisions WHERE request_id=?", (request_id,)).fetchone():
+            if self.execute("SELECT 1 FROM soc_read_decisions WHERE request_id=?", (request_id,)).fetchone():
                 raise sqlite3.OperationalError("Synthetic authorization commit failure")
             return super().commit()
 
@@ -135,7 +135,7 @@ def test_commit_fault_denies_before_dispatch_rolls_back_and_alerts(environment, 
                for row in alerts)
     assert client.get(f"/v1/context/{session}", headers=auth).json()["budget_used"] == 0
     with core.db.read() as connection:
-        assert connection.execute("SELECT 1 FROM decisions WHERE request_id=?", (request_id,)).fetchone() is None
+        assert connection.execute("SELECT 1 FROM soc_read_decisions WHERE request_id=?", (request_id,)).fetchone() is None
         assert connection.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0] == 0
     assert chat(client, auth, session, request_id).status_code == 200
     assert len(executions) == 1
@@ -185,7 +185,7 @@ def test_rotation_during_an_inflight_completion_keeps_original_claim(environment
     assert client.get(f"/v1/context/{renewed}", headers=auth).json()["budget_used"] == 0
     with core.db.read() as connection:
         payload, = connection.execute(
-            "SELECT payload FROM outcomes WHERE request_id=?", (request_id,)
+            "SELECT payload FROM soc_read_outcomes WHERE request_id=?", (request_id,)
         ).fetchone()
         assert json.loads(payload)["release_status"] == "withheld"
     assert client.get("/admin/audit/verify", headers=admin).json()["status"] == "verified"

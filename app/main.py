@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse, FileResponse, StreamingResponse, Res
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .config import Settings
+from .key_provider import KeyProvider
 from .credential_broker import CredentialBroker
 from .core import Principal, SecurityCore, SocError, session_status
 from .db import StoreUnavailable
@@ -139,7 +140,8 @@ class RequestBounds:
         await self.app(scope, bounded_receive, send)
 
 
-def create_app(settings: Settings | None = None, *, broker: CredentialBroker | None = None, mcp_transport=None):
+def create_app(settings: Settings | None = None, *, broker: CredentialBroker | None = None, mcp_transport=None,
+               key_provider: KeyProvider | None = None):
     settings = settings or Settings.from_env()
     @asynccontextmanager
     async def lifespan(app):
@@ -162,7 +164,7 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
             await task
             app.state.tool_gateway.close()
     app = FastAPI(title="Agent Runtime SOC", version="0.2.0", lifespan=lifespan)
-    app.state.core = SecurityCore(settings, broker=broker)
+    app.state.core = SecurityCore(settings, broker=broker, key_provider=key_provider)
     app.state.settings = settings
     app.state.tool_gateway = ToolGateway(app.state.core, mcp_transport=mcp_transport)
     app.state.llm_gateway = LLMGateway(app.state.core)

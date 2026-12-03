@@ -1,7 +1,7 @@
-"""Stored values to review for field-level encryption and key rotation.
+"""Protected fields in SQLite and its online backups.
 
-Index lookups and legacy journal verification depend on some of these values.
-The registry inventories them without changing how they are written or hashed.
+Migration 0011 and key maintenance use this registry to encrypt every non-null
+value. The repository exposes the original logical value for audit hashing.
 """
 
 SENSITIVE_COLUMNS = {

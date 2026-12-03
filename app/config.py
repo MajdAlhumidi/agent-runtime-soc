@@ -11,6 +11,7 @@ from .actions import MCP_SERVER_ID_PATTERN
 from .credential_broker import CredentialReference, parse_reference
 from .policy_validation import URLPolicy
 from .security import fingerprint
+from .key_provider import INITIAL_LOCAL_KEY, validate_key_id
 
 
 def _https_endpoint(value, *, completion=False):
@@ -67,12 +68,14 @@ class Settings:
     policy_operator_subjects: Mapping[str, str] = field(default_factory=dict, repr=False)
     mcp_endpoints: Mapping[str, str] = field(default_factory=dict, repr=False)
     mcp_endpoint_digests: Mapping[str, str] = field(init=False, repr=False)
+    data_key_id: str = INITIAL_LOCAL_KEY
 
     @property
     def production(self):
         return self.deployment_mode == "production"
 
     def __post_init__(self):
+        validate_key_id(self.data_key_id)
         if len(self.admin_key) < 32:
             raise ValueError("Configure SOC_ADMIN_KEY with at least 32 characters")
         if not 1 <= self.approval_ttl <= 900:
@@ -157,4 +160,5 @@ class Settings:
             deployment_mode=os.getenv("SOC_DEPLOYMENT_MODE", "production"),
             policy_operator_subjects=subjects,
             mcp_endpoints=mcp_endpoints,
+            data_key_id=os.getenv("SOC_DATA_KEY_ID", INITIAL_LOCAL_KEY),
         )

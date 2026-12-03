@@ -201,12 +201,17 @@ jobs:
 
           from app.config import Settings
           from app.main import create_app
+          from app.key_provider import LocalKeyProvider
 
           source = Path(os.environ["SOC_DB_PATH"]).resolve(strict=True)
-          backup_cli = [sys.executable, "scripts/backup_sqlite.py"]
+          key_dir = LocalKeyProvider.for_database(source).directory
+          key_args = ["--key-dir", str(key_dir)]
+          backup_cli = [sys.executable, "scripts/backup_sqlite.py", *key_args]
+          rotation_cli = [sys.executable, "scripts/rotate_data_keys.py", "--db", str(source), *key_args]
           with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as connection:
               assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal", "Source must be in WAL mode"
-              assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0010"
+              assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0011"
+              assert connection.execute("SELECT DISTINCT typeof(payload) FROM events").fetchall() == [("blob",)]
 
           def verify(path):
               report = subprocess.check_output(backup_cli + ["--db", str(path), "--verify-only"], text=True)
@@ -216,15 +221,22 @@ jobs:
               directory = Path(temporary_path)
               snapshot = directory / "snapshot.sqlite3"
               restored = directory / "restored.sqlite3"
+              prior = verify(source)
+              pre_rotation = directory / "pre-rotation.sqlite3"
+              subprocess.run(backup_cli + ["--db", str(source), "--output", str(pre_rotation), "--require-journal"], check=True)
+              subprocess.run(rotation_cli + ["reencrypt", "--to-key", "ci-rotated", "--operation-id",
+                                            "ci-encrypted-restore", "--create-key"], check=True)
+              assert verify(pre_rotation)["head_digest"] == prior["head_digest"]
               subprocess.run(backup_cli + ["--db", str(source), "--output", str(snapshot), "--require-journal"], check=True)
               if os.name == "posix":
                   assert stat.S_IMODE(snapshot.stat().st_mode) == 0o600, "Backup permissions must be 0600"
               expected = verify(snapshot)
+              assert expected["head_digest"] == prior["head_digest"]
               assert expected["checked_events"] > 0, "Expected demo audit records in the backup"
 
               shutil.copy2(snapshot, restored)
               actual = json.loads(subprocess.check_output(
-                  [sys.executable, "scripts/verify_audit.py", "--db", str(restored)], text=True,
+                  [sys.executable, "scripts/verify_audit.py", "--db", str(restored), *key_args], text=True,
               ))
               for field in ("head_digest", "last_seq", "checked_events"):
                   assert actual[field] == expected[field], f"Restored journal differs in {field}"
@@ -233,7 +245,7 @@ jobs:
 
               settings = Settings(db_path=restored, admin_key=secrets.token_urlsafe(32))
               admin = {"Authorization": f"Bearer {settings.admin_key}"}
-              with TestClient(create_app(settings)) as client:
+              with TestClient(create_app(settings, key_provider=LocalKeyProvider(key_dir))) as client:
                   assert client.get("/health").raise_for_status().json()["status"] == "ready"
                   catalogue = client.get("/admin/demo/catalogue", headers=admin).raise_for_status().json()
                   items_by_sku = {item["sku"]: item for item in catalogue["items"]}

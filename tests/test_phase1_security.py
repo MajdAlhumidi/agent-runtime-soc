@@ -18,7 +18,7 @@ def test_three_decisions_and_server_context(environment):
     assert context["agent_id"] == agent["agent_id"] and context["budget_used"] == 1
     with core.db.read() as c:
         assert c.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-        assert c.execute("SELECT secret_digest FROM credentials").fetchone()[0] != agent["agent_token"]
+        assert c.execute("SELECT secret_digest FROM soc_read_credentials").fetchone()[0] != agent["agent_token"]
 
 
 def test_idempotent_reservation_and_approval_pending(environment):

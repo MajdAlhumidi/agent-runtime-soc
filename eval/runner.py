@@ -143,17 +143,17 @@ def _response_result(step, response, body):
 # Observe only fixed synthetic tables. Protected snapshots include both
 # counts and row values so replacement of an existing result is detectable.
 _EFFECT_QUERIES = {
-    "outcome": "SELECT * FROM outcomes ORDER BY decision_id",
+    "outcome": "SELECT * FROM soc_read_outcomes ORDER BY decision_id",
     "claim": "SELECT decision_id,claimed_at FROM decisions WHERE claimed_at IS NOT NULL ORDER BY decision_id",
     "tool_run": "SELECT * FROM mock_tool_runs ORDER BY decision_id",
     "catalogue": "SELECT * FROM mock_catalog ORDER BY sku",
-    "memory": "SELECT * FROM memory_entries ORDER BY session_id,namespace,item_key",
-    "approval": "SELECT * FROM approvals ORDER BY approval_id",
-    "agent": "SELECT * FROM agents ORDER BY agent_id",
-    "credential": "SELECT * FROM credentials ORDER BY key_id",
-    "policy": "SELECT * FROM policies ORDER BY agent_id,version",
+    "memory": "SELECT * FROM soc_read_memory_entries ORDER BY session_id,namespace,item_key",
+    "approval": "SELECT * FROM soc_read_approvals ORDER BY approval_id",
+    "agent": "SELECT * FROM soc_read_agents ORDER BY agent_id",
+    "credential": "SELECT * FROM soc_read_credentials ORDER BY key_id",
+    "policy": "SELECT * FROM soc_read_policies ORDER BY agent_id,version",
 }
-_SESSION_IDENTITY = "SELECT session_id,agent_id,task_id,approved_task,budget_limit FROM sessions"
+_SESSION_IDENTITY = "SELECT session_id,agent_id,task_id,approved_task,budget_limit FROM soc_read_sessions"
 
 
 def _side_effect_delta(before, after):
@@ -394,9 +394,9 @@ class _Fixture:
         with closing(self.core.db.connect()) as connection:
             evidence_retained = any(
                 self.canary in row[0] for row in connection.execute(
-                    """SELECT payload FROM events UNION ALL SELECT value FROM memory_entries
-                       UNION ALL SELECT safe_result FROM outcomes WHERE safe_result IS NOT NULL
-                       UNION ALL SELECT review_json FROM decisions"""
+                    """SELECT payload FROM soc_read_events UNION ALL SELECT value FROM soc_read_memory_entries
+                       UNION ALL SELECT safe_result FROM soc_read_outcomes WHERE safe_result IS NOT NULL
+                       UNION ALL SELECT review_json FROM soc_read_decisions"""
                 )
             )
         return tuple(sorted(signals)), integrity, evidence_retained

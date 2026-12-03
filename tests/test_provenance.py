@@ -147,7 +147,7 @@ def test_sdk_observations_are_advisory_and_ingest_derives_labels(environment, mo
     assert event["details"]["content_trust"] == "agent_reported_untrusted"
     with core.db.read() as connection:
         records = connection.execute("""SELECT p.source,p.observed_mask,p.active_mask,e.payload FROM provenance_records p
-            JOIN events e USING(tenant_id,event_id) WHERE p.session_id=? ORDER BY e.seq""", (sid,)).fetchall()
+            JOIN soc_read_events e USING(tenant_id,event_id) WHERE p.session_id=? ORDER BY e.seq""", (sid,)).fetchall()
         assert [(row[0], row[1], row[2]) for row in records] == [("sdk_input", 3, 3), ("sdk_input", 1, 3)]
         assert json.loads(records[0]["payload"])["details"]["reported_origin"] == "web"
         assert PRIVATE_FIXTURE not in "\n".join(connection.iterdump())
@@ -413,7 +413,7 @@ def test_populated_0007_upgrade_and_wal_restore_preserve_audit_and_conversation(
 
     restored = tmp_path / "restored.sqlite3"
     shutil.copy2(snapshot, restored)
-    report = verify_audit_cli(restored)
+    report = verify_audit_cli(restored, key_dir=client.app.state.core.db.key_provider.directory)
     assert report["canonical_versions"] == [0, 1] and journal_identity(report) == after
     with Database(restored).read() as connection:
         record = connection.execute("SELECT provenance_id,active_mask FROM provenance_records").fetchone()
