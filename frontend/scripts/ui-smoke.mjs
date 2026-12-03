@@ -233,6 +233,8 @@ try {
   assert.ok(analystKey.startsWith('opk_'));
   await page.getByTestId('issued-credential').getByRole('button',{name:'Dismiss'}).click();
   await page.getByText('browser-analyst',{exact:true}).waitFor();
+  // The first submission clears its label after the console refresh completes.
+  await page.waitForFunction(()=>document.querySelector('input[aria-label="Operator label"]')?.value==='');
   await page.getByLabel('Operator label').fill('browser-session-issuer');
   await page.getByLabel('Operator role').selectOption('session_issuer');
   assert.equal(await page.getByTestId('issue-operator').isDisabled(), true);
