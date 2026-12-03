@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
-from .actions import FIXTURE_MODEL, STORE_CATALOG_LOOKUP
+from .actions import FIXTURE_MODEL, STORE_CATALOG_LOOKUP, is_mcp_tool
 from .errors import SocError
 from .schemas import ActionRequest, PolicyRule, TaintLabel, TrustLabel
 from .security import new_id
@@ -114,7 +114,8 @@ def store_evidence(c, session, record: Evidence, event_id: str):
 
 
 def external_egress(kind: str, name: str, target: str) -> bool:
-    return (kind == "llm" and target != FIXTURE_MODEL) or (kind == "tool" and name == STORE_CATALOG_LOOKUP)
+    return ((kind == "llm" and target != FIXTURE_MODEL)
+            or (kind == "tool" and (name == STORE_CATALOG_LOOKUP or is_mcp_tool(name))))
 
 
 def taint_relevance(rule: PolicyRule, *, outbound: bool) -> int:

@@ -128,7 +128,8 @@ class RegexPolicy(BoundedConfig):
                 and not any(pattern.isinstance_python(value) for pattern in self._deny))
 
 
-def _compile_schema(schema: dict[str, JsonValue]) -> Draft202012Validator:
+def compile_argument_schema(schema: dict[str, JsonValue], *, annotations=False) -> Draft202012Validator:
+    keywords = _SCHEMA_KEYS | {"title", "description", "default", "examples"} if annotations else _SCHEMA_KEYS
     if schema.get("type") != "object" or len(canonical_json(schema).encode("utf-8")) > 8192:
         raise ValueError("Expected a bounded JSON Schema for an object")
     nodes = [(schema, 0)]
@@ -136,7 +137,7 @@ def _compile_schema(schema: dict[str, JsonValue]) -> Draft202012Validator:
     while nodes:
         node, depth = nodes.pop()
         checked += 1
-        if (depth > 4 or checked > 48 or not isinstance(node, dict) or node.keys() - _SCHEMA_KEYS
+        if (depth > 4 or checked > 48 or not isinstance(node, dict) or node.keys() - keywords
                 or ("$schema" in node and (depth != 0 or node["$schema"] != _SCHEMA_URI))):
             raise ValueError("Unsupported JSON Schema keyword or shape")
         properties = node.get("properties", {})
@@ -172,7 +173,7 @@ class ParameterPolicy(BoundedConfig):
     @model_validator(mode="after")
     def compile_schema(self):
         if self.argument_schema is not None:
-            self._schema = _compile_schema(self.argument_schema)
+            self._schema = compile_argument_schema(self.argument_schema)
         if not (self._schema or self.urls or self.regex or self.destination or self.rate_limit):
             raise ValueError("Specify at least one parameter constraint")
         return self

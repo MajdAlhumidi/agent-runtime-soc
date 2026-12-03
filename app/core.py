@@ -3,7 +3,7 @@ import json
 from dataclasses import dataclass
 from pydantic import ValidationError
 from .actions import (FIXTURE_MODEL, STORE_CATALOG_LOOKUP, TOOL_MODELS, action_cost, match_policy_rule,
-                      normalize_action, review_details, tool_definition)
+                      is_mcp_tool, mcp_route, normalize_action, review_details, tool_definition, tool_destination)
 from .config import Settings
 from .credential_broker import CredentialBroker, CredentialReference
 from .db import Database
@@ -13,6 +13,7 @@ from .errors import SocError
 from .events import EventCollector
 from .guardrails import inspect_dlp, inspect_for_core
 from .identity import authenticate_operator, require_capability, require_session_scope, credential_status
+from .mcp_registry import configured_endpoint, pin_for_tool, quarantine_tool
 from .response import apply_budget_containment
 from .governance import inspect_manifest, shadowed_digest, verified_manifest
 from .shadow import record_evaluation
@@ -288,25 +289,30 @@ class SecurityCore:
         manifest = SecurityCore._manifest(session)
         return match_policy_rule(manifest, session["approved_task"], kind=action.kind, name=action.name, target=action.target)
 
-    def _unbound_denial(self, c, action, reason, principal=None, session=None):
+    def _unbound_denial(self, c, action, reason, principal=None, session=None, *, mcp_pin=None):
         fields = {"agent_id": principal.agent_id, "actor_id": principal.key_id} if principal else {}
         if session is not None:
             fields.update(session_id=session["session_id"], task_id=session["task_id"], policy_version=session["policy_version"])
+        stamp = mcp_pin.stamp() if mcp_pin is not None else None
+        if action.kind == "tool" and is_mcp_tool(action.name):
+            fields["details"] = {"kind": "tool", "action": action.name, "mcp": stamp}
         self.events.append(c, event_type="policy.decision", source="security_core",
                            actor_type="agent" if principal else "unauthenticated", request_id=action.request_id,
                            decision="DENY", reason_code=reason, **fields)
         return Authorization(PolicyDecision(request_id=action.request_id, decision="DENY", state="denied", reason_code=reason,
-                                            policy_version=session["policy_version"] if session is not None else None))
+                                            policy_version=session["policy_version"] if session is not None else None,
+                                            mcp=stamp))
 
-    def _response(self, c, row, *, replayed=False, reason=None):
+    def _response(self, c, row, *, replayed=False, reason=None, mcp_pin=None):
         session = c.run(Statement.SESSION_BUDGET, (row["session_id"],)).fetchone()
         return PolicyDecision(decision_id=row["decision_id"], request_id=row["request_id"], decision=row["decision"],
             reason_code=reason or row["reason_code"], state=row["state"], policy_version=row["policy_version"],
             action_fingerprint=row["fingerprint"], approval_id=row["approval_id"], cost_units=row["cost_units"],
-            budget_remaining=session["budget_limit"] - session["budget_used"], replayed=replayed)
+            budget_remaining=session["budget_limit"] - session["budget_used"], replayed=replayed,
+            mcp=mcp_pin.stamp() if mcp_pin is not None else None)
 
     def _decision_event(self, c, row, principal, session, *, shadow_action=None, history=None, intake=None,
-                        prior_rate=None):
+                        prior_rate=None, mcp_pin=None):
         if shadow_action is not None:
             # A candidate-only rule can load history here. It sees the same
             # pre-decision steps as the effective rule even for this first claim.
@@ -317,13 +323,14 @@ class SecurityCore:
             sequence_session=session, sequence_steps=self.events.decision_steps(row),
             details={"kind": row["kind"], "action": row["name"], "target": row["target"], "state": row["state"],
                      "approval_id": row["approval_id"], "cost_units": row["cost_units"],
+                     **({"mcp": mcp_pin.stamp()} if mcp_pin is not None else {}),
                      **self.events.provenance_details(row["taint_mask"], intake)})
         if intake is not None:
             store_evidence(c, session, intake, event_id)
         return event_id
 
     def _create_decision(self, c, principal, session, action, digest, *, decision, reason, state,
-                         permitted=False, intake=None, relevance=ALL_TAINT, sequence_binding=None):
+                         permitted=False, intake=None, relevance=ALL_TAINT, sequence_binding=None, mcp_pin=None):
         decision_id = new_id()
         taint = session_mask(session)
         c.run(Statement.INSERT_DECISION,
@@ -331,6 +338,8 @@ class SecurityCore:
              session["policy_version"], action.kind, action.name, action.target if permitted else "unapproved",
              canonical_json(review_details(action) if permitted else {}), decision, reason, state, now(), now(),
              session["dlp_version"], intake.context_mask(taint) if intake is not None else taint, relevance, sequence_binding))
+        if mcp_pin is not None:
+            c.run(Statement.MCP_BIND_DECISION, (decision_id, mcp_pin.alias, mcp_pin.version, mcp_pin.digest))
         return c.run(Statement.DECISION_BY_ID, (decision_id,)).fetchone()
 
     def record_dlp(self, c, row, inspection, operation, *, direction, reason, decision_event_id=None):
@@ -348,23 +357,49 @@ class SecurityCore:
                      **({"decision_event_id": decision_event_id} if decision_event_id else {})})
 
     def _deny(self, c, principal, session, action, digest, existing, reason, *, inspection=None, shadow_action=None,
-              history=None, intake=None):
+              history=None, intake=None, mcp_pin=None):
         if existing is None:
-            row = self._create_decision(c, principal, session, action, digest, decision="DENY", reason=reason, state="denied", intake=intake)
+            row = self._create_decision(c, principal, session, action, digest, decision="DENY", reason=reason,
+                                        state="denied", intake=intake, mcp_pin=mcp_pin)
         else:
             if existing["state"] == "reserved":
                 c.run(Statement.REFUND_SESSION_BUDGET, (existing["cost_units"], session["session_id"]))
             c.run(Statement.DENY_UNCLAIMED_DECISION,
                       (reason, now(), existing["decision_id"]))
             row = c.run(Statement.DECISION_BY_ID, (existing["decision_id"],)).fetchone()
-        event_id = self._decision_event(c, row, principal, session, shadow_action=shadow_action, history=history, intake=intake)
+        event_id = self._decision_event(c, row, principal, session, shadow_action=shadow_action, history=history,
+                                        intake=intake, mcp_pin=mcp_pin)
         if inspection is not None:
             self.record_dlp(c, row, inspection, "block", direction="input", reason=reason, decision_event_id=event_id)
         if reason == "BUDGET_EXHAUSTED":
             apply_budget_containment(self, c, row, event_id)
-        return Authorization(self._response(c, row))
+        return Authorization(self._response(c, row, mcp_pin=mcp_pin))
 
-    def authorize(self, principal: Principal, action: ActionRequest, *, claim=False) -> Authorization:
+    def _mcp_gate(self, c, session, action, observation):
+        try:
+            pin = pin_for_tool(c, action.name)
+        except SocError:
+            return None, "INVALID_MCP_PIN"
+        if pin is None:
+            return None, "MCP_TOOL_NOT_REGISTERED"
+        if pin.status != "active":
+            return pin, "MCP_TOOL_QUARANTINED"
+        if configured_endpoint(self.settings, pin) is None:
+            return pin, "MCP_SERVER_NOT_ALLOWED"
+        if observation is None:
+            return pin, "MCP_LIVE_VERIFICATION_REQUIRED"
+        if not observation.matches(pin):
+            return pin, "MCP_PIN_CHANGED"
+        if observation.quarantine:
+            quarantine_tool(self, c, pin, observation, session)
+            return pin, observation.reason or "MCP_TOOL_QUARANTINED"
+        if observation.reason is not None:
+            return pin, observation.reason
+        if observation.observed_digest is None or not hmac.compare_digest(observation.observed_digest, pin.digest):
+            return pin, "MCP_LIVE_VERIFICATION_REQUIRED"
+        return pin, None
+
+    def authorize(self, principal: Principal, action: ActionRequest, *, claim=False, mcp_observation=None) -> Authorization:
         """An ALLOW is returned only after the write context commits successfully."""
         with self.db.write_store() as c:
             principal_active = self._principal_active(c, principal)
@@ -377,23 +412,33 @@ class SecurityCore:
             session = self._session(c, principal.agent_id, action.session_id)
             if session is None:
                 return self._unbound_denial(c, action, "SESSION_NOT_AVAILABLE", principal)
+            mcp_pin = None
+            if action.kind == "tool" and is_mcp_tool(action.name):
+                mcp_pin, denial = self._mcp_gate(c, session, action, mcp_observation)
+                if denial is not None:
+                    return self._unbound_denial(c, action, denial, principal, session, mcp_pin=mcp_pin)
             taint = session_mask(session)
+            validator = mcp_pin.validator if mcp_pin is not None else None
             try:
-                action = normalize_action(action)
+                action = normalize_action(action, mcp_validator=validator)
             except (ValueError, ValidationError, TypeError, RecursionError):
-                return self._unbound_denial(c, action, "INVALID_OR_UNSUPPORTED_ACTION", principal, session)
+                return self._unbound_denial(c, action, "INVALID_OR_UNSUPPORTED_ACTION", principal, session, mcp_pin=mcp_pin)
             dlp_policy = policy_from_session(session)
             inspection = inspect_dlp(self, action.arguments)
             dlp_operation = action_for(inspection, dlp_policy.actions)
             safe_arguments = inspection.value
             if dlp_operation in {"mask", "require_approval"}:
                 try:
-                    action = normalize_action(action.model_copy(update={"arguments": safe_arguments}))
+                    action = normalize_action(action.model_copy(update={"arguments": safe_arguments}), mcp_validator=validator)
                     safe_arguments = action.arguments
                 except (ValueError, ValidationError, TypeError, RecursionError):
                     dlp_operation = "block"
             existing = c.run(Statement.SESSION_REQUEST_DECISION,
                                  (principal.agent_id, action.session_id, action.request_id)).fetchone()
+            if mcp_pin is not None and existing and not c.run(
+                Statement.MCP_ACTIVE_DECISION_PIN, (existing["decision_id"],)
+            ).fetchone():
+                return self._unbound_denial(c, action, "MCP_PIN_INVALIDATED", principal, session, mcp_pin=mcp_pin)
             active_lease = session["status"] == "active" and session["expires_at"] > now()
             intake = request_evidence(action, sensitive=bool(inspection.counts)) if existing is None and active_lease else None
             effective_taint = intake.context_mask(taint) if intake is not None else taint
@@ -404,42 +449,44 @@ class SecurityCore:
             digest = fingerprint({"agent": principal.agent_id, "session": session["session_id"], "task": session["task_id"],
                                   "kind": action.kind, "name": action.name, "target": action.target,
                                   "arguments": safe_arguments, "dlp_version": dlp_policy.version, "dlp_counts": inspection.counts,
-                                  **({"taint_mask": bound_taint} if bound_taint else {})})
+                                  **({"taint_mask": bound_taint} if bound_taint else {}),
+                                  **({"mcp": mcp_pin.stamp()} if mcp_pin is not None else {})})
             if existing is None and session["conversation_digest"] is not None and c.run(Statement.CONVERSATION_REQUEST_EXISTS, (principal.agent_id, session["conversation_digest"], action.request_id)).fetchone():
-                return self._unbound_denial(c, action, "REQUEST_BOUND_TO_PREVIOUS_SESSION", principal, session)
+                return self._unbound_denial(c, action, "REQUEST_BOUND_TO_PREVIOUS_SESSION", principal, session, mcp_pin=mcp_pin)
             if existing and existing["dlp_version"] != dlp_policy.version:
                 if existing["state"] in {"pending", "reserved"}:
-                    return self._deny(c, principal, session, action, digest, existing, "DLP_POLICY_CHANGED")
-                return self._unbound_denial(c, action, "DLP_POLICY_CHANGED", principal, session)
+                    return self._deny(c, principal, session, action, digest, existing, "DLP_POLICY_CHANGED", mcp_pin=mcp_pin)
+                return self._unbound_denial(c, action, "DLP_POLICY_CHANGED", principal, session, mcp_pin=mcp_pin)
             if existing and not hmac.compare_digest(existing["fingerprint"], digest):
-                return self._unbound_denial(c, action, "REQUEST_CONFLICT", principal, session)
+                return self._unbound_denial(c, action, "REQUEST_CONFLICT", principal, session, mcp_pin=mcp_pin)
             if existing and existing["state"] in {"claimed", "succeeded", "failed", "unknown"}:
                 if not active_lease:
-                    return self._unbound_denial(c, action, "SESSION_NOT_ACTIVE", principal, session)
+                    return self._unbound_denial(c, action, "SESSION_NOT_ACTIVE", principal, session, mcp_pin=mcp_pin)
                 if existing["policy_version"] != session["policy_version"]:
-                    return self._unbound_denial(c, action, "POLICY_CHANGED", principal, session)
+                    return self._unbound_denial(c, action, "POLICY_CHANGED", principal, session, mcp_pin=mcp_pin)
                 try:
                     self._manifest(session)
                 except (ValidationError, ValueError):
-                    return self._unbound_denial(c, action, "INVALID_POLICY", principal, session)
-                return Authorization(self._response(c, existing, replayed=True), dlp_policy=dlp_policy)
+                    return self._unbound_denial(c, action, "INVALID_POLICY", principal, session, mcp_pin=mcp_pin)
+                return Authorization(self._response(c, existing, replayed=True, mcp_pin=mcp_pin), dlp_policy=dlp_policy)
             if existing and existing["state"] == "denied":
-                return Authorization(self._response(c, existing, replayed=True))
+                return Authorization(self._response(c, existing, replayed=True, mcp_pin=mcp_pin))
             if not active_lease:
-                return self._deny(c, principal, session, action, digest, existing, "SESSION_NOT_ACTIVE")
+                return self._deny(c, principal, session, action, digest, existing, "SESSION_NOT_ACTIVE", mcp_pin=mcp_pin)
             if existing and existing["policy_version"] != session["policy_version"]:
-                return self._deny(c, principal, session, action, digest, existing, "POLICY_CHANGED")
+                return self._deny(c, principal, session, action, digest, existing, "POLICY_CHANGED", mcp_pin=mcp_pin)
             if existing and taint_context_changed(existing, taint):
-                return self._deny(c, principal, session, action, digest, existing, "TAINT_CONTEXT_CHANGED")
+                return self._deny(c, principal, session, action, digest, existing, "TAINT_CONTEXT_CHANGED", mcp_pin=mcp_pin)
             if dlp_operation == "block":
                 return self._deny(c, principal, session, action, digest, existing, "SENSITIVE_CONTENT_BLOCKED",
-                                  inspection=inspection, intake=intake)
+                                  inspection=inspection, intake=intake, mcp_pin=mcp_pin)
             try:
                 rule = self._rule(session, action)
             except (ValidationError, ValueError):
-                return self._deny(c, principal, session, action, digest, existing, "INVALID_POLICY", intake=intake)
+                return self._deny(c, principal, session, action, digest, existing, "INVALID_POLICY", intake=intake, mcp_pin=mcp_pin)
             history = SequenceHistory(c, session)
-            decision_evidence = {"shadow_action": action if existing is None else None, "history": history, "intake": intake}
+            decision_evidence = {"shadow_action": action if existing is None else None, "history": history, "intake": intake,
+                                 "mcp_pin": mcp_pin}
             if rule is None:
                 return self._deny(c, principal, session, action, digest, existing, "ACTION_NOT_PERMITTED", **decision_evidence)
             if action.kind == "llm" and action.target != FIXTURE_MODEL and not (
@@ -464,7 +511,7 @@ class SecurityCore:
             captured = now()
             limit = parameters.rate_limit if parameters is not None else None
             if parameters is not None:
-                destination = self.settings.catalogue_url if action.name == STORE_CATALOG_LOOKUP else None
+                destination = tool_destination(self.settings, action.name)
                 denial = parameters.denial(action.arguments, destination)
                 if denial:
                     return self._deny(c, principal, session, action, digest, existing, denial, **decision_evidence)
@@ -485,7 +532,7 @@ class SecurityCore:
             if existing is None:
                 existing = self._create_decision(c, principal, session, action, digest, decision="REQUIRE_APPROVAL",
                     reason=pending_reason, state="pending", permitted=True, intake=intake,
-                    relevance=taint_relevance(rule, outbound=outbound), sequence_binding=sequence_binding)
+                    relevance=taint_relevance(rule, outbound=outbound), sequence_binding=sequence_binding, mcp_pin=mcp_pin)
             approval = None
             if approval_required:
                 approval = c.run(Statement.AVAILABLE_BOUND_APPROVAL,
@@ -498,9 +545,9 @@ class SecurityCore:
                         if dlp_operation != "clear":
                             self.record_dlp(c, existing, inspection, dlp_operation, direction="input",
                                             reason=pending_reason, decision_event_id=event_id)
-                    return Authorization(self._response(c, existing, replayed=bool(seen)))
+                    return Authorization(self._response(c, existing, replayed=bool(seen), mcp_pin=mcp_pin))
             if existing["state"] == "reserved" and not claim:
-                return Authorization(self._response(c, existing, replayed=True))
+                return Authorization(self._response(c, existing, replayed=True, mcp_pin=mcp_pin))
             if existing["state"] != "reserved":
                 reserved = c.run(Statement.CHARGE_ACTIVE_SESSION,
                     (cost, session["session_id"], principal.agent_id, now(), cost)).rowcount
@@ -530,7 +577,7 @@ class SecurityCore:
             event_id = self._decision_event(c, row, principal, session, prior_rate=prior_rate, **decision_evidence)
             if first_decision and dlp_operation == "mask":
                 self.record_dlp(c, row, inspection, "mask", direction="input", reason="DLP_MASKED", decision_event_id=event_id)
-            return Authorization(self._response(c, row), dispatch=claim, action=action, dlp_policy=dlp_policy)
+            return Authorization(self._response(c, row, mcp_pin=mcp_pin), dispatch=claim, action=action, dlp_policy=dlp_policy)
 
     def approve(self, decision_id: str, expected_fingerprint: str, operator):
         with self.db.write_store() as c:
@@ -557,6 +604,9 @@ class SecurityCore:
                 raise SocError("APPROVAL_CONTEXT_CHANGED", 409)
             if not binding_matches(row["sequence_binding"], sequence.binding if sequence is not None else None):
                 raise SocError("APPROVAL_CONTEXT_CHANGED", 409)
+            if (row["kind"] == "tool" and is_mcp_tool(row["name"])
+                    and not c.run(Statement.MCP_ACTIVE_DECISION_PIN, (decision_id,)).fetchone()):
+                raise SocError("MCP_PIN_INVALIDATED", 409)
             previous = c.run(Statement.PENDING_DECISION_APPROVAL,
                                  (decision_id, now())).fetchone()
             if previous:
@@ -600,6 +650,8 @@ class SecurityCore:
                         outbound=external_egress(row["kind"], row["name"], row["target"])) is None)
             except (ValidationError, ValueError):
                 active = False
+        if active and row["kind"] == "tool" and is_mcp_tool(row["name"]):
+            active = c.run(Statement.MCP_ACTIVE_DECISION_PIN, (decision_id,)).fetchone() is not None
         if active and row["approval_id"]:
             approval = c.run(Statement.CONSUMED_BOUND_APPROVAL,
                     (row["approval_id"], row["decision_id"], row["fingerprint"], row["policy_version"], now())).fetchone()
@@ -629,10 +681,14 @@ class SecurityCore:
             store_evidence(c, session, record, event_id)
         return payload
 
-    def read_outcome(self, principal, decision_id):
+    def read_outcome(self, principal, decision_id, *, mcp=False):
         with self.db.read_store() as c:
+            if mcp:
+                c.begin_snapshot()
             if not self._principal_active(c, principal):
                 raise SocError("AUTH_REQUIRED", 401)
+            if mcp and not c.run(Statement.MCP_ACTIVE_DECISION_PIN, (decision_id,)).fetchone():
+                return None, None
             row = c.run(Statement.ACTIVE_AGENT_OUTCOME,
                     (principal.agent_id, decision_id, now())).fetchone()
             if row:
@@ -653,6 +709,30 @@ class SecurityCore:
                     for rule in manifest.rules if rule.kind == "tool" and rule.name in TOOL_MODELS
                     and session["approved_task"] in rule.tasks
                     and (rule.name != STORE_CATALOG_LOOKUP or self.settings.catalogue_url)]
+
+    def mcp_tools_for_lease(self, principal, session_id, name=None):
+        with self.db.read_store() as c:
+            c.begin_snapshot()
+            session = self._session(c, principal.agent_id, session_id)
+            if not self._principal_active(c, principal) or not session or session["status"] != "active" or session["expires_at"] <= now():
+                return None, []
+            try:
+                manifest = self._manifest(session)
+            except (ValueError, ValidationError):
+                return None, []
+            tools = []
+            for rule in manifest.rules:
+                route = mcp_route(rule.name) if rule.kind == "tool" else None
+                if (route is None or (name is not None and rule.name != name)
+                        or route[0] not in rule.targets or session["approved_task"] not in rule.tasks):
+                    continue
+                try:
+                    pin = pin_for_tool(c, rule.name)
+                except SocError:
+                    continue
+                if pin is not None and pin.status == "active" and configured_endpoint(self.settings, pin) is not None:
+                    tools.append((pin, rule.require_approval))
+            return session, tools
 
     def observe(self, principal, data: RuntimeObservation):
         with self.db.write_store() as c:

@@ -441,7 +441,9 @@ def test_migration_0009_preserves_history_and_restores_counters(tmp_path, monkey
         with core.db.read() as connection:
             assert projected_rows(connection, columns) == historical
             assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
-            assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0009"
+            assert [r[0] for r in connection.execute("SELECT version FROM schema_migrations WHERE version>='0009' ORDER BY version")] == [
+                "0009", "0010",
+            ]
             for statement in (
                 "UPDATE policies SET digest='changed'",
                 "DELETE FROM policies",

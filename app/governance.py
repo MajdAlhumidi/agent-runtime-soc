@@ -2,9 +2,10 @@
 from functools import lru_cache
 import hmac
 from pydantic import ValidationError
-from .actions import STORE_CATALOG_LOOKUP, TOOL_MODELS
+from .actions import STORE_CATALOG_LOOKUP, TOOL_MODELS, mcp_route
+from .mcp_registry import invalidate_unclaimed, injection_signals, verified_descriptor
 from .errors import SocError
-from .guardrails import inspect_for_core
+from .guardrails import inspect_dlp, inspect_for_core
 from .identity import CAPABILITIES, require_capability
 from .schemas import PolicyManifest
 from .security import canonical_json, fingerprint, new_id, now
@@ -36,9 +37,14 @@ def inspect_manifest(core, manifest):
     if core.settings.enable_external_llm:
         supported_models.add(core.settings.upstream_model)
     for rule in manifest.rules:
+        route = mcp_route(rule.name) if rule.kind == "tool" else None
         if rule.kind == "tool" and rule.name not in TOOL_MODELS:
-            invalid.add("UNSUPPORTED_TOOL")
-        if rule.parameter_policy is not None and rule.parameter_policy.destination is not None and rule.name != STORE_CATALOG_LOOKUP:
+            if route is None:
+                invalid.add("UNSUPPORTED_TOOL")
+            elif route[0] not in core.settings.mcp_endpoints or set(rule.targets) != {route[0]}:
+                invalid.add("MCP_ROUTE_NOT_CONFIGURED")
+        if (rule.parameter_policy is not None and rule.parameter_policy.destination is not None
+                and rule.name != STORE_CATALOG_LOOKUP and route is None):
             invalid.add("POLICY_DESTINATION_UNSUPPORTED")
         if rule.kind == "tool" and rule.name == STORE_CATALOG_LOOKUP and not core.settings.catalogue_url:
             invalid.add("CATALOGUE_NOT_CONFIGURED")
@@ -93,6 +99,21 @@ def verify_review_actors(core, c, row):
                 or actor not in core.settings.policy_operator_subjects
                 or row[subject_column] != policy_subject(core, actor)):
             raise SocError("POLICY_REVIEW_ACTOR_CHANGED", 409)
+
+
+def independent_reviewer(core, row, operator):
+    reviewer = policy_subject(core, operator.operator_id)
+    author = policy_subject(core, row["created_by"])
+    if core.settings.production and row["author_subject"] != author:
+        raise SocError("POLICY_REVIEW_ACTOR_CHANGED", 409)
+    if row["created_by"] == operator.operator_id or (author is not None and reviewer == author):
+        raise SocError("INDEPENDENT_REVIEW_REQUIRED", 409)
+    return reviewer
+
+
+def has_independent_review(row):
+    return (row["state"] == "reviewed" and bool(row["reviewed_by"]) and row["reviewed_by"] != row["created_by"]
+            and (row["author_subject"] is None or row["reviewer_subject"] != row["author_subject"]))
 
 
 def _base(c, agent_id, version, digest=None):
@@ -213,12 +234,7 @@ def review_draft(core, operator, change_id, data):
         row = _change(c, change_id, data.candidate_digest)
         if row["state"] != "draft":
             raise SocError("POLICY_CHANGE_NOT_DRAFT", 409)
-        reviewer = policy_subject(core, operator.operator_id)
-        author = policy_subject(core, row["created_by"])
-        if core.settings.production and row["author_subject"] != author:
-            raise SocError("POLICY_REVIEW_ACTOR_CHANGED", 409)
-        if row["created_by"] == operator.operator_id or (author is not None and reviewer == author):
-            raise SocError("INDEPENDENT_REVIEW_REQUIRED", 409)
+        reviewer = independent_reviewer(core, row, operator)
         _base(c, row["agent_id"], row["base_version"], row["base_digest"])
         manifest = manifest_from_row(row, "candidate_manifest", "candidate_digest")
         if data.verdict == "approve":
@@ -237,8 +253,7 @@ def activate_draft(core, operator, change_id, data):
     with core.db.write_store() as c:
         require_capability(c, operator, "manage")
         row = _change(c, change_id, data.candidate_digest)
-        if (row["state"] != "reviewed" or not row["reviewed_by"] or row["reviewed_by"] == row["created_by"]
-                or (row["author_subject"] is not None and row["reviewer_subject"] == row["author_subject"])):
+        if not has_independent_review(row):
             raise SocError("POLICY_CHANGE_NOT_REVIEWED", 409)
         policy_subject(core, operator.operator_id)
         verify_review_actors(core, c, row)
@@ -265,3 +280,153 @@ def activate_draft(core, operator, change_id, data):
         core.events.append(c, event_type="policy.activated", source="governance", actor_type="operator", actor_id=operator.operator_id,
             agent_id=row["agent_id"], policy_version=next_version, details=details)
         return change_view(core, c, c.run(Statement.POLICY_CHANGE_BY_ID, (change_id,)).fetchone(), next_version)
+
+
+def _mcp_base(c, alias, expected_version, expected_generation=None):
+    row = c.run(Statement.MCP_TOOL_STATE, (alias,)).fetchone()
+    observed = (row["active_version"], row["generation"]) if row is not None else (0, 0)
+    if observed[0] != expected_version or (expected_generation is not None and observed[1] != expected_generation):
+        raise SocError("MCP_PIN_BASE_CHANGED", 409)
+    return observed
+
+
+def _mcp_server(core, c, server_id, server_name, server_version, expected_digest=None):
+    endpoint = core.settings.mcp_endpoints.get(server_id)
+    if endpoint is None:
+        raise SocError("MCP_SERVER_NOT_CONFIGURED", 409)
+    digest = core.settings.mcp_endpoint_digests[server_id]
+    if expected_digest is not None and not hmac.compare_digest(digest, expected_digest):
+        raise SocError("MCP_SERVER_CONFIGURATION_CHANGED", 409)
+    row = c.run(Statement.MCP_SERVER, (server_id,)).fetchone()
+    if row and (row["server_name"], row["server_version"], row["endpoint_digest"]) != (server_name, server_version, digest):
+        raise SocError("MCP_SERVER_IDENTITY_CONFLICT", 409)
+    return digest, row is not None
+
+
+def _mcp_descriptor(serialized, descriptor_digest):
+    try:
+        descriptor, _ = verified_descriptor(serialized, descriptor_digest)
+        return descriptor
+    except (ValueError, TypeError, RecursionError):
+        raise SocError("MCP_DESCRIPTOR_INVALID", 422) from None
+
+
+def _mcp_candidate_digest(fields):
+    return fingerprint({key: fields[key] for key in (
+        "alias", "base_version", "base_generation", "server_id", "server_name", "server_version",
+        "endpoint_digest", "descriptor_digest", "justification",
+    )})
+
+
+def _mcp_change(c, change_id):
+    row = c.run(Statement.MCP_CHANGE_BY_ID, (change_id,)).fetchone()
+    if row is None:
+        raise SocError("MCP_PIN_CHANGE_NOT_FOUND", 404)
+    return row
+
+
+def _mcp_change_view(core, row):
+    result = {key: row[key] for key in row.keys()
+              if key not in {"tenant_id", "author_subject", "reviewer_subject", "endpoint_digest", "descriptor"}}
+    result["descriptor"] = _mcp_descriptor(row["descriptor"], row["descriptor_digest"]).model_dump(mode="json")
+    return inspect_dlp(core, result).value
+
+
+def mcp_registry_view(core, operator):
+    with core.db.read_store() as c:
+        c.begin_snapshot()
+        require_capability(c, operator, "read")
+        pins = [{key: row[key] for key in row.keys() if key != "tenant_id"} for row in c.run(Statement.MCP_PIN_LIST)]
+        changes = [dict(row) for row in c.run(Statement.MCP_CHANGE_LIST)]
+        return inspect_dlp(core, {"pins": pins, "changes": changes}).value
+
+
+def mcp_change_details(core, operator, change_id):
+    with core.db.read_store() as c:
+        require_capability(c, operator, "read")
+        return _mcp_change_view(core, _mcp_change(c, change_id))
+
+
+def propose_mcp_pin(core, operator, data):
+    if inspect_for_core(core, data.model_dump(mode="json")):
+        raise SocError("SENSITIVE_METADATA_BLOCKED", 422)
+    serialized = data.descriptor.canonical()
+    descriptor_digest = fingerprint(data.descriptor.model_dump(mode="json"))
+    _mcp_descriptor(serialized, descriptor_digest)
+    alias = f"mcp.{data.server_id}.{data.descriptor.name}"
+    with core.db.write_store() as c:
+        require_capability(c, operator, "manage")
+        subject = policy_subject(core, operator.operator_id)
+        version, generation = _mcp_base(c, alias, data.expected_version)
+        endpoint_digest, _ = _mcp_server(core, c, data.server_id, data.server_name, data.server_version)
+        fields = {"alias": alias, "base_version": version or None, "base_generation": generation,
+                  "server_id": data.server_id, "server_name": data.server_name, "server_version": data.server_version,
+                  "endpoint_digest": endpoint_digest, "descriptor_digest": descriptor_digest,
+                  "justification": data.justification}
+        digest, change_id = _mcp_candidate_digest(fields), new_id()
+        c.run(Statement.MCP_INSERT_CHANGE, (
+            change_id, alias, version or None, generation, data.server_id, data.server_name, data.server_version,
+            endpoint_digest, serialized, descriptor_digest, digest, data.justification, operator.operator_id, subject, now(),
+        ))
+        core.events.append(c, event_type="mcp.pin_proposed", source="mcp_registry", actor_type="operator",
+            actor_id=operator.operator_id, details={"tool": alias, "change_id": change_id, "candidate_digest": digest})
+        signals = injection_signals(data.descriptor.description)
+        if signals:
+            core.events.append(c, event_type="mcp.metadata_signal", source="mcp_registry", actor_type="service",
+                details={"tool": alias, "change_id": change_id, "descriptor_digest": descriptor_digest, "signals": signals})
+        return _mcp_change_view(core, _mcp_change(c, change_id))
+
+
+def _verify_mcp_change(core, c, row, expected_digest):
+    if (not hmac.compare_digest(row["candidate_digest"], expected_digest)
+            or not hmac.compare_digest(_mcp_candidate_digest(row), expected_digest)):
+        raise SocError("MCP_CANDIDATE_CHANGED", 409)
+    _mcp_base(c, row["alias"], row["base_version"] or 0, row["base_generation"])
+    _, existing = _mcp_server(core, c, row["server_id"], row["server_name"], row["server_version"], row["endpoint_digest"])
+    descriptor = _mcp_descriptor(row["descriptor"], row["descriptor_digest"])
+    if mcp_route(row["alias"]) != (row["server_id"], descriptor.name):
+        raise SocError("MCP_CANDIDATE_CHANGED", 409)
+    if inspect_for_core(core, [descriptor.model_dump(mode="json"), row["server_name"], row["server_version"], row["justification"]]):
+        raise SocError("SENSITIVE_METADATA_BLOCKED", 422)
+    return existing
+
+
+def review_mcp_pin(core, operator, change_id, data):
+    with core.db.write_store() as c:
+        require_capability(c, operator, "review_policy")
+        row = _mcp_change(c, change_id)
+        if row["state"] != "draft":
+            raise SocError("MCP_PIN_CHANGE_NOT_DRAFT", 409)
+        reviewer = independent_reviewer(core, row, operator)
+        _verify_mcp_change(core, c, row, data.candidate_digest)
+        state = "reviewed" if data.verdict == "approve" else "rejected"
+        c.run(Statement.MCP_REVIEW_CHANGE, (change_id, state, operator.operator_id, reviewer, now()))
+        core.events.append(c, event_type="mcp.pin_reviewed" if state == "reviewed" else "mcp.pin_rejected",
+            source="mcp_registry", actor_type="operator", actor_id=operator.operator_id,
+            details={"tool": row["alias"], "change_id": change_id, "candidate_digest": data.candidate_digest})
+        return _mcp_change_view(core, _mcp_change(c, change_id))
+
+
+def publish_mcp_pin(core, operator, change_id, data):
+    with core.db.write_store() as c:
+        require_capability(c, operator, "manage")
+        policy_subject(core, operator.operator_id)
+        row = _mcp_change(c, change_id)
+        if not has_independent_review(row):
+            raise SocError("MCP_PIN_CHANGE_NOT_REVIEWED", 409)
+        verify_review_actors(core, c, row)
+        existing = _verify_mcp_change(core, c, row, data.candidate_digest)
+        if not existing:
+            c.run(Statement.MCP_INSERT_SERVER, (row["server_id"], row["server_name"], row["server_version"], row["endpoint_digest"]))
+        previous = row["base_version"] or 0
+        version = previous + 1
+        c.run(Statement.MCP_INSERT_VERSION,
+              (row["alias"], version, row["server_id"], row["descriptor"], row["descriptor_digest"], now()))
+        affected = invalidate_unclaimed(c, row["alias"], previous) if previous else 0
+        c.run(Statement.MCP_ACTIVATE_PIN, (row["alias"], version))
+        c.run(Statement.MCP_PUBLISH_CHANGE, (change_id, operator.operator_id, version))
+        core.events.append(c, event_type="mcp.pin_published", source="mcp_registry", actor_type="operator",
+            actor_id=operator.operator_id, details={"tool": row["alias"], "server_id": row["server_id"], "change_id": change_id,
+              "candidate_digest": data.candidate_digest, "descriptor_digest": row["descriptor_digest"], "tool_version": version,
+              "reviewed_by": row["reviewed_by"], "justification": row["justification"], "invalidated_decisions": affected})
+        return _mcp_change_view(core, _mcp_change(c, change_id))

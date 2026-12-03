@@ -206,7 +206,7 @@ jobs:
           backup_cli = [sys.executable, "scripts/backup_sqlite.py"]
           with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as connection:
               assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal", "Source must be in WAL mode"
-              assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0009"
+              assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0010"
 
           def verify(path):
               report = subprocess.check_output(backup_cli + ["--db", str(path), "--verify-only"], text=True)

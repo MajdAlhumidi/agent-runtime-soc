@@ -34,7 +34,9 @@ from .integrations.wazuh import export_events, export_events_csv
 from .security import canonical_json, now
 from .identity import (OperatorPrincipal, authenticate_operator, operator_active, list_operators, issue_operator, revoke_operator,
                        require_capability, require_session_scope)
-from .governance import policy_history, create_draft, review_draft, activate_draft
+from .governance import (policy_history, create_draft, review_draft, activate_draft, mcp_registry_view,
+                         mcp_change_details, propose_mcp_pin, review_mcp_pin, publish_mcp_pin)
+from .mcp_registry import MCPPinProposal, MCPPublishRequest
 from .policy_files import load_policy_file, preview_policy
 from .shadow import select_candidate, stop_candidate
 from .shadow_report import ShadowGroup, ShadowReport, build_shadow_report, shadow_report_csv
@@ -137,7 +139,7 @@ class RequestBounds:
         await self.app(scope, bounded_receive, send)
 
 
-def create_app(settings: Settings | None = None, *, broker: CredentialBroker | None = None):
+def create_app(settings: Settings | None = None, *, broker: CredentialBroker | None = None, mcp_transport=None):
     settings = settings or Settings.from_env()
     @asynccontextmanager
     async def lifespan(app):
@@ -158,10 +160,11 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
         finally:
             stop.set()
             await task
+            app.state.tool_gateway.close()
     app = FastAPI(title="Agent Runtime SOC", version="0.2.0", lifespan=lifespan)
     app.state.core = SecurityCore(settings, broker=broker)
     app.state.settings = settings
-    app.state.tool_gateway = ToolGateway(app.state.core)
+    app.state.tool_gateway = ToolGateway(app.state.core, mcp_transport=mcp_transport)
     app.state.llm_gateway = LLMGateway(app.state.core)
     app.state.memory_gateway = MemoryGateway(app.state.core)
     app.state.detector = DetectionEngine(app.state.core)
@@ -381,6 +384,26 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
     def activate_policy_change(change_id: str, data: PolicyActivateRequest, request: Request, operator: Owner):
         return activate_draft(core_for(request), operator, change_id, data)
 
+    @app.get("/admin/mcp/registry", summary="Inspect active MCP pins, quarantine, and proposals")
+    def mcp_registry(request: Request, operator: Reader):
+        return mcp_registry_view(core_for(request), operator)
+
+    @app.post("/admin/mcp/pin-changes", status_code=201, summary="Propose a versioned MCP descriptor pin")
+    def mcp_propose(data: MCPPinProposal, request: Request, operator: Owner):
+        return propose_mcp_pin(core_for(request), operator, data)
+
+    @app.get("/admin/mcp/pin-changes/{change_id}", summary="Inspect the exact candidate for MCP pin review")
+    def mcp_candidate(change_id: Identifier, request: Request, operator: Reader):
+        return mcp_change_details(core_for(request), operator, change_id)
+
+    @app.post("/admin/mcp/pin-changes/{change_id}/review", summary="Review an MCP pin independently")
+    def mcp_review(change_id: Identifier, data: PolicyReviewRequest, request: Request, operator: Reviewer):
+        return review_mcp_pin(core_for(request), operator, change_id, data)
+
+    @app.post("/admin/mcp/pin-changes/{change_id}/publish", summary="Publish a reviewed MCP pin or quarantine release")
+    def mcp_publish(change_id: Identifier, data: MCPPublishRequest, request: Request, operator: Owner):
+        return publish_mcp_pin(core_for(request), operator, change_id, data)
+
     @app.post("/admin/agents/{agent_id}/response-policy")
     def response_policy(agent_id: str, data: ResponsePolicyRequest, request: Request, operator: Owner):
         return set_response_policy(core_for(request), operator, agent_id, data)
@@ -465,7 +488,7 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
 
     @app.post("/v1/decisions")
     def evaluate(data: ActionRequest, request: Request, principal: Agent):
-        return core_for(request).authorize(principal, data).decision
+        return request.app.state.tool_gateway.evaluate(principal, data)
 
     @app.get("/v1/context/{session_id}")
     def context(session_id: str, request: Request, principal: Agent):
@@ -478,7 +501,7 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
 
     @app.get("/v1/tools")
     def discover_tools(session_id: Identifier, request: Request, principal: Agent):
-        return core_for(request).tools(principal, session_id)
+        return request.app.state.tool_gateway.discover(principal, session_id)
 
     @app.post("/v1/tools/call")
     def call_tool(data: ToolCall, request: Request, principal: Agent):

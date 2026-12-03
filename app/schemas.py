@@ -272,6 +272,12 @@ class ActionRequest(Contract):
         return self
 
 
+class MCPDecisionPin(BaseModel):
+    server_id: str
+    tool_version: int
+    descriptor_digest: str
+
+
 class PolicyDecision(Contract):
     decision_id: str | None = None
     request_id: str
@@ -284,6 +290,7 @@ class PolicyDecision(Contract):
     cost_units: int = 0
     budget_remaining: int | None = None
     replayed: bool = False
+    mcp: MCPDecisionPin | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ApprovalRequest(Contract):

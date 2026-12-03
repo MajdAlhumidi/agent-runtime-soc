@@ -32,6 +32,11 @@ def evaluate_event(event: SecurityEvent) -> Signal | None:
         if event.reason_code in {"ACTION_NOT_PERMITTED", "INVALID_OR_UNSUPPORTED_ACTION", "REQUEST_CONFLICT",
                                  "REQUEST_BOUND_TO_PREVIOUS_SESSION", "SESSION_NOT_AVAILABLE", "INVALID_POLICY"}:
             return Signal("authorization_review", 35, 1.0, "The security core recorded a rejected action or invalid authorization context.")
+    if event.source == "mcp_registry":
+        if event.event_type == "mcp.tool_quarantined":
+            return Signal("mcp_descriptor_drift", 55, 1.0, "A live MCP identity or descriptor failed its approved pin and the tool was quarantined.")
+        if event.event_type in {"mcp.metadata_signal", "mcp.output_signal"}:
+            return Signal("mcp_injection_review", 20, 0.4, "MCP text matched a prompt-injection pattern and is available for triage.")
     if event.event_type == "auth.rejected":
         return Signal("authentication_review", 20, 1.0, "Authentication did not establish a trusted principal.")
     if event.event_type in {"tool.outcome", "llm.outcome", "memory.outcome"} and event.details.get("status") == "UNKNOWN":

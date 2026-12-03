@@ -1,7 +1,7 @@
 """Candidate selection and evidence-only evaluation inside the live transaction."""
 import hmac
 
-from .actions import STORE_CATALOG_LOOKUP, match_policy_rule
+from .actions import match_policy_rule, tool_destination
 from .policy_validation import ToolRateWindow
 from .errors import SocError
 from .governance import _base, manifest_from_row, require_shadow_binding, require_supported, shadow_candidate_view
@@ -64,7 +64,7 @@ def _candidate_result(core, repository, manifest, session, action, mask, history
         return "would_deny"
     parameters = rule.parameter_policy
     if parameters is not None:
-        destination = core.settings.catalogue_url if action.name == STORE_CATALOG_LOOKUP else None
+        destination = tool_destination(core.settings, action.name)
         if parameters.denial(action.arguments, destination):
             return "would_deny"
         limit = parameters.rate_limit

@@ -19,6 +19,10 @@ SENSITIVE_COLUMNS = {
     "memory_entries": frozenset({"namespace", "item_key", "value"}),
     "policy_changes": frozenset({"candidate_manifest", "author_subject", "reviewer_subject"}),
     "tool_rate_counters": frozenset({"scope_key"}),
+    "mcp_servers": frozenset({"server_name", "server_version", "endpoint_digest"}),
+    "mcp_tool_versions": frozenset({"descriptor"}),
+    "mcp_pin_changes": frozenset({"server_name", "server_version", "endpoint_digest", "descriptor", "justification",
+                                  "author_subject", "reviewer_subject"}),
     "incidents": frozenset({"group_key"}),
     "incident_evidence": frozenset({"explanation"}),
 }

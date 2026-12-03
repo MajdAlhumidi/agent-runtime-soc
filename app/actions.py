@@ -1,4 +1,5 @@
 """Explicit, bounded adapters and normalized action arguments."""
+import re
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from .schemas import ActionRequest, CatalogueArgs, DiscountArgs, MemoryArgs, Identifier, PolicyManifest, PolicyRule
@@ -7,6 +8,49 @@ from .security import canonical_json
 
 STORE_CATALOG_LOOKUP = "store_catalog_lookup"
 FIXTURE_MODEL = "soc-fixture-sales"
+MCP_PREFIX = "mcp."
+MCP_SERVER_ID_PATTERN = r"[a-z][a-z0-9-]{0,23}"
+MCP_REMOTE_NAME_PATTERN = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,47}"
+MCP_MAX_ARGUMENT_BYTES = 16_384
+
+
+def is_mcp_tool(name):
+    return name.startswith(MCP_PREFIX)
+
+
+def mcp_route(name):
+    parts = name.split(".", 2)
+    if (len(parts) == 3 and parts[0] == "mcp" and re.fullmatch(MCP_SERVER_ID_PATTERN, parts[1])
+            and re.fullmatch(MCP_REMOTE_NAME_PATTERN, parts[2])):
+        return parts[1], parts[2]
+    return None
+
+
+def tool_destination(settings, name):
+    if name == STORE_CATALOG_LOOKUP:
+        return settings.catalogue_url
+    route = mcp_route(name)
+    return settings.mcp_endpoints.get(route[0]) if route is not None else None
+
+
+def bound_json(value, *, max_depth, max_nodes):
+    pending = [(value, 0)]
+    visited = 0
+    while pending:
+        current, depth = pending.pop()
+        visited += 1
+        if depth > max_depth or visited > max_nodes:
+            raise ValueError("JSON structure is too large")
+        if isinstance(current, dict):
+            for key in current:
+                key.encode("utf-8")
+            pending.extend((item, depth + 1) for item in current.values())
+        elif isinstance(current, list):
+            pending.extend((item, depth + 1) for item in current)
+        elif isinstance(current, str):
+            current.encode("utf-8")
+
+
 TOOL_MODELS = {
     "catalog_lookup": CatalogueArgs,
     "discount_apply": DiscountArgs,
@@ -78,8 +122,17 @@ class ChatRequest(BaseModel):
         return body
 
 
-def normalize_action(action: ActionRequest) -> ActionRequest:
-    if action.kind == "tool":
+def normalize_action(action: ActionRequest, *, mcp_validator=None) -> ActionRequest:
+    if action.kind == "tool" and is_mcp_tool(action.name):
+        route = mcp_route(action.name)
+        args = action.arguments
+        if route is None or action.target != route[0] or mcp_validator is None or "request_id" in args:
+            raise ValueError("Unverified MCP action")
+        bound_json(args, max_depth=8, max_nodes=512)
+        if (len(canonical_json(args).encode("utf-8")) > MCP_MAX_ARGUMENT_BYTES
+                or not mcp_validator.is_valid(args)):
+            raise ValueError("Invalid pinned MCP arguments")
+    elif action.kind == "tool":
         model = TOOL_MODELS.get(action.name)
         if model is None:
             raise ValueError("Unsupported tool")

@@ -229,6 +229,61 @@ class Statement(Enum):
             AND agent_id=?4"""
     AGENT_POLICY_STATUS = "SELECT policy_version,status FROM agents WHERE tenant_id=?1 AND agent_id=?2"
 
+    # MCP registry, governance and decision binding
+    MCP_SERVER = "SELECT * FROM mcp_servers WHERE tenant_id=?1 AND server_id=?2"
+    MCP_INSERT_SERVER = """INSERT INTO mcp_servers
+        (tenant_id,server_id,server_name,server_version,endpoint_digest) VALUES(?1,?2,?3,?4,?5)"""
+    MCP_TOOL_STATE = "SELECT * FROM mcp_tools WHERE tenant_id=?1 AND alias=?2"
+    MCP_ACTIVE_PIN = """SELECT t.*,v.server_id,v.descriptor,v.descriptor_digest,s.server_name,s.server_version,s.endpoint_digest
+        FROM mcp_tools t JOIN mcp_tool_versions v
+        ON v.tenant_id=t.tenant_id AND v.alias=t.alias AND v.version=t.active_version
+        JOIN mcp_servers s ON s.tenant_id=v.tenant_id AND s.server_id=v.server_id
+        WHERE t.tenant_id=?1 AND t.alias=?2"""
+    MCP_PIN_LIST = """SELECT t.*,v.server_id,v.descriptor_digest,s.server_name,s.server_version
+        FROM mcp_tools t JOIN mcp_tool_versions v
+        ON v.tenant_id=t.tenant_id AND v.alias=t.alias AND v.version=t.active_version
+        JOIN mcp_servers s ON s.tenant_id=v.tenant_id AND s.server_id=v.server_id
+        WHERE t.tenant_id=?1 ORDER BY t.alias LIMIT 100"""
+    MCP_INSERT_VERSION = """INSERT INTO mcp_tool_versions
+        (tenant_id,alias,version,server_id,descriptor,descriptor_digest,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)"""
+    MCP_ACTIVATE_PIN = """INSERT INTO mcp_tools(tenant_id,alias,active_version,generation,status)
+        VALUES(?1,?2,?3,0,'active') ON CONFLICT(tenant_id,alias) DO UPDATE SET
+        active_version=excluded.active_version,generation=mcp_tools.generation+1,status='active',quarantine_event_id=NULL"""
+    MCP_QUARANTINE = """UPDATE mcp_tools SET status='quarantined',generation=generation+1,quarantine_event_id=?5
+        WHERE tenant_id=?1 AND alias=?2 AND active_version=?3 AND generation=?4 AND status='active'"""
+    MCP_INSERT_CHANGE = """INSERT INTO mcp_pin_changes
+        (tenant_id,change_id,alias,base_version,base_generation,server_id,server_name,server_version,endpoint_digest,
+         descriptor,descriptor_digest,candidate_digest,justification,state,created_by,author_subject,created_at)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'draft',?14,?15,?16)"""
+    MCP_CHANGE_BY_ID = "SELECT * FROM mcp_pin_changes WHERE tenant_id=?1 AND change_id=?2"
+    MCP_CHANGE_LIST = """SELECT change_id,alias,base_version,candidate_digest,state,created_by,reviewed_by,published_version,created_at
+        FROM mcp_pin_changes WHERE tenant_id=?1 ORDER BY created_at DESC LIMIT 100"""
+    MCP_REVIEW_CHANGE = """UPDATE mcp_pin_changes SET state=?3,reviewed_by=?4,reviewer_subject=?5,reviewed_at=?6
+        WHERE tenant_id=?1 AND change_id=?2 AND state='draft'"""
+    MCP_PUBLISH_CHANGE = """UPDATE mcp_pin_changes SET state='published',published_by=?3,published_version=?4
+        WHERE tenant_id=?1 AND change_id=?2 AND state='reviewed'"""
+    MCP_BIND_DECISION = """INSERT INTO mcp_decision_pins(tenant_id,decision_id,alias,version,descriptor_digest)
+        VALUES(?1,?2,?3,?4,?5)"""
+    MCP_DECISION_STAMP = """SELECT p.alias,p.version AS tool_version,p.descriptor_digest,v.server_id
+        FROM mcp_decision_pins p JOIN mcp_tool_versions v
+        ON v.tenant_id=p.tenant_id AND v.alias=p.alias AND v.version=p.version
+           AND v.descriptor_digest=p.descriptor_digest
+        WHERE p.tenant_id=?1 AND p.decision_id=?2"""
+    MCP_ACTIVE_DECISION_PIN = """SELECT 1 FROM mcp_decision_pins p JOIN mcp_tools t
+        ON t.tenant_id=p.tenant_id AND t.alias=p.alias AND t.active_version=p.version
+        WHERE p.tenant_id=?1 AND p.decision_id=?2 AND t.status='active'"""
+    MCP_REFUND_RESERVATIONS = """WITH refunds AS (
+        SELECT d.session_id,SUM(d.cost_units) AS total FROM mcp_decision_pins p JOIN decisions d USING(tenant_id,decision_id)
+        WHERE p.tenant_id=?1 AND p.alias=?2 AND p.version=?3 AND d.state='reserved' GROUP BY d.session_id
+        ) UPDATE sessions AS s SET budget_used=s.budget_used-refunds.total FROM refunds
+        WHERE s.tenant_id=?1 AND s.session_id=refunds.session_id"""
+    MCP_EXPIRE_APPROVALS = """UPDATE approvals SET expires_at=?4
+        WHERE tenant_id=?1 AND consumed_at IS NULL AND expires_at>?4 AND decision_id IN (
+        SELECT decision_id FROM mcp_decision_pins WHERE tenant_id=?1 AND alias=?2 AND version=?3)"""
+    MCP_DENY_UNCLAIMED = """UPDATE decisions SET decision='DENY',state='denied',reason_code='MCP_PIN_INVALIDATED',
+        cost_units=0,updated_at=?4 WHERE tenant_id=?1 AND state IN ('pending','reserved') AND decision_id IN (
+        SELECT decision_id FROM mcp_decision_pins WHERE tenant_id=?1 AND alias=?2 AND version=?3)"""
+
     # Policy governance and response
     INSERT_POLICY = "INSERT INTO policies(tenant_id,agent_id,version,manifest,digest,created_at) VALUES(?1,?2,?3,?4,?5,?6)"
     SET_POLICY_VERSION = "UPDATE agents SET policy_version=?2 WHERE tenant_id=?1 AND agent_id=?3"

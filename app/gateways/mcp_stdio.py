@@ -27,7 +27,9 @@ async def run():
             except (httpx.HTTPError, ValueError, KeyError, TypeError):
                 return []
 
-        @server.call_tool()
+        # The HTTP gateway is authoritative for both built-in and pinned upstream schemas.
+        # Its bridge field is removed before upstream validation or execution.
+        @server.call_tool(validate_input=False)
         async def call_tool(name, arguments):
             arguments = dict(arguments or {})
             request_id = arguments.pop("request_id", None)

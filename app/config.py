@@ -7,7 +7,9 @@ from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
+from .actions import MCP_SERVER_ID_PATTERN
 from .credential_broker import CredentialReference, parse_reference
+from .policy_validation import URLPolicy
 from .security import fingerprint
 
 
@@ -23,6 +25,26 @@ def _https_endpoint(value, *, completion=False):
     except ValueError:
         pass
     raise ValueError("Configure a fixed HTTPS endpoint without credentials, query or fragment")
+
+
+def _mcp_endpoint(value, production):
+    try:
+        if not isinstance(value, str) or len(value) > 512 or "?" in value or "#" in value:
+            raise ValueError
+        url = urlsplit(value)
+        loopback = url.hostname in {"127.0.0.1", "::1"}
+        if not url.hostname or not url.path or (
+            url.scheme != "https" and not (url.scheme == "http" and loopback and not production)
+        ):
+            raise ValueError
+        rule = URLPolicy(hosts=[url.hostname], schemes=[url.scheme],
+                         ports=[url.port] if url.port is not None else None,
+                         allow_ip_literals=loopback and not production)
+        if rule.permits(value):
+            return
+    except (TypeError, ValueError):
+        pass
+    raise ValueError("Configure a fixed HTTPS MCP endpoint or explicit local loopback HTTP")
 
 
 @dataclass(frozen=True)
@@ -43,6 +65,8 @@ class Settings:
     trusted_gateway_host: str | None = None
     deployment_mode: str = "local"
     policy_operator_subjects: Mapping[str, str] = field(default_factory=dict, repr=False)
+    mcp_endpoints: Mapping[str, str] = field(default_factory=dict, repr=False)
+    mcp_endpoint_digests: Mapping[str, str] = field(init=False, repr=False)
 
     @property
     def production(self):
@@ -75,6 +99,16 @@ class Settings:
                        for key, subject in subjects.items())):
             raise ValueError("Invalid policy operator subject configuration")
         object.__setattr__(self, "policy_operator_subjects", MappingProxyType(dict(subjects)))
+        endpoints = self.mcp_endpoints
+        if (not isinstance(endpoints, Mapping) or len(endpoints) > 16
+                or any(not isinstance(key, str) or not re.fullmatch(MCP_SERVER_ID_PATTERN, key) for key in endpoints)):
+            raise ValueError("Invalid MCP endpoint configuration")
+        for endpoint in endpoints.values():
+            _mcp_endpoint(endpoint, self.production)
+        object.__setattr__(self, "mcp_endpoints", MappingProxyType(dict(endpoints)))
+        object.__setattr__(self, "mcp_endpoint_digests", MappingProxyType({
+            key: fingerprint(value) for key, value in endpoints.items()
+        }))
         self.credential_references()
 
     def credential_references(self) -> dict[str, CredentialReference]:
@@ -103,6 +137,10 @@ class Settings:
             subjects = json.loads(os.getenv("SOC_POLICY_OPERATOR_SUBJECTS") or "{}")
         except (ValueError, RecursionError):
             raise ValueError("Invalid policy operator subject configuration") from None
+        try:
+            mcp_endpoints = json.loads(os.getenv("SOC_MCP_ENDPOINTS") or "{}")
+        except (ValueError, RecursionError):
+            raise ValueError("Invalid MCP endpoint configuration") from None
         return cls(
             db_path=Path(os.getenv("SOC_DB_PATH", "data/soc.sqlite3")),
             admin_key=os.getenv("SOC_ADMIN_KEY", ""),
@@ -118,4 +156,5 @@ class Settings:
             trusted_gateway_host=os.getenv("SOC_TRUSTED_GATEWAY_HOST"),
             deployment_mode=os.getenv("SOC_DEPLOYMENT_MODE", "production"),
             policy_operator_subjects=subjects,
+            mcp_endpoints=mcp_endpoints,
         )
