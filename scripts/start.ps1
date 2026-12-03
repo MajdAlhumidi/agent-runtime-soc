@@ -17,6 +17,7 @@ if (-not $env:SOC_ADMIN_KEY) {
     Write-Host "Operator key is stored locally at $operatorKeyPath."
 }
 if (-not $env:SOC_DB_PATH) { $env:SOC_DB_PATH = Join-Path $projectRoot 'data\soc.sqlite3' }
+if (-not $env:SOC_DEPLOYMENT_MODE) { $env:SOC_DEPLOYMENT_MODE = 'local' }
 if (-not $env:SOC_ENABLE_EXTERNAL_LLM) { $env:SOC_ENABLE_EXTERNAL_LLM = '0' }
 if (-not $env:SOC_ENABLE_EXTERNAL_ANALYST) { $env:SOC_ENABLE_EXTERNAL_ANALYST = '0' }
 Write-Host "Agent Runtime SOC: http://127.0.0.1:$Port/"

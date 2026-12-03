@@ -1,7 +1,8 @@
 """Candidate selection and evidence-only evaluation inside the live transaction."""
 import hmac
 
-from .actions import match_policy_rule
+from .actions import STORE_CATALOG_LOOKUP, match_policy_rule
+from .policy_validation import ToolRateWindow
 from .errors import SocError
 from .governance import _base, manifest_from_row, require_shadow_binding, require_supported, shadow_candidate_view
 from .identity import require_capability
@@ -51,8 +52,8 @@ def stop_candidate(core, operator, agent_id, change_id):
             details={"candidate_version": change_id})
 
 
-def _candidate_result(manifest, approved_task, action, mask, history):
-    rule = match_policy_rule(manifest, approved_task, kind=action.kind, name=action.name, target=action.target)
+def _candidate_result(core, repository, manifest, session, action, mask, history, decision):
+    rule = match_policy_rule(manifest, session["approved_task"], kind=action.kind, name=action.name, target=action.target)
     if rule is None:
         return "would_deny"
     restriction = policy_restriction(rule, mask, outbound=external_egress(action.kind, action.name, action.target))
@@ -61,6 +62,16 @@ def _candidate_result(manifest, approved_task, action, mask, history):
     sequence = history.evaluate(rule.sequence_policy)
     if sequence is not None and sequence.decision == "DENY":
         return "would_deny"
+    parameters = rule.parameter_policy
+    if parameters is not None:
+        destination = core.settings.catalogue_url if action.name == STORE_CATALOG_LOOKUP else None
+        if parameters.denial(action.arguments, destination):
+            return "would_deny"
+        limit = parameters.rate_limit
+        if limit is not None:
+            window = ToolRateWindow(repository, session, action.name, captured=decision["claimed_at"])
+            if window.historical_count(limit, excluding=decision["decision_id"]) >= limit.max_calls:
+                return "would_deny"
     if sequence is not None or restriction is not None or rule.require_approval:
         return "would_require_approval"
     return "would_allow"
@@ -82,7 +93,8 @@ def record_evaluation(core, repository, session, action, decision, *, history=No
     except (SocError, TypeError):
         result = "unavailable"
     else:
-        result = _candidate_result(manifest, session["approved_task"], action, mask, history or SequenceHistory(repository, session))
+        result = _candidate_result(core, repository, manifest, session, action, mask,
+                                   history or SequenceHistory(repository, session), decision)
     core.events.append(repository, event_type="policy.shadow_evaluated", source="policy_shadow",
         actor_type="service", agent_id=decision["agent_id"], decision_id=decision["decision_id"],
         policy_version=session["policy_version"], dedup_key=f"shadow:{decision['decision_id']}",

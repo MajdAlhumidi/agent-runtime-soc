@@ -1,23 +1,31 @@
 """Versioned draft, independent review, and exact activation of local policies."""
+from functools import lru_cache
 import hmac
 from pydantic import ValidationError
 from .actions import STORE_CATALOG_LOOKUP, TOOL_MODELS
 from .errors import SocError
 from .guardrails import inspect_for_core
-from .identity import require_capability
+from .identity import CAPABILITIES, require_capability
 from .schemas import PolicyManifest
 from .security import canonical_json, fingerprint, new_id, now
 from .storage.statements import Statement
 
 
+@lru_cache(maxsize=64)
+def verified_manifest(serialized, digest):
+    # The complete immutable bytes and digest are both cache keys. A changed
+    # row misses the cache and is verified before it can grant any authority.
+    manifest = PolicyManifest.model_validate_json(serialized)
+    if not isinstance(digest, str) or not hmac.compare_digest(fingerprint(manifest.model_dump(mode="json")), digest):
+        raise ValueError("Policy integrity check failed")
+    return manifest
+
+
 def manifest_from_row(row, manifest_field="manifest", digest_field="digest"):
     try:
-        manifest = PolicyManifest.model_validate_json(row[manifest_field])
-        if not hmac.compare_digest(fingerprint(manifest.model_dump(mode="json")), row[digest_field]):
-            raise ValueError("digest mismatch")
-    except (ValidationError, TypeError, ValueError):
+        return verified_manifest(row[manifest_field], row[digest_field])
+    except (ValidationError, TypeError, ValueError, RecursionError):
         raise SocError("INVALID_POLICY", 409) from None
-    return manifest
 
 
 def inspect_manifest(core, manifest):
@@ -30,6 +38,8 @@ def inspect_manifest(core, manifest):
     for rule in manifest.rules:
         if rule.kind == "tool" and rule.name not in TOOL_MODELS:
             invalid.add("UNSUPPORTED_TOOL")
+        if rule.parameter_policy is not None and rule.parameter_policy.destination is not None and rule.name != STORE_CATALOG_LOOKUP:
+            invalid.add("POLICY_DESTINATION_UNSUPPORTED")
         if rule.kind == "tool" and rule.name == STORE_CATALOG_LOOKUP and not core.settings.catalogue_url:
             invalid.add("CATALOGUE_NOT_CONFIGURED")
         if rule.kind == "llm" and (rule.name != "chat_completions" or not set(rule.targets) <= supported_models):
@@ -59,6 +69,30 @@ def require_supported(core, manifest):
         raise SocError("SENSITIVE_METADATA_BLOCKED", 422)
     if not inspect_manifest(core, manifest)["supported"]:
         raise SocError("POLICY_CONTAINS_UNSUPPORTED_RULES", 422)
+
+
+def policy_subject(core, operator_id):
+    subject = core.settings.policy_operator_subjects.get(operator_id)
+    if subject is None and core.settings.production:
+        raise SocError("POLICY_OPERATOR_SUBJECT_REQUIRED", 403)
+    return fingerprint({"policy_subject": subject}) if subject is not None else None
+
+
+def verify_review_actors(core, c, row):
+    if not core.settings.production:
+        return
+    for actor_column, subject_column, capability in (
+        ("created_by", "author_subject", "manage"),
+        ("reviewed_by", "reviewer_subject", "review_policy"),
+    ):
+        actor = row[actor_column]
+        credential = c.run(Statement.OPERATOR_CREDENTIAL, (actor,)).fetchone()
+        if (credential is None or credential["revoked_at"] is not None or credential["expires_at"] <= now()
+                or capability not in CAPABILITIES.get(credential["role"], ())
+                or row[subject_column] is None
+                or actor not in core.settings.policy_operator_subjects
+                or row[subject_column] != policy_subject(core, actor)):
+            raise SocError("POLICY_REVIEW_ACTOR_CHANGED", 409)
 
 
 def _base(c, agent_id, version, digest=None):
@@ -109,7 +143,7 @@ def change_view(core, c, row, active_version):
         diff = rule_diff(manifest_from_row(base), manifest)
     except SocError:
         diff = None
-    return {**{key: row[key] for key in row.keys() if key not in {"candidate_manifest", "tenant_id"}},
+    return {**{key: row[key] for key in row.keys() if key not in {"candidate_manifest", "tenant_id", "author_subject", "reviewer_subject"}},
             "policy": manifest.model_dump(mode="json"), "validation": inspect_manifest(core, manifest),
             "rule_diff": diff, "shadowed": shadowed_digest(c, row["agent_id"], row["candidate_digest"]),
             "stale": row["state"] in {"draft", "reviewed"} and row["base_version"] != active_version}
@@ -140,6 +174,7 @@ def policy_history(core, operator, agent_id):
 def create_draft(core, operator, agent_id, data, *, rollback=False):
     with core.db.write_store() as c:
         require_capability(c, operator, "manage")
+        subject = policy_subject(core, operator.operator_id)
         base = _base(c, agent_id, data.expected_version)
         source_version = None
         if rollback:
@@ -156,7 +191,7 @@ def create_draft(core, operator, agent_id, data, *, rollback=False):
         change_id = new_id()
         c.run(Statement.INSERT_POLICY_CHANGE,
                   (change_id, agent_id, base["version"], base["digest"], canonical_json(canonical), digest, source_version,
-                   operator.operator_id, now()))
+                   operator.operator_id, now(), subject))
         core.events.append(c, event_type="policy.draft_created", source="governance", actor_type="operator",
             actor_id=operator.operator_id, agent_id=agent_id, policy_version=base["version"],
             details={"change_id":change_id, "candidate_digest":digest, "source_version":source_version})
@@ -178,14 +213,18 @@ def review_draft(core, operator, change_id, data):
         row = _change(c, change_id, data.candidate_digest)
         if row["state"] != "draft":
             raise SocError("POLICY_CHANGE_NOT_DRAFT", 409)
-        if row["created_by"] == operator.operator_id:
+        reviewer = policy_subject(core, operator.operator_id)
+        author = policy_subject(core, row["created_by"])
+        if core.settings.production and row["author_subject"] != author:
+            raise SocError("POLICY_REVIEW_ACTOR_CHANGED", 409)
+        if row["created_by"] == operator.operator_id or (author is not None and reviewer == author):
             raise SocError("INDEPENDENT_REVIEW_REQUIRED", 409)
         _base(c, row["agent_id"], row["base_version"], row["base_digest"])
         manifest = manifest_from_row(row, "candidate_manifest", "candidate_digest")
         if data.verdict == "approve":
             require_supported(core, manifest)
         state = "reviewed" if data.verdict == "approve" else "rejected"
-        c.run(Statement.REVIEW_POLICY_CHANGE, (state, operator.operator_id, now(), change_id))
+        c.run(Statement.REVIEW_POLICY_CHANGE, (state, operator.operator_id, now(), change_id, reviewer))
         if state == "rejected":
             c.run(Statement.STOP_SHADOW_BY_CHANGE, (now(), row["agent_id"], change_id))
         core.events.append(c, event_type="policy.reviewed" if state == "reviewed" else "policy.rejected",
@@ -198,8 +237,11 @@ def activate_draft(core, operator, change_id, data):
     with core.db.write_store() as c:
         require_capability(c, operator, "manage")
         row = _change(c, change_id, data.candidate_digest)
-        if (row["state"] != "reviewed" or not row["reviewed_by"] or row["reviewed_by"] == row["created_by"]):
+        if (row["state"] != "reviewed" or not row["reviewed_by"] or row["reviewed_by"] == row["created_by"]
+                or (row["author_subject"] is not None and row["reviewer_subject"] == row["author_subject"])):
             raise SocError("POLICY_CHANGE_NOT_REVIEWED", 409)
+        policy_subject(core, operator.operator_id)
+        verify_review_actors(core, c, row)
         base = _base(c, row["agent_id"], row["base_version"], row["base_digest"])
         manifest = manifest_from_row(row, "candidate_manifest", "candidate_digest")
         require_supported(core, manifest)

@@ -35,7 +35,7 @@ class OperatorPrincipal:
                 "capabilities": sorted(self.capabilities)}
 
 
-def authenticate_operator(core, header):
+def authenticate_operator(core, header, *, audit_failure=True):
     token = bearer(header)
     if equal_secret(token, core.settings.admin_key):
         return OperatorPrincipal("bootstrap", "owner", True)
@@ -47,7 +47,8 @@ def authenticate_operator(core, header):
             if (row and hmac.compare_digest(row["secret_digest"], secret_digest(secret))
                     and row["revoked_at"] is None and row["expires_at"] > now() and row["role"] in CAPABILITIES):
                 return OperatorPrincipal(key_id, row["role"])
-    core.audit_unauthenticated("ADMIN_AUTH_REQUIRED")
+    if audit_failure:
+        core.audit_unauthenticated("ADMIN_AUTH_REQUIRED")
     raise SocError("AUTH_REQUIRED", 401)
 
 

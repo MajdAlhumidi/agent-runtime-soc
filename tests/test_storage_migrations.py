@@ -137,7 +137,7 @@ def test_populated_wal_upgrade_preserves_historical_rows_and_restores(tmp_path):
             ("0001", "baseline"), ("0002", "tenant_keys"), ("0003", "policy_shadowing"),
             ("0004", "credential_brokering"), ("0005", "audit_canonical_versioning"),
             ("0006", "dlp_policies"),
-            ("0007", "taint_provenance"), ("0008", "sequence_history"),
+            ("0007", "taint_provenance"), ("0008", "sequence_history"), ("0009", "parameter_policy"),
         ]
 
     raw.initialize()
@@ -204,7 +204,7 @@ def test_additive_shadow_migration_preserves_populated_tenant_store(tmp_path, mo
         latest = projected_rows(connection, domain)
         ledger = latest.pop("schema_migrations")
         assert ledger[:2] == rows.pop("schema_migrations")
-        assert [row[1] for row in ledger[2:]] == ["0003", "0004", "0005", "0006", "0007", "0008"]
+        assert [row[1] for row in ledger[2:]] == ["0003", "0004", "0005", "0006", "0007", "0008", "0009"]
         assert latest == rows
         assert connection.execute("SELECT COUNT(*) FROM policy_shadow_candidates").fetchone()[0] == 0
     assert journal_identity(verify_database(before)) == initial_journal
@@ -408,7 +408,7 @@ def test_tenant_schema_constraints_and_sensitive_registry(environment):
     with core.db.read() as connection:
         tables = domain_columns(connection)
         assert "tenant_id" not in tables.pop("schema_migrations")
-        assert len(tables) == 26 and SENSITIVE_COLUMNS.keys() <= tables.keys()
+        assert len(tables) == 27 and SENSITIVE_COLUMNS.keys() <= tables.keys()
         for name, columns in tables.items():
             tenant = next(col for col in connection.execute(f"PRAGMA table_info({name})") if col["name"] == "tenant_id")
             assert (tenant["type"], tenant["notnull"], tenant["dflt_value"], tenant["pk"]) == ("TEXT", 1, "'default'", 1)
@@ -430,7 +430,7 @@ def test_server_scope_isolated_under_colliding_keys(environment):
     original = client.post("/v1/tools/call", headers=auth, json=action).raise_for_status().json()
     decision_id = original["decision"]["decision_id"]
     with core.db.write() as connection:
-        for table in ("agents", "sessions", "decisions", "outcomes", "events"):
+        for table in ("agents", "policies", "sessions", "decisions", "outcomes", "events"):
             columns = ",".join(row["name"] for row in connection.execute(f"PRAGMA table_info({table})")
                                if row["name"] != "tenant_id")
             connection.execute(f"""INSERT INTO {table}(tenant_id,{columns})

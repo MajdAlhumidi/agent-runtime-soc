@@ -104,6 +104,7 @@ def test_policy_integrity_is_required_before_allow(environment):
     a, auth = register(client, admin)
     # A controlled corrupt-store fixture verifies fail-closed behavior, without any deployed system.
     with core.db.write() as c:
+        c.execute("DROP TRIGGER policy_version_no_update")  # Simulate out-of-band corruption.
         c.execute("UPDATE policies SET digest=? WHERE agent_id=?", ("0" * 64, a["agent_id"]))
     outcome = client.post("/v1/decisions",headers=auth,json=action(a["session_id"],"integrity-check")).json()
     assert outcome["decision"] == "DENY" and outcome["reason_code"] == "INVALID_POLICY"

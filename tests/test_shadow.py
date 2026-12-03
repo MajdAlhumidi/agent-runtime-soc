@@ -361,6 +361,7 @@ def test_corrupt_candidate_yields_unavailable_evidence_and_keeps_effective_polic
     altered = PolicyManifest.model_validate({"rules": []}).model_dump(mode="json")
     altered_digest = fingerprint(altered)
     with core.db.write() as connection:
+        connection.execute("DROP TRIGGER policy_change_candidate_immutable")  # Simulate out-of-band corruption.
         connection.execute(
             "UPDATE policy_changes SET candidate_manifest=?,candidate_digest=? WHERE change_id=?",
             (canonical_json(altered), altered_digest, candidate["change_id"]),

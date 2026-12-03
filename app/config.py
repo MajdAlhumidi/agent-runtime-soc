@@ -1,4 +1,7 @@
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+import json
+from types import MappingProxyType
 import os
 from pathlib import Path
 import re
@@ -38,6 +41,12 @@ class Settings:
     catalogue_url: str | None = None
     catalogue_secret_ref: str | None = field(default=None, repr=False)
     trusted_gateway_host: str | None = None
+    deployment_mode: str = "local"
+    policy_operator_subjects: Mapping[str, str] = field(default_factory=dict, repr=False)
+
+    @property
+    def production(self):
+        return self.deployment_mode == "production"
 
     def __post_init__(self):
         if len(self.admin_key) < 32:
@@ -57,6 +66,15 @@ class Settings:
         if self.trusted_gateway_host and (len(self.trusted_gateway_host) > 253
                 or not re.fullmatch(r"[a-z0-9]+(?:[.-][a-z0-9]+)*", self.trusted_gateway_host)):
             raise ValueError("Configure one exact trusted gateway hostname")
+        if self.deployment_mode not in {"local", "production"}:
+            raise ValueError("Set SOC_DEPLOYMENT_MODE to local or production")
+        subjects = self.policy_operator_subjects
+        if (not isinstance(subjects, Mapping) or len(subjects) > 256
+                or any(not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key)
+                       or not isinstance(subject, str) or not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", subject)
+                       for key, subject in subjects.items())):
+            raise ValueError("Invalid policy operator subject configuration")
+        object.__setattr__(self, "policy_operator_subjects", MappingProxyType(dict(subjects)))
         self.credential_references()
 
     def credential_references(self) -> dict[str, CredentialReference]:
@@ -81,6 +99,10 @@ class Settings:
 
     @classmethod
     def from_env(cls):
+        try:
+            subjects = json.loads(os.getenv("SOC_POLICY_OPERATOR_SUBJECTS") or "{}")
+        except (ValueError, RecursionError):
+            raise ValueError("Invalid policy operator subject configuration") from None
         return cls(
             db_path=Path(os.getenv("SOC_DB_PATH", "data/soc.sqlite3")),
             admin_key=os.getenv("SOC_ADMIN_KEY", ""),
@@ -94,4 +116,6 @@ class Settings:
             catalogue_url=os.getenv("SOC_CATALOGUE_URL"),
             catalogue_secret_ref=os.getenv("SOC_CATALOGUE_SECRET_REF"),
             trusted_gateway_host=os.getenv("SOC_TRUSTED_GATEWAY_HOST"),
+            deployment_mode=os.getenv("SOC_DEPLOYMENT_MODE", "production"),
+            policy_operator_subjects=subjects,
         )

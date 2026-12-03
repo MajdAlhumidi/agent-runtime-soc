@@ -123,9 +123,36 @@ class Statement(Enum):
             AND approval_id=?3
             AND consumed_at IS NULL
             AND expires_at>?4"""
-    ALLOW_DECISION = """UPDATE decisions SET decision='ALLOW',reason_code='POLICY_ALLOWED',state=?2,cost_units=?3,approval_id=?4, claimed_at=?5,updated_at=?6
+    ALLOW_DECISION = """UPDATE decisions SET decision='ALLOW',reason_code='POLICY_ALLOWED',state=?2,cost_units=?3,approval_id=?4, claimed_at=?5,updated_at=?6,rate_scope=?8
         WHERE tenant_id=?1
             AND decision_id=?7"""
+    TOOL_RATE_COUNTER = """SELECT policy_version,window_seconds,window_start,claims FROM tool_rate_counters
+        WHERE tenant_id=?1 AND agent_id=?2 AND scope_key=?3 AND tool_name=?4"""
+    SET_TOOL_RATE_COUNTER = """INSERT INTO tool_rate_counters
+        (tenant_id,agent_id,scope_key,tool_name,policy_version,window_seconds,window_start,claims)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+        ON CONFLICT(tenant_id,agent_id,scope_key,tool_name) DO UPDATE SET
+            policy_version=excluded.policy_version,window_seconds=excluded.window_seconds,
+            window_start=excluded.window_start,claims=excluded.claims"""
+    TOOL_RATE_CLAIM_COUNT = """SELECT COUNT(*) FROM (
+        SELECT 1 FROM decisions WHERE tenant_id=?1 AND agent_id=?2 AND rate_scope=?3 AND name=?4
+        AND claimed_at>=?5 AND claimed_at<?6 AND decision_id<>?7 LIMIT ?8
+    )"""
+    TOOL_RATE_AUDIT_COUNT = """SELECT COUNT(*) FROM (
+        SELECT 1 FROM decisions d WHERE d.tenant_id=?1 AND d.agent_id=?2 AND d.rate_scope=?3 AND d.name=?4
+        AND d.claimed_at>=?5 AND d.claimed_at<?6 AND d.decision_id<>?7 AND EXISTS (
+            SELECT 1 FROM events e WHERE e.tenant_id=d.tenant_id AND e.decision_id=d.decision_id
+            AND e.event_type='policy.decision' AND e.sequence_steps=1 AND e.seq<?9
+        ) LIMIT ?8
+    )"""
+    POLICY_REPLAY_EVENTS = """SELECT e.seq,e.occurred_at,e.payload,d.decision_id,d.session_id,d.task_id,d.request_id,
+            d.policy_version,d.dlp_version,d.taint_mask,d.kind,d.name,d.target,d.review_json,d.fingerprint,
+            s.approved_task,s.conversation_digest
+        FROM events e LEFT JOIN decisions d ON d.tenant_id=e.tenant_id AND d.decision_id=e.decision_id
+            AND d.agent_id=e.agent_id AND d.session_id=e.session_id
+        LEFT JOIN sessions s ON s.tenant_id=d.tenant_id AND s.agent_id=d.agent_id AND s.session_id=d.session_id
+        WHERE e.tenant_id=?1 AND e.agent_id=?2 AND e.seq<?3 AND e.event_type='policy.decision'
+        AND e.decision_id IS NOT NULL ORDER BY e.seq DESC LIMIT ?4"""
     PENDING_DECISION_APPROVAL = """SELECT *
         FROM approvals
         WHERE tenant_id=?1
@@ -214,10 +241,10 @@ class Statement(Enum):
         FROM dlp_policies WHERE tenant_id=?1 ORDER BY version DESC LIMIT 1"""
     INSERT_DLP_POLICY = "INSERT INTO dlp_policies(tenant_id,version,actions,digest) VALUES(?1,?2,?3,?4)"
     POLICY_CHANGE_HISTORY = "SELECT * FROM policy_changes WHERE tenant_id=?1 AND agent_id=?2 ORDER BY created_at DESC LIMIT 100"
-    INSERT_POLICY_CHANGE = """INSERT INTO policy_changes(tenant_id,change_id,agent_id,base_version,base_digest,candidate_manifest, candidate_digest,source_version,state,created_by,created_at)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'draft',?9,?10)"""
+    INSERT_POLICY_CHANGE = """INSERT INTO policy_changes(tenant_id,change_id,agent_id,base_version,base_digest,candidate_manifest, candidate_digest,source_version,state,created_by,created_at,author_subject)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'draft',?9,?10,?11)"""
     POLICY_CHANGE_BY_ID = "SELECT * FROM policy_changes WHERE tenant_id=?1 AND change_id=?2"
-    REVIEW_POLICY_CHANGE = "UPDATE policy_changes SET state=?2,reviewed_by=?3,reviewed_at=?4 WHERE tenant_id=?1 AND change_id=?5"
+    REVIEW_POLICY_CHANGE = "UPDATE policy_changes SET state=?2,reviewed_by=?3,reviewed_at=?4,reviewer_subject=?6 WHERE tenant_id=?1 AND change_id=?5"
     ACTIVATE_POLICY_CHANGE = """UPDATE policy_changes SET state='activated',activated_by=?2,activated_at=?3,activated_version=?4
         WHERE tenant_id=?1
             AND change_id=?5"""

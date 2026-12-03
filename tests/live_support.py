@@ -17,7 +17,7 @@ def live_server(tmp_path):
     base = f"http://127.0.0.1:{port}"
     admin_key = secrets.token_urlsafe(32)
     env = dict(os.environ, SOC_ADMIN_KEY=admin_key, SOC_DB_PATH=str(tmp_path/"live.sqlite3"),
-               SOC_ENABLE_EXTERNAL_LLM="0", SOC_ENABLE_EXTERNAL_ANALYST="0", PYTHONUNBUFFERED="1", LANGSMITH_TRACING="false")
+               SOC_DEPLOYMENT_MODE="local", SOC_ENABLE_EXTERNAL_LLM="0", SOC_ENABLE_EXTERNAL_ANALYST="0", PYTHONUNBUFFERED="1", LANGSMITH_TRACING="false")
     project_root = Path(__file__).resolve().parents[1]
     with (tmp_path/"server.log").open("wb") as log:
         process = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.main:create_app", "--factory", "--host", "127.0.0.1", "--port", str(port), "--no-access-log"],

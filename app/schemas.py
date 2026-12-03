@@ -3,6 +3,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, mo
 from .security import canonical_json
 from .guardrails import validate_identifier
 from .sequence_policy import SequencePolicy
+from .policy_validation import MAX_POLICY_BYTES, ParameterPolicy
 
 
 Identifier = Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$"), AfterValidator(validate_identifier)]
@@ -46,6 +47,13 @@ class PolicyRule(Contract):
     taint_conditions: list[TaintCondition] = Field(default_factory=list, max_length=3, exclude_if=lambda value: not value)
     lethal_trifecta: TaintEffect | None = Field(default=None, exclude_if=lambda value: value is None)
     sequence_policy: SequencePolicy | None = Field(default=None, exclude_if=lambda value: value is None)
+    parameter_policy: ParameterPolicy | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def tool_parameter_policy(self):
+        if self.parameter_policy is not None and self.kind != "tool":
+            raise ValueError("Parameter policies require a tool rule")
+        return self
 
 
 class PolicyManifest(Contract):
@@ -56,6 +64,10 @@ class PolicyManifest(Contract):
         keys = [(r.kind, r.name) for r in self.rules]
         if len(keys) != len(set(keys)):
             raise ValueError("Each action kind and name must have a single policy rule")
+        # Retain support for old manifests whose optional fields predate this limit.
+        if (any(rule.parameter_policy is not None for rule in self.rules)
+                and len(canonical_json(self.model_dump(mode="json")).encode("utf-8")) > MAX_POLICY_BYTES):
+            raise ValueError("Parameterized manifest exceeds the size limit")
         return self
 
 
@@ -117,6 +129,54 @@ class OperatorCreate(Contract):
 class PolicyDraftRequest(Contract):
     expected_version: Annotated[int, Field(strict=True, ge=1)]
     policy: PolicyManifest
+
+
+class PolicyFile(Contract):
+    format: Literal["yaml", "json"]
+    content: Annotated[str, Field(strict=True, min_length=1, max_length=MAX_POLICY_BYTES)]
+
+
+class PolicyFilePreview(PolicyFile):
+    limit: Annotated[int, Field(strict=True, ge=1, le=500)] = 100
+    before: Annotated[int, Field(strict=True, ge=1, le=9_223_372_036_854_775_807)] = 9_223_372_036_854_775_807
+
+
+class PolicyPreviewValidation(BaseModel):
+    supported: bool
+    errors: list[str]
+    warnings: list[str]
+    rule_count: int
+    sequence_predicates: int | None = None
+
+
+class PolicyRuleChange(BaseModel):
+    kind: Kind
+    name: str
+    change: Literal["added", "removed", "modified"]
+    before: PolicyRule | None
+    after: PolicyRule | None
+
+
+class PolicyReplayCounts(BaseModel):
+    would_allow: int
+    would_deny: int
+    would_require_approval: int
+    unavailable: int
+
+
+class PolicyFilePreviewResult(BaseModel):
+    operation: Literal["validate", "diff", "dry-run"]
+    active_version: int
+    candidate_digest: str
+    validation: PolicyPreviewValidation
+    rule_diff: list[PolicyRuleChange] | None = None
+    observations: int | None = None
+    results: PolicyReplayCounts | None = None
+    before: int | None = None
+
+
+class PolicyFileDraft(PolicyFile):
+    expected_version: Annotated[int, Field(strict=True, ge=1)]
 
 
 class PolicyRollbackRequest(Contract):

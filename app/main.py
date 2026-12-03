@@ -1,5 +1,6 @@
 from typing import Annotated, Literal
 import asyncio
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 import time
@@ -20,7 +21,7 @@ from .schemas import (ActionRequest, AgentCreate, ApprovalRequest, AuditVerifica
                       DLPPolicyUpdate, DLPPolicyView,
                       SessionCreate, SessionStateRequest, ToolCall, Identifier, IncidentStatusRequest,
                       MemoryReadRequest, MemoryWriteRequest, RuntimeObservation, RuntimeIngest, ProvenanceReceipt, AnalystRequest, OperatorCreate,
-                      PolicyDraftRequest, PolicyRollbackRequest, PolicyReviewRequest, PolicyActivateRequest, ResponsePolicyRequest,
+                      PolicyDraftRequest, PolicyFileDraft, PolicyFilePreview, PolicyFilePreviewResult, PolicyRollbackRequest, PolicyReviewRequest, PolicyActivateRequest, ResponsePolicyRequest,
                       ShadowCandidateRequest, ShadowCandidateView)
 from .actions import ChatRequest
 from .gateways.tools import ToolGateway
@@ -31,9 +32,10 @@ from .cases import list_decisions, timeline
 from .analyst import summarize
 from .integrations.wazuh import export_events, export_events_csv
 from .security import canonical_json, now
-from .identity import (OperatorPrincipal, operator_active, list_operators, issue_operator, revoke_operator,
+from .identity import (OperatorPrincipal, authenticate_operator, operator_active, list_operators, issue_operator, revoke_operator,
                        require_capability, require_session_scope)
 from .governance import policy_history, create_draft, review_draft, activate_draft
+from .policy_files import load_policy_file, preview_policy
 from .shadow import select_candidate, stop_candidate
 from .shadow_report import ShadowGroup, ShadowReport, build_shadow_report, shadow_report_csv
 from .response import set_response_policy
@@ -50,6 +52,22 @@ def require_admin(request: Request):
     operator = core_for(request).authenticate_admin(request.headers.get("authorization"))
     request.state.operator = operator
     return operator
+
+
+def require_preview_reader(request: Request):
+    # Preview failures also stay read-only, including invalid credentials.
+    operator = authenticate_operator(core_for(request), request.headers.get("authorization"), audit_failure=False)
+    if "read" not in operator.capabilities:
+        raise SocError("OPERATOR_PERMISSION_REQUIRED", 403)
+    return operator
+
+
+def audit_direct_rejection(core, code, operator=None):
+    actor = operator if code != "AUTH_REQUIRED" else None
+    with core.db.write_store() as c:
+        core.events.append(c, event_type="policy.direct_update_rejected", source="governance",
+            actor_type="operator" if actor else "unauthenticated", actor_id=actor.operator_id if actor else None,
+            reason_code=code, details={"deployment_mode": core.settings.deployment_mode})
 
 
 def require_agent(request: Request):
@@ -72,6 +90,7 @@ def capability(*accepted):
 
 Owner = Annotated[OperatorPrincipal, Depends(capability("manage"))]
 Reader = Annotated[OperatorPrincipal, Depends(capability("read"))]
+PreviewReader = Annotated[OperatorPrincipal, Depends(require_preview_reader)]
 SessionReader = Annotated[OperatorPrincipal, Depends(capability("read", "read_sessions"))]
 SessionIssuer = Annotated[OperatorPrincipal, Depends(capability("issue_sessions"))]
 Responder = Annotated[OperatorPrincipal, Depends(capability("respond"))]
@@ -96,7 +115,13 @@ class RequestBounds:
                 return
             body.extend(message.get("body", b""))
             if len(body) > self.maximum:
-                await JSONResponse({"error": {"code": "REQUEST_TOO_LARGE", "decision": "DENY"}}, status_code=413)(scope, receive, send)
+                code, status = "REQUEST_TOO_LARGE", 413
+                if scope["method"] == "PUT" and re.fullmatch(r"/admin/agents/[^/]+/policy", scope["path"]):
+                    try:
+                        await asyncio.to_thread(audit_direct_rejection, scope["app"].state.core, code)
+                    except StoreUnavailable:
+                        code, status = "AUDIT_WRITE_FAILED", 503
+                await JSONResponse({"error": {"code": code, "decision": "DENY"}}, status_code=status)(scope, receive, send)
                 return
             if not message.get("more_body"):
                 break
@@ -159,9 +184,23 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
         response.headers["X-Frame-Options"] = "DENY"
         return response
 
+    def route_name(request):
+        return getattr(request.scope.get("route"), "name", None)
+
+    def error_response(code, status):
+        return JSONResponse({"error": {"code": code, "decision": "DENY"}}, status_code=status)
+
     @app.exception_handler(SocError)
     async def soc_error(request, exc):
-        operator = getattr(request.state,"operator",None)
+        if route_name(request) == "policy_file_preview":
+            return error_response(exc.code, exc.status)
+        operator = getattr(request.state, "operator", None)
+        if route_name(request) == "replace_policy":
+            try:
+                await asyncio.to_thread(audit_direct_rejection, core_for(request), exc.code, operator)
+            except StoreUnavailable:
+                return error_response("AUDIT_WRITE_FAILED", 503)
+            return error_response(exc.code, exc.status)
         if operator and (request.method in {"POST","PUT","PATCH","DELETE"} or exc.code == "OPERATOR_PERMISSION_REQUIRED"):
             try:
                 core = core_for(request)
@@ -180,7 +219,13 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request, exc):
+        if route_name(request) == "policy_file_preview":
+            return error_response("INVALID_REQUEST", 422)
         try:
+            if route_name(request) == "replace_policy":
+                await asyncio.to_thread(audit_direct_rejection, core_for(request), "INVALID_REQUEST",
+                                        getattr(request.state, "operator", None))
+                return error_response("INVALID_REQUEST", 422)
             core=core_for(request)
             principal=getattr(request.state,"principal",None)
             operator=getattr(request.state,"operator",None)
@@ -275,9 +320,16 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
     def revoke(key_id: str, request: Request, operator: Owner):
         return core_for(request).revoke(key_id, operator)
 
-    @app.put("/admin/agents/{agent_id}/policy")
-    def replace_policy(agent_id: str, data: PolicyManifest, request: Request, operator: Owner):
+    @app.put("/admin/agents/{agent_id}/policy", summary="Local compatibility policy update")
+    def replace_policy(agent_id: Identifier, data: PolicyManifest, request: Request, operator: Owner):
         return core_for(request).set_policy(agent_id, data, operator)
+
+    @app.post("/admin/agents/{agent_id}/policy/{operation}", response_model=PolicyFilePreviewResult,
+              response_model_exclude_unset=True)
+    def policy_file_preview(agent_id: Identifier, operation: Literal["validate", "diff", "dry-run"],
+                            data: PolicyFilePreview, request: Request, operator: PreviewReader):
+        """Preview a versioned YAML or JSON file from a read-only snapshot."""
+        return preview_policy(core_for(request), operator, agent_id, operation, data)
 
     @app.get("/admin/agents/{agent_id}/policies")
     def policies(agent_id: str, request: Request, operator: Reader):
@@ -310,6 +362,12 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
     def policy_draft(agent_id: str, data: PolicyDraftRequest, request: Request, operator: Owner):
         return create_draft(core_for(request), operator, agent_id, data)
 
+    @app.post("/admin/agents/{agent_id}/policy-drafts/file", status_code=201)
+    def policy_file_draft(agent_id: Identifier, data: PolicyFileDraft, request: Request, operator: Owner):
+        """Stage a versioned YAML or JSON policy file for independent review."""
+        draft = PolicyDraftRequest(expected_version=data.expected_version, policy=load_policy_file(data))
+        return create_draft(core_for(request), operator, agent_id, draft)
+
     @app.post("/admin/agents/{agent_id}/policy-rollbacks", status_code=201)
     def rollback_draft(agent_id: str, data: PolicyRollbackRequest, request: Request, operator: Owner):
         return create_draft(core_for(request), operator, agent_id, data, rollback=True)
@@ -319,6 +377,7 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
         return review_draft(core_for(request), operator, change_id, data)
 
     @app.post("/admin/policy-changes/{change_id}/activate")
+    @app.post("/admin/policy-changes/{change_id}/publish", summary="Publish a reviewed immutable policy")
     def activate_policy_change(change_id: str, data: PolicyActivateRequest, request: Request, operator: Owner):
         return activate_draft(core_for(request), operator, change_id, data)
 

@@ -14,7 +14,7 @@ from .events import EventCollector
 from .guardrails import inspect_dlp, inspect_for_core
 from .identity import authenticate_operator, require_capability, require_session_scope, credential_status
 from .response import apply_budget_containment
-from .governance import shadowed_digest
+from .governance import inspect_manifest, shadowed_digest, verified_manifest
 from .shadow import record_evaluation
 from .provenance import (ALL_TAINT, Source, evidence, external_egress, labels, policy_restriction,
                          request_evidence, scope_key, session_mask, store_evidence, taint_context_changed, taint_relevance)
@@ -23,6 +23,7 @@ from .schemas import (ActionRequest, AgentCreate, AgentSecurityContext, PolicyDe
 from .security import (bearer, canonical_json, fingerprint, issue_key,
                        new_id, now, secret_digest, split_key)
 from .sequence_policy import SequenceHistory, binding_matches
+from .policy_validation import ToolRateWindow, rate_scope
 from .storage.statements import Statement
 
 
@@ -139,6 +140,11 @@ class SecurityCore:
             raise SocError("SENSITIVE_METADATA_BLOCKED", 422)
         with self.db.write_store() as c:
             require_capability(c, operator, "manage")
+            if self.settings.production and data.policy.rules:
+                raise SocError("REVIEWED_POLICY_REQUIRED", 403)
+            if (any(rule.parameter_policy is not None for rule in data.policy.rules)
+                    and not inspect_manifest(self, data.policy)["supported"]):
+                raise SocError("POLICY_CONTAINS_UNSUPPORTED_RULES", 422)
             c.run(Statement.INSERT_AGENT, (agent_id, data.name, data.framework,
                       canonical_json(sorted(set(data.integrations))), "active", 1, now()))
             c.run(Statement.INSERT_POLICY, (agent_id, 1, canonical_json(manifest), fingerprint(manifest), now()))
@@ -187,6 +193,11 @@ class SecurityCore:
             return {**replacement, "agent_id":row["agent_id"], "revoked_key_id":key_id}
 
     def set_policy(self, agent_id, policy: PolicyManifest, operator):
+        if self.settings.production:
+            raise SocError("REVIEWED_POLICY_REQUIRED", 403)
+        if (any(rule.parameter_policy is not None for rule in policy.rules)
+                and not inspect_manifest(self, policy)["supported"]):
+            raise SocError("POLICY_CONTAINS_UNSUPPORTED_RULES", 422)
         manifest = policy.model_dump(mode="json")
         if inspect_for_core(self, manifest):
             raise SocError("SENSITIVE_METADATA_BLOCKED", 422)
@@ -203,7 +214,8 @@ class SecurityCore:
             c.run(Statement.SET_POLICY_VERSION, (version, agent_id))
             c.run(Statement.STOP_SHADOW_FOR_AGENT, (now(), agent_id))
             self.events.append(c, event_type="policy.updated", source="registry", actor_type="operator", actor_id=operator.operator_id,
-                               agent_id=agent_id, policy_version=version, reason_code="OWNER_DIRECT_UPDATE")
+                               agent_id=agent_id, policy_version=version, reason_code="OWNER_DIRECT_UPDATE",
+                               details={"deployment_mode": self.settings.deployment_mode})
         return {"agent_id": agent_id, "policy_version": version}
 
     def create_session(self, data: SessionCreate, operator):
@@ -269,10 +281,7 @@ class SecurityCore:
 
     @staticmethod
     def _manifest(session):
-        manifest = PolicyManifest.model_validate_json(session["manifest"])
-        if not hmac.compare_digest(fingerprint(manifest.model_dump(mode="json")), session["digest"]):
-            raise ValueError("Policy integrity check failed")
-        return manifest
+        return verified_manifest(session["manifest"], session["digest"])
 
     @staticmethod
     def _rule(session, action):
@@ -286,7 +295,8 @@ class SecurityCore:
         self.events.append(c, event_type="policy.decision", source="security_core",
                            actor_type="agent" if principal else "unauthenticated", request_id=action.request_id,
                            decision="DENY", reason_code=reason, **fields)
-        return Authorization(PolicyDecision(request_id=action.request_id, decision="DENY", state="denied", reason_code=reason))
+        return Authorization(PolicyDecision(request_id=action.request_id, decision="DENY", state="denied", reason_code=reason,
+                                            policy_version=session["policy_version"] if session is not None else None))
 
     def _response(self, c, row, *, replayed=False, reason=None):
         session = c.run(Statement.SESSION_BUDGET, (row["session_id"],)).fetchone()
@@ -449,6 +459,19 @@ class SecurityCore:
             sequence_binding = sequence.binding if sequence is not None else None
             if existing is not None and not binding_matches(existing["sequence_binding"], sequence_binding):
                 return self._deny(c, principal, session, action, digest, existing, "SEQUENCE_CONTEXT_CHANGED", **decision_evidence)
+            parameters = rule.parameter_policy
+            captured = now()
+            limit = parameters.rate_limit if parameters is not None else None
+            if parameters is not None:
+                destination = self.settings.catalogue_url if action.name == STORE_CATALOG_LOOKUP else None
+                denial = parameters.denial(action.arguments, destination)
+                if denial:
+                    return self._deny(c, principal, session, action, digest, existing, denial, **decision_evidence)
+            if limit is not None:
+                window = ToolRateWindow(c, session, action.name, captured=captured)
+                rate_count = window.count(limit)
+                if rate_count >= limit.max_calls:
+                    return self._deny(c, principal, session, action, digest, existing, "TOOL_RATE_LIMITED", **decision_evidence)
             cost = action_cost(action, rule.cost_units)
             first_decision = existing is None
             approval_required = (sequence is not None or restriction is not None or rule.require_approval
@@ -493,9 +516,12 @@ class SecurityCore:
                     agent_id=principal.agent_id, session_id=session["session_id"], task_id=session["task_id"],
                     request_id=action.request_id, decision_id=existing["decision_id"], policy_version=session["policy_version"],
                     details={"approval_id": approval_id})
+            if claim and limit is not None:
+                window.consume(limit, rate_count)
             state = "claimed" if claim else "reserved"
+            scope = rate_scope(session) if claim and action.kind == "tool" else None
             c.run(Statement.ALLOW_DECISION,
-                      (state, cost, approval_id, now() if claim else None, now(), existing["decision_id"]))
+                      (state, cost, approval_id, captured if claim else None, now(), existing["decision_id"], scope))
             row = c.run(Statement.DECISION_BY_ID, (existing["decision_id"],)).fetchone()
             event_id = self._decision_event(c, row, principal, session, **decision_evidence)
             if first_decision and dlp_operation == "mask":
