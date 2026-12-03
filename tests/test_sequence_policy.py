@@ -322,10 +322,20 @@ def test_sequence_overflow_denies_and_uses_covering_index(environment):
                                   agent_id=agent["agent_id"], session_id=sid, decision_id=f"fixture-claim-{i}",
                                   sequence_session=session, sequence_steps=STEP_BITS[Step.CLAIMED])
     with core.db.read() as c:
-        query = c.execute("EXPLAIN QUERY PLAN " + Statement.SEQUENCE_HISTORY.value, (
+        parameters = (
             "default", agent["agent_id"], history_scope(session), 0, events.now(), MAX_HISTORY_EVENTS + 1,
-        )).fetchall()
-        assert len(query) == 1 and "COVERING INDEX events_sequence_window" in query[0][3]
+        )
+        sql = Statement.SEQUENCE_HISTORY.value
+        query = c.execute("EXPLAIN QUERY PLAN " + sql, parameters).fetchall()
+        assert len(query) == 1 and "INDEX events_sequence_window" in query[0][3]
+        # SQLite versions can omit "COVERING" for expression indexes. Assert
+        # that all data reads use the index cursor, even with a deferred table seek.
+        index_page, = c.execute("SELECT rootpage FROM sqlite_schema WHERE name='events_sequence_window'").fetchone()
+        program = c.execute("EXPLAIN " + sql, parameters).fetchall()
+        index_cursors = {row["p1"] for row in program if row["opcode"] == "OpenRead" and row["p2"] == index_page}
+        reads = [(row["opcode"], row["p1"]) for row in program
+                 if row["opcode"] in {"Column", "Rowid", "IdxRowid", "SeekRowid", "FinishSeek", "Rewind", "Next", "Prev"}]
+        assert len(index_cursors) == 1 and reads and all(cursor in index_cursors for _, cursor in reads), reads
     denied = tool(client, auth, sid, "history-overflow")
     blocked(denied, "SEQUENCE_HISTORY_LIMIT")
     assert claims(core, denied["decision"]["decision_id"]) == 0
