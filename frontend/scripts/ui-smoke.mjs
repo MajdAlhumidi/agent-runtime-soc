@@ -165,6 +165,7 @@ try {
 
   await page.getByTestId('nav-governance').click();
   await page.getByTestId('policy-editor').waitFor();
+  await page.getByTestId('mcp-registry').getByText('No reviewed MCP tools.',{exact:true}).waitFor();
   const candidate=JSON.parse(await page.getByTestId('policy-editor').inputValue());
   const memoryRule=candidate.rules.find(rule=>rule.name==='memory_write');
   memoryRule.tasks=['support'];

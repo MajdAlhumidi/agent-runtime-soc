@@ -101,6 +101,7 @@ For a non-interactive synthetic smoke demo, use `.\scripts\demo.ps1 -AutoApprove
 8. **Session provenance**. Review active taint in **Agents**, and the bound snapshot in **Approvals** or a decision trace. Govern deterministic taint conditions through the policy workflow. [Provenance and taint guide](docs/provenance.md)
 9. **Sequence policy**. Add ordered steps or count thresholds to a rule in **Policy Governance** and compare results in **Shadow Report** before promotion. [Rule schema, operation, and recovery](docs/sequence-policy.md)
 10. **Parameter policy and policy files**. Constrain canonical tool arguments, review a YAML or JSON candidate, and publish an immutable version. [Policy file format, CLI, and production enrollment](docs/parameter-policy.md)
+11. **MCP registry**. Review upstream server identities and exact tool descriptors, inspect quarantine evidence, and publish replacement pins. [MCP setup, API, and recovery](docs/mcp-registry.md)
 
 | Local operator role | Capabilities |
 |---|---|

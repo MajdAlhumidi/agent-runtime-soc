@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Phase 2.5 MCP registry and descriptor pinning
+
+- Require reviewed, tenant-scoped upstream MCP server identities and immutable SHA-256 tool pins. Bind the live descriptor version to MCP decisions and single-use approvals.
+- Quarantine descriptor drift and invalidate unclaimed decisions atomically. Releasing a pin requires review, a justification, and a new version.
+- Add bounded MCP metadata and output handling, signal-only injection evidence, external-tool provenance, console visibility, and verified WAL recovery in migration `0010`. See the [MCP registry guide](docs/mcp-registry.md).
+
 ### Phase 2.4 parameter policy and policy-as-code
 
 - Validate canonical tool arguments with bounded JSON Schema, URL rules, Rust regex, and atomic per-tool quota enforcement across conversation leases.

@@ -415,7 +415,8 @@ def check_parameter_policy_boundaries(modules):
             and gate in set(ast.walk(node)) for node in ast.walk(function)
         ):
             raise ValueError("Production policy registration and replacement must require independent review")
-    check_call(modules, "app/governance.py", "review_draft", "SocError", "INDEPENDENT_REVIEW_REQUIRED")
+    check_call(modules, "app/governance.py", "review_draft", "independent_reviewer", None)
+    check_call(modules, "app/governance.py", "independent_reviewer", "SocError", "INDEPENDENT_REVIEW_REQUIRED")
     check_call(modules, "app/governance.py", "activate_draft", "verify_review_actors", None)
     check_call(modules, "app/governance.py", "activate_draft", "_base", None)
     check_call(modules, "app/main.py", "soc_error", "asyncio.to_thread", None)
@@ -437,6 +438,64 @@ def check_parameter_policy_boundaries(modules):
         if not names <= registered.get(table, set()):
             raise ValueError(f"Sensitive policy or rate fields missing from registry: {table}")
     print("Parameter policies use immutable versions, reviewed production writes and atomic tool quotas")
+
+
+def check_mcp_boundaries(modules):
+    registrations = migration_registrations(modules)
+    if len(registrations) < 10 or (ast.literal_eval(registrations[9].elts[0]),
+        ast.unparse(registrations[9].elts[2])) != ("0010", "v0010.apply"):
+        raise ValueError("MCP registry requires migration 0010")
+    migration = modules["app/storage/migrations/v0010.py"]
+    sql = " ".join(node.value for node in ast.walk(migration)
+                   if isinstance(node, ast.Constant) and isinstance(node.value, str))
+    for guard in ("PRIMARY KEY(tenant_id,server_id)", "PRIMARY KEY(tenant_id,alias,version)",
+                  "FOREIGN KEY(tenant_id,alias,version,descriptor_digest)", "MCP_RECORD_IMMUTABLE",
+                  "mcp_pin_candidate_immutable"):
+        if guard not in sql:
+            raise ValueError(f"Missing MCP storage safeguard: {guard}")
+
+    core = modules["app/core.py"]
+    authorize = next(node for node in ast.walk(core) if isinstance(node, ast.FunctionDef) and node.name == "authorize")
+    transaction = next((node for node in authorize.body if isinstance(node, ast.With)
+                        and ast.unparse(node.items[0].context_expr) == "self.db.write_store()"), None)
+    gate = find_call(core, "authorize", "self._mcp_gate", None)
+    if transaction is None or gate is None or gate not in set(ast.walk(transaction)):
+        raise ValueError("MCP proof must be rechecked in the claim transaction")
+    if gate.lineno >= statement_line(authorize, "CHARGE_ACTIVE_SESSION"):
+        raise ValueError("MCP proof must be checked before charging budget or consuming approvals")
+    verify_pin = find_call(core, "_mcp_gate", "observation.matches", None)
+    quarantine = find_call(core, "_mcp_gate", "quarantine_tool", None)
+    if verify_pin is None or quarantine is None or verify_pin.lineno >= quarantine.lineno:
+        raise ValueError("Stale MCP proof may not quarantine a replacement pin")
+    create = next(node for node in ast.walk(core) if isinstance(node, ast.FunctionDef) and node.name == "_create_decision")
+    if statement_line(create, "INSERT_DECISION") >= statement_line(create, "MCP_BIND_DECISION"):
+        raise ValueError("MCP evidence must bind to a durable decision")
+    for name in ("authorize", "approve", "_claimed_row"):
+        function = next(node for node in ast.walk(core) if isinstance(node, ast.FunctionDef) and node.name == name)
+        statement_line(function, "MCP_ACTIVE_DECISION_PIN")
+
+    gateway = "app/gateways/tools.py"
+    order = [check_call(modules, gateway, "_call_mcp", call, None) for call in (
+        "self._probe_mcp", "self.core.authorize", "self.core.claim_active", "connection.invoke", "self.core.finish",
+    )]
+    if order != sorted(order):
+        raise ValueError("MCP invocation must follow live proof and a committed current claim")
+    check_call(modules, gateway, "_call_mcp", "evidence", None)
+    check_call(modules, gateway, "discover", "quarantine_tool", None)
+    admission = check_call(modules, "app/gateways/mcp_upstream.py", "discover", "configured_endpoint", None)
+    inventory = check_call(modules, "app/gateways/mcp_upstream.py", "discover", "connection.read_inventory", None)
+    if admission >= inventory:
+        raise ValueError("MCP endpoint admission must precede the protocol handshake")
+    check_call(modules, "app/gateways/mcp_upstream.py", "read_inventory", "MCPFailure", "MCP_SERVER_IDENTITY_MISMATCH")
+    check_call(modules, "app/gateways/mcp_upstream.py", "_post", "_decode_frame", None)
+    check_call(modules, "app/gateways/mcp_upstream.py", "_decode_frame", "json.loads", None)
+    check_call(modules, "app/gateways/mcp_upstream.py", "verify", "hmac.compare_digest", None)
+    check_call(modules, "app/mcp_registry.py", "quarantine_tool", "invalidate_unclaimed", None)
+    check_call(modules, "app/mcp_registry.py", "quarantine_tool", "core.events.append", None)
+    check_call(modules, "app/governance.py", "review_mcp_pin", "independent_reviewer", None)
+    for call in ("has_independent_review", "verify_review_actors", "_verify_mcp_change", "invalidate_unclaimed"):
+        check_call(modules, "app/governance.py", "publish_mcp_pin", call, None)
+    print("MCP tools require bounded live proof, durable pinned claims, quarantine and independently reviewed activation")
 
 
 def main() -> int:
@@ -464,6 +523,7 @@ def main() -> int:
         check_provenance_boundaries(modules)
         check_sequence_boundaries(modules)
         check_parameter_policy_boundaries(modules)
+        check_mcp_boundaries(modules)
     except ValueError as exc:
         print(exc)
         return 1

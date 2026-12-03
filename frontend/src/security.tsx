@@ -224,6 +224,39 @@ function PolicyChangeCard({change,operator,shadow,busy,mutate}:{
   </article>;
 }
 
+type McpPin={alias:string;server_id:string;server_name:string;server_version:string;
+  active_version:number;status:'active'|'quarantined';descriptor_digest:string;quarantine_event_id:string|null};
+type McpChange={change_id:string;alias:string;state:string;candidate_digest:string;base_version:number|null};
+type McpRegistry={pins:McpPin[];changes:McpChange[]};
+
+function McpRegistryPanel(props:SharedProps){
+  const [reload,setReload]=useState(0);
+  const {data,loading,failure}=useRemote<McpRegistry>(props,'/admin/mcp/registry',reload);
+  const pending=data?.changes.filter(change=>change.state==='draft'||change.state==='reviewed')??[];
+  return <Panel title="MCP registry" icon="shield"
+    action={<button type="button" className="secondary" disabled={loading} onClick={()=>setReload(value=>value+1)}>Reload registry</button>}>
+    <div className="security-body" data-testid="mcp-registry">
+      <RemoteWarning failure={failure} onRetry={()=>setReload(value=>value+1)}/>
+      {data?.pins.length?<div className="table-scroll"><table>
+        <thead><tr><th>Tool</th><th>Server</th><th>Pin</th><th>Status</th></tr></thead>
+        <tbody>{data.pins.map(pin=><tr key={pin.alias}>
+          <td><strong>{pin.alias}</strong></td>
+          <td>{pin.server_name} <span className="muted-text">{pin.server_version}</span></td>
+          <td><strong>v{pin.active_version}</strong> <code title={pin.descriptor_digest}>{short(pin.descriptor_digest)}</code></td>
+          <td><Badge value={pin.status}/>{pin.quarantine_event_id&&
+            <div className="small muted-text">Evidence <code title={pin.quarantine_event_id}>{short(pin.quarantine_event_id)}</code></div>}
+          </td>
+        </tr>)}</tbody>
+      </table></div>:!failure&&<Empty>{loading?'Loading MCP registry…':'No reviewed MCP tools.'}</Empty>}
+      {pending.length>0&&<details><summary>Pending pin changes ({pending.length})</summary>
+        <ul>{pending.map(change=><li key={change.change_id}>
+          {change.alias} <Badge value={change.state}/> <code title={change.candidate_digest}>{short(change.candidate_digest)}</code>
+        </li>)}</ul>
+      </details>}
+    </div>
+  </Panel>;
+}
+
 export function GovernanceView(props:SharedProps){
   const [selected,setSelected]=useState(''),[reload,setReload]=useState(0),[busy,setBusy]=useState(false);
   const agentId=props.agents.some(a=>a.agent_id===selected)?selected:props.agents[0]?.agent_id||'';
@@ -280,7 +313,10 @@ export function GovernanceView(props:SharedProps){
       setPreview(null);
     }catch(error){report(props,error);}finally{setBusy(false);}
   }
-  if(!props.agents.length)return <Panel title="Policy governance" icon="governance"><Empty>Register an agent first. Policy review is scoped to that agent.</Empty></Panel>;
+  if(!props.agents.length)return <div>
+    <Panel title="Policy governance" icon="governance"><Empty>Register an agent to review its policy.</Empty></Panel>
+    <McpRegistryPanel {...props}/>
+  </div>;
   return <div data-testid="governance-view"><RemoteWarning failure={failure} onRetry={()=>setReload(x=>x+1)}/><div className="context-banner"><div><span className="eyebrow">POLICY CHANGE CONTROL</span><h2>Draft, review, activate</h2><p>Review is bound to the candidate digest and current base version. Rollback creates a new monotonic revision; existing approvals cannot authorize a changed policy.</p></div><Badge value={props.me.role}/></div><div className="governance-steps"><div className="governance-step"><span className="agent-avatar"><Icon name="terminal" size={19}/></span><div><strong>01 · Create draft</strong><small>Owner proposes exact rules</small></div></div><div className="governance-step"><span className="agent-avatar"><Icon name="approval" size={19}/></span><div><strong>02 · Independent review</strong><small>Different authorized credential</small></div></div><div className="governance-step"><span className="agent-avatar"><Icon name="shield" size={19}/></span><div><strong>03 · Activate version</strong><small>Owner commits reviewed candidate</small></div></div></div><Panel title="Agent policy" icon="governance" action={<select aria-label="Select policy agent" value={agentId} disabled={busy} onChange={e=>{setSelected(e.target.value);setEditor(null);setPreview(null);}}>{props.agents.map(a=><option key={a.agent_id} value={a.agent_id}>{a.name}</option>)}</select>}>
     {!current?<Empty>{loading?'Loading policy history…':'Policy history unavailable.'}</Empty>:<div className="security-body"><div className="split"><div><span className="eyebrow">ACTIVE POLICY</span><h3>Version {current.active_version}</h3><code>{active?.digest}</code></div>{active&&<Badge value={active.validation.supported?'supported':'needs_attention'}/>}</div>{active&&[...active.validation.errors,...active.validation.warnings].map(code=><p className="warning-text small" key={code}>{label(code)}</p>)}<p className="small muted-text">Production requires independent review before publication.</p>{current.shadow_candidate&&<div className="shadow-selection" data-testid="selected-shadow-candidate">
       <div><strong>Candidate in shadow</strong><p className="small muted-text">
@@ -339,6 +375,7 @@ export function GovernanceView(props:SharedProps){
       </div>:<Empty>No policy change requests. The current manifest remains active.</Empty>}
     </Panel>}
     {current&&<Panel title="Policy version history" icon="clock" subtitle="Rollback is a proposal, not a pointer reset."><div className="table-scroll"><table><thead><tr><th>Version</th><th>Created</th><th>Rules / status</th><th>Digest</th><th>Action</th></tr></thead><tbody>{current.versions.map(v=><tr key={v.version}><td><strong>v{v.version}</strong> {v.version===current.active_version&&<Badge value="active"/>}</td><td>{timestamp(v.created_at)}</td><td>{v.validation.rule_count} · <Badge value={v.validation.supported?'supported':'needs_attention'}/></td><td><code title={v.digest}>{short(v.digest)}</code></td><td>{canManage&&v.version<current.active_version&&v.policy&&<button className="secondary" disabled={busy} onClick={()=>void mutate(`/admin/agents/${agentId}/policy-rollbacks`,{expected_version:current.active_version,source_version:v.version},'Rollback draft created for independent review.')}>Propose rollback</button>}</td></tr>)}</tbody></table></div></Panel>}
+    <McpRegistryPanel {...props}/>
   </div>;
 }
 

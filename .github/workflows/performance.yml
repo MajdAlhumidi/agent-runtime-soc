@@ -32,10 +32,11 @@ jobs:
           docker image inspect --format '{{.Id}}' "$image" > "$RUNNER_TEMP/gateway-image-id.txt"
           volume="$(docker volume create)"
           trap 'docker volume rm "$volume" >/dev/null' EXIT
-          for mode in effective shadow sequence sequence-shadow parameters parameters-shadow; do
+          for mode in effective shadow sequence sequence-shadow parameters parameters-shadow mcp mcp-shadow; do
             flags=()
             if [[ "$mode" == *sequence* ]]; then flags+=(--sequence); fi
             if [[ "$mode" == *parameters* ]]; then flags+=(--parameters); fi
+            if [[ "$mode" == *mcp* ]]; then flags+=(--mcp); fi
             if [[ "$mode" == *shadow* ]]; then flags+=(--shadow); fi
             docker run --rm --network none \
               --volume "$volume:/app/data" \

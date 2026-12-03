@@ -28,6 +28,11 @@ MODEL = "configured-fixture-model"
 UPSTREAM_URL = "https://example.invalid/v1/chat/completions"
 CATALOGUE_URL = "https://catalogue.invalid/v1/item"
 CATALOGUE_TOOL = "store_catalog_lookup"
+MCP_URL = "https://mcp.invalid/mcp"
+MCP_TOOL = "mcp.catalog.lookup"
+MCP_DESCRIPTOR = {"name": "lookup", "description": "Read the synthetic catalogue.",
+    "input_schema": {"type": "object", "properties": {"sku": {"type": "string", "maxLength": 80}},
+                     "required": ["sku"], "additionalProperties": False}}
 
 
 def require(condition, message):
@@ -41,7 +46,22 @@ def percentiles(samples):
             for p in (50, 95, 99)}
 
 
-def provision(client, admin, *, shadow, sequence, sequence_history_rows, parameters):
+def install_mcp_pin(client, admin):
+    reviewer = client.post("/admin/operators", headers=admin,
+                           json={"label": "Benchmark-Reviewer", "role": "analyst"}).raise_for_status().json()
+    draft = client.post("/admin/mcp/pin-changes", headers=admin, json={
+        "server_id": "catalog", "server_name": "mock-catalogue", "server_version": "1.0",
+        "descriptor": MCP_DESCRIPTOR, "expected_version": 0, "justification": "Review offline MCP benchmark fixture",
+    }).raise_for_status().json()
+    path = "/admin/mcp/pin-changes/" + draft["change_id"]
+    binding = {"candidate_digest": draft["candidate_digest"]}
+    client.post(path + "/review", headers={"Authorization": "Bearer " + reviewer["operator_token"]},
+                json={**binding, "verdict": "approve"}).raise_for_status()
+    client.post(path + "/publish", headers=admin, json=binding).raise_for_status()
+    return draft["descriptor_digest"]
+
+
+def provision(client, admin, *, shadow, sequence, sequence_history_rows, parameters, mcp):
     rules = [
         {"kind": "tool", "name": "catalog_lookup", "targets": ["SKU-100"], "tasks": ["sales"], "cost_units": 1},
         {"kind": "tool", "name": "discount_apply", "targets": ["SKU-100"], "tasks": ["sales"], "cost_units": 3,
@@ -61,6 +81,8 @@ def provision(client, admin, *, shadow, sequence, sequence_history_rows, paramet
             "rate_limit": {"max_calls": 1000, "window_seconds": 86400}}
         rules.append({"kind": "tool", "name": CATALOGUE_TOOL, "targets": ["SKU-100"], "tasks": ["sales"],
                       "parameter_policy": parameter_policy})
+    if mcp:
+        rules.append({"kind": "tool", "name": MCP_TOOL, "targets": ["catalog"], "tasks": ["sales"]})
     response = client.post("/admin/agents", headers=admin, json={
         "name": "Fixture sales agent", "framework": "python",
         "integrations": ["mcp_stdio", "llm_proxy", "runtime_sdk"], "policy": {"rules": rules},
@@ -69,7 +91,7 @@ def provision(client, admin, *, shadow, sequence, sequence_history_rows, paramet
     agent = response.json()
     if shadow:
         agent_path = f"/admin/agents/{agent['agent_id']}"
-        candidate_rules = [rule for rule in rules if rule["kind"] != "llm"]
+        candidate_rules = [rule for rule in rules if rule["kind"] != "llm" and rule["name"] != MCP_TOOL]
         if sequence is not None:
             predicates = [*sequence["predicates"][:-1], {"predicate": "count", "steps": ["claimed"],
                 "window_seconds": sequence["predicates"][0]["window_seconds"], "at_least": sequence_history_rows,
@@ -95,7 +117,7 @@ def provision(client, admin, *, shadow, sequence, sequence_history_rows, paramet
     return {"Authorization": f"Bearer {agent['agent_token']}", "X-SOC-Session": response.json()["session_id"]}
 
 
-def measure(db_path, *, shadow, sequence, parameters):
+def measure(db_path, *, shadow, sequence, parameters, mcp):
     import httpx
     from fastapi.testclient import TestClient
     from app.config import Settings
@@ -107,7 +129,8 @@ def measure(db_path, *, shadow, sequence, parameters):
                         upstream_url=UPSTREAM_URL, upstream_key=secrets.token_urlsafe(32),
                         upstream_model=MODEL, enable_external_llm=True,
                         catalogue_url=CATALOGUE_URL if parameters else None,
-                        catalogue_secret_ref="env:SOC_BENCH_CATALOGUE_KEY" if parameters else None)
+                        catalogue_secret_ref="env:SOC_BENCH_CATALOGUE_KEY" if parameters else None,
+                        **({"mcp_endpoints": {"catalog": MCP_URL}} if mcp else {}))
     admin = {"Authorization": f"Bearer {settings.admin_key}"}
     body = {"model": MODEL, "messages": [{"role": "user", "content": "lookup SKU-100"}], "max_tokens": 32}
     provider_times, totals, overheads = [], [], []
@@ -136,12 +159,39 @@ def measure(db_path, *, shadow, sequence, parameters):
         provider_times.append(perf_counter_ns() - start)
         return response
 
+    mcp_methods = []
+
+    def mock_mcp(request):
+        from app.gateways.mcp_upstream import PROTOCOL_VERSION
+
+        start = perf_counter_ns()
+        require(str(request.url) == MCP_URL and request.method == "POST", "Unexpected mock MCP request")
+        frame = json.loads(request.content)
+        method = frame["method"]
+        mcp_methods.append(method)
+        if method == "initialize":
+            result = {"protocolVersion": PROTOCOL_VERSION, "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "mock-catalogue", "version": "1.0"}}
+        elif method == "notifications/initialized":
+            return httpx.Response(202)
+        elif method == "tools/list":
+            result = {"tools": [{"name": MCP_DESCRIPTOR["name"], "description": MCP_DESCRIPTOR["description"],
+                                 "inputSchema": MCP_DESCRIPTOR["input_schema"]}]}
+        else:
+            require(method == "tools/call" and frame["params"] == {"name": "lookup", "arguments": {"sku": "SKU-100"}},
+                    "Unexpected mock tool execution")
+            result = {"content": [{"type": "text", "text": "Fixture studio light"}]}
+        response = httpx.Response(200, json={"jsonrpc": "2.0", "id": frame["id"], "result": result})
+        if method == "tools/call":
+            provider_times.append(perf_counter_ns() - start)
+        return response
+
     def mock_client(*args, **kwargs):
         return httpx.Client(*args, **kwargs, transport=httpx.MockTransport(mock_upstream))
 
     provider_http = SimpleNamespace(Client=mock_client, RequestError=httpx.RequestError,
                                     TimeoutException=httpx.TimeoutException, HTTPStatusError=httpx.HTTPStatusError)
-    app = create_app(settings)
+    app = create_app(settings, **({"mcp_transport": httpx.MockTransport(mock_mcp)} if mcp else {}))
     with ExitStack() as stack:
         stack.enter_context(patch.object(llm, "httpx", provider_http))
         if parameters:
@@ -169,9 +219,10 @@ def measure(db_path, *, shadow, sequence, parameters):
             require(len(predicates) == sequence_policy.MAX_PREDICATES, "Expected the maximum number of sequence predicates")
             sequence_rules = {"predicates": predicates}
 
+        pin_digest = install_mcp_pin(client, admin) if mcp else None
         headers = provision(client, admin, shadow=shadow, sequence=sequence_rules,
-                            sequence_history_rows=seed_count, parameters=parameters)
-        tool_body = {"name": CATALOGUE_TOOL, "arguments": {"sku": "SKU-100"}, "session_id": headers["X-SOC-Session"]}
+                            sequence_history_rows=seed_count, parameters=parameters, mcp=mcp)
+        tool_body = {"name": MCP_TOOL if mcp else CATALOGUE_TOOL, "arguments": {"sku": "SKU-100"}, "session_id": headers["X-SOC-Session"]}
         for index in range(-seed_count, WARMUP + SAMPLES):
             if sequence:
                 # One old claim expires per new call. The full window and maximum
@@ -179,16 +230,18 @@ def measure(db_path, *, shadow, sequence, parameters):
                 clock[0] = first_sample + index * seconds_per_call
             headers["X-SOC-Request-ID"] = f"phase0-perf-{index:04d}"
             start = perf_counter_ns()
-            if parameters:
+            if parameters or mcp:
                 response = client.post("/v1/tools/call", headers=headers,
                                        json={**tool_body, "request_id": headers["X-SOC-Request-ID"]})
             else:
                 response = client.post("/v1/chat/completions", headers=headers, json=body)
             elapsed = perf_counter_ns() - start
             require(response.status_code == 200, f"Gateway call {index} returned HTTP {response.status_code}")
-            if parameters:
+            if parameters or mcp:
                 result = response.json()
-                require(result["outcome"]["status"] == "SUCCEEDED", "Parameter workload was not dispatched")
+                require(result["outcome"]["status"] == "SUCCEEDED", "Tool workload was not dispatched")
+                if mcp:
+                    require(result["decision"]["mcp"]["descriptor_digest"] == pin_digest, "MCP decision pin differs")
                 decision_id = result["decision"]["decision_id"]
             else:
                 decision_id = response.headers.get("X-SOC-Decision-ID")
@@ -220,6 +273,11 @@ def measure(db_path, *, shadow, sequence, parameters):
             if parameters:
                 (claims,) = connection.execute("SELECT SUM(claims) FROM tool_rate_counters").fetchone()
                 require(claims == decisions, "Per-tool rate charges do not balance with claims")
+            if mcp:
+                bound = connection.execute("SELECT COUNT(*) FROM mcp_decision_pins WHERE descriptor_digest=?", (pin_digest,)).fetchone()[0]
+                require(bound == decisions and mcp_methods == [
+                    "initialize", "notifications/initialized", "tools/list", "tools/call",
+                ] * decisions, "MCP benchmark did not reverify and bind every tool claim")
             if sequence:
                 marks, first, last = connection.execute("SELECT COUNT(*),MIN(occurred_at),MAX(occurred_at) FROM events WHERE sequence_steps=1").fetchone()
                 require(marks == decisions and last - first == (marks - 1) * seconds_per_call,
@@ -229,11 +287,12 @@ def measure(db_path, *, shadow, sequence, parameters):
             "mock_callback": percentiles(provider_times[seed_count + WARMUP:]), "journal": "verified",
             "decisions_and_outcomes": decisions, "shadow_enabled": shadow,
             **({"parameter_policy": True, "rate_charges": claims} if parameters else {}),
+            **({"mcp_registry": True, "pinned_claims": bound} if mcp else {}),
             **({"sequence_window_seconds": window, "sequence_history_rows": seed_count,
                 "sequence_predicates_per_policy": len(predicates)} if sequence else {})}
 
 
-def suite(repo, db_dir, revision, *, shadow=False, sequence=False, parameters=False):
+def suite(repo, db_dir, revision, *, shadow=False, sequence=False, parameters=False, mcp=False):
     if revision is None:
         revision = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     # Choose the checked-out implementation before importing the app.
@@ -241,7 +300,7 @@ def suite(repo, db_dir, revision, *, shadow=False, sequence=False, parameters=Fa
     runs = []
     for _ in range(RUNS):
         with TemporaryDirectory(prefix="soc-gateway-perf-", dir=db_dir) as temporary:
-            runs.append(measure(Path(temporary) / "soc.sqlite3", shadow=shadow, sequence=sequence, parameters=parameters))
+            runs.append(measure(Path(temporary) / "soc.sqlite3", shadow=shadow, sequence=sequence, parameters=parameters, mcp=mcp))
     return {
         "revision": revision,
         "environment": {
@@ -264,10 +323,11 @@ def main():
     workload = parser.add_mutually_exclusive_group()
     workload.add_argument("--sequence", action="store_true", help="Exercise full sequence windows and all predicates")
     workload.add_argument("--parameters", action="store_true", help="Exercise canonical schemas, URL/regex checks and durable tool rate limits")
+    workload.add_argument("--mcp", action="store_true", help="Exercise verified MCP metadata, tool pins and dispatch")
     parser.add_argument("--db-dir", type=Path, help="Parent of isolated, temporary SQLite directories")
     parser.add_argument("--revision", help="Image's source revision when running outside a Git worktree")
     args = parser.parse_args()
-    if (args.sequence or args.parameters) and args.baseline:
+    if (args.sequence or args.parameters or args.mcp) and args.baseline:
         parser.error("The selected workload compares against the strict budget only")
 
     repo = args.repo.resolve(strict=True)
@@ -280,7 +340,7 @@ def main():
         baseline = json.loads(subprocess.check_output(command, cwd=base, text=True))
 
     candidate = suite(repo, args.db_dir, args.revision, shadow=args.shadow, sequence=args.sequence,
-                      parameters=args.parameters)
+                      parameters=args.parameters, mcp=args.mcp)
     if baseline is not None:
         require(baseline["environment"] == candidate["environment"], "Runner or dependency environment changed")
         relative_delta = 100 * (candidate["p95_ms"] / baseline["p95_ms"] - 1)

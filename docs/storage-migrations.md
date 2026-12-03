@@ -67,6 +67,8 @@ versions. Event cursors and verification fields retain their historical values.
 For migration `0008`, see [sequence history upgrade and recovery](sequence-policy.md#migration-and-recovery).
 
 For migration `0009`, see [immutable policy versions and counter recovery](parameter-policy.md#upgrade-and-recovery).
+
+For migration `0010`, see [MCP registry recovery and journal verification](mcp-registry.md#migration-backup-and-performance).
 It populates a covering index from retained gateway events and preserves the
 original audit bytes.
 

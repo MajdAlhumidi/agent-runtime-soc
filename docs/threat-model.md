@@ -43,4 +43,6 @@ The categories are spoofing (S), tampering (T), repudiation (R), information dis
 
 Parameter restrictions narrow the authority of a matched tool rule. The URL evaluator checks the entire authority and uses DNS label boundaries. Bounded schema and Rust regex evaluation limit resource use. Committed claim quotas and the review binding constrain concurrent retries and policy changes. [Parameter enforcement and residual risks](parameter-policy.md#limits)
 
+Upstream MCP discovery checks the reviewed server identity and descriptor before any tool call. Confirmation of drift creates a durable quarantine and revokes outstanding approval authority for the old pin. Text matches enter the incident stream as triage signals and released MCP results carry external taint. The gateway cannot attest to code running behind an unchanged descriptor. [MCP trust boundaries and limits](mcp-registry.md#limits)
+
 Relevant existing evidence includes [concurrent budget tests](../tests/test_phase1_security.py#L63), [exact approval and claim tests](../tests/test_gateways.py#L85), [role restrictions](../tests/test_session_issuance.py#L65), [fail-closed commit tests](../tests/test_session_issuance.py#L303) and [journal tests](../tests/test_v2_data_audit.py). The production findings are assessed in the [roadmap](enterprise-roadmap.md#ten-highest-priority-gaps).

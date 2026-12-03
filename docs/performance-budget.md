@@ -64,6 +64,8 @@ p95 ceiling and conservation checks as the stateless modes.
 
 Run `python scripts/benchmark_gateway.py --strict --parameters` to measure the catalogue tool with a compiled JSON Schema, regex, fixed destination check, and durable rate accounting. Add `--shadow` to check a candidate with a tighter quota. Both modes verify one outcome and one rate charge per committed claim as well as the same strict p95 ceiling.
 
+Run `python scripts/benchmark_gateway.py --strict --mcp` for the registered MCP tool workload. Use `--shadow` to include candidate evidence. Both modes verify the real gateway's per-claim pin, live mock metadata and tool execution, budget conservation, and journal. Time spent probing and validating mock metadata stays in the measured overhead.
+
 [Repository CI](../.github/workflows/ci.yml) compares separate checkouts at
 the PR base and head, or the parent and head on a push to `main`, using one
 `ubuntu-24.04` runner and one Python environment. The JSON report is the
@@ -73,5 +75,5 @@ the PR base and head, or the parent and head on a push to `main`, using one
 call it from a release workflow as a required predecessor to publishing.
 It measures inside the candidate Docker image as the image's non-root user,
 with an isolated named volume and networking disabled. It measures stateless
-full-window sequence, and parameter-policy workloads, each with and without Shadow. The
+full-window sequence, parameter-policy, and MCP workloads, each with and without Shadow. The
 `gateway-strict` artifact records the report and image ID.
