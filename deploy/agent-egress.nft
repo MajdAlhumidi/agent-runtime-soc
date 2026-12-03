@@ -1,0 +1,19 @@
+#!/usr/sbin/nft -f
+# Local process egress for a dedicated agent UID in this network namespace.
+# Replace the reserved UID and TEST-NET IPv4 address before loading.
+define agent_uid = 10002
+define soc_gateway_v4 = 192.0.2.10
+define soc_gateway_port = 8765
+
+# This table is dedicated to the agent restrictions. Load the file as one batch.
+add table inet soc_agent_egress
+flush table inet soc_agent_egress
+
+table inet soc_agent_egress {
+    chain local_output {
+        type filter hook output priority filter; policy accept;
+
+        meta skuid $agent_uid ip daddr $soc_gateway_v4 tcp dport $soc_gateway_port ct state { new, established } counter accept
+        meta skuid $agent_uid counter drop
+    }
+}

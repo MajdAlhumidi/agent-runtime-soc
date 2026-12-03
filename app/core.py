@@ -2,8 +2,10 @@ import hmac
 import json
 from dataclasses import dataclass
 from pydantic import ValidationError
-from .actions import action_cost, match_policy_rule, normalize_action, review_details, TOOL_MODELS, tool_definition
+from .actions import (STORE_CATALOG_LOOKUP, TOOL_MODELS, action_cost, match_policy_rule,
+                      normalize_action, review_details, tool_definition)
 from .config import Settings
+from .credential_broker import CredentialBroker, CredentialReference
 from .db import Database
 from .errors import SocError
 from .events import EventCollector
@@ -38,11 +40,45 @@ def session_status(row, captured):
 
 
 class SecurityCore:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, broker: CredentialBroker | None = None):
         self.settings = settings
         self.db = Database(settings.db_path)
         self.events = EventCollector()
+        self.broker = broker if broker is not None else CredentialBroker(legacy_key=settings.upstream_key)
+        self._credential_references = settings.credential_references()
         self.db.initialize()
+        self._sync_credential_references()
+
+    def _sync_credential_references(self):
+        # Only trusted host configuration can provision or replace references.
+        with self.db.write_store() as c:
+            for scope in ("llm.inference", "llm.analyst", "catalogue.read"):
+                reference = self._credential_references.get(scope)
+                current = c.run(Statement.CREDENTIAL_REFERENCE, (scope,)).fetchone()
+                if reference == (CredentialReference(**dict(current)) if current else None):
+                    continue
+                if reference is None:
+                    c.run(Statement.DELETE_CREDENTIAL_REFERENCE, (scope,))
+                else:
+                    c.run(Statement.UPSERT_CREDENTIAL_REFERENCE,
+                          (scope, reference.provider, reference.locator, reference.audience_digest))
+                self.events.append(c, event_type="broker.reference_changed", source="credential_broker",
+                    actor_type="service", details={"scope": scope, "configured": reference is not None})
+
+    def credential_reference(self, c, scope):
+        expected = self._credential_references.get(scope)
+        if expected is None:
+            return None
+        row = c.run(Statement.CREDENTIAL_REFERENCE, (scope,)).fetchone()
+        if row is not None and CredentialReference(**dict(row)) == expected:
+            return expected
+        return None
+
+    def claim_active(self, principal, decision_id):
+        # Used after an out-of-transaction provider read, before upstream dispatch.
+        with self.db.read_store() as c:
+            c.begin_snapshot()
+            return self._claimed_row(c, principal, decision_id)[1]
 
     def audit_unauthenticated(self, reason: str, event_type: str = "auth.rejected"):
         with self.db.write_store() as c:
@@ -344,6 +380,9 @@ class SecurityCore:
                     self.settings.enable_external_llm and action.target == self.settings.upstream_model):
                 return self._deny(c, principal, session, action, digest, existing, "MODEL_NOT_CONFIGURED",
                                   shadow_context=shadow_context)
+            if action.kind == "tool" and action.name == STORE_CATALOG_LOOKUP and not self.settings.catalogue_url:
+                return self._deny(c, principal, session, action, digest, existing, "CATALOGUE_NOT_CONFIGURED",
+                                  shadow_context=shadow_context)
             if rule.require_approval and action.kind != "tool":
                 # Only the strict, fully reviewable tool arguments can receive HITL in this MVP.
                 return self._deny(c, principal, session, action, digest, existing, "APPROVAL_MODE_UNSUPPORTED",
@@ -482,7 +521,9 @@ class SecurityCore:
             except (ValueError, ValidationError):
                 return []
             return [{**tool_definition(rule.name, mcp=True), "requires_approval": rule.require_approval}
-                    for rule in manifest.rules if rule.kind == "tool" and rule.name in TOOL_MODELS and session["approved_task"] in rule.tasks]
+                    for rule in manifest.rules if rule.kind == "tool" and rule.name in TOOL_MODELS
+                    and session["approved_task"] in rule.tasks
+                    and (rule.name != STORE_CATALOG_LOOKUP or self.settings.catalogue_url)]
 
     def observe(self, principal, data: RuntimeObservation):
         with self.db.write_store() as c:

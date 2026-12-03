@@ -1,0 +1,40 @@
+# Use a CNI with NetworkPolicy enforcement. Apply before starting workloads.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: soc-agents
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: isolate-workloads
+  namespace: soc-agents
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-agents-to-soc
+  namespace: soc-agents
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: soc-agent
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: soc-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agent-runtime-soc
+      ports:
+        - protocol: TCP
+          port: 8765

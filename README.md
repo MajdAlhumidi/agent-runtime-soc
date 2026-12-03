@@ -206,9 +206,13 @@ The UI smoke command uses locally installed Chrome by default, an isolated datab
 
 ## Optional external model and analyst
 
-Default inference is offline. To enable a specific, authorized model provider, provide a dedicated operator-configured fixed HTTPS chat/completions URL, model name, separate upstream key, and `SOC_ENABLE_EXTERNAL_LLM=1`. Include that model in the agent's policy. The gateway never takes an upstream URL or provider credential from an agent request. TLS verification remains enabled and redirects are disabled. The supported request subset is intentionally limited; provider-specific tools, streaming, Responses API, and multimodal content are outside the current MVP.
+Default inference is offline. To enable a specific, authorized model provider, provide a dedicated operator-configured HTTPS chat/completions URL, model name, a scoped lease reference, and `SOC_ENABLE_EXTERNAL_LLM=1`. Existing deployments can still use the server's static upstream key. Include that model in the agent's policy. The gateway never takes an upstream URL or provider credential from an agent request. TLS verification remains enabled and redirects are disabled. The supported request subset is intentionally limited; provider-specific tools, streaming, Responses API, and multimodal content are outside the current MVP.
 
 `SOC_ENABLE_EXTERNAL_ANALYST=1` enables the separate optional operator-requested evidence summarizer. It receives only bounded redacted event facts and is not an execution agent. The request is audited before inference, the role is rechecked before release, and the outcome is recorded. The console labels the source of each summary; invalid evidence citations or recognized credential contents cause a deterministic offline fallback. A real provider has not been required for the offline demo.
+
+## Read-only store catalogue
+
+Use the `store_catalog_lookup` policy rule for a private, fixed store API. Each allowed dispatch acquires a scoped server-held credential. HTTP tools and MCP share the same authorization and outcome journal. See [credential brokering](docs/credential-brokering.md) and [agent egress isolation](deploy/README.md).
 
 ## Optional Wazuh integration
 
@@ -255,7 +259,7 @@ docker compose run --rm --no-deps --user 0:0 soc sh -c \
 docker compose up -d --wait
 ```
 
-External model inference defaults to the fixture. To opt in, set `SOC_ENABLE_EXTERNAL_LLM=1` and fill in `SOC_LLM_UPSTREAM_URL`, `SOC_LLM_UPSTREAM_KEY` and `SOC_LLM_UPSTREAM_MODEL` in `.env`. The upstream URL must be a fixed HTTPS chat/completions endpoint, and the model must be permitted by the agent's policy. Compose keeps external analyst inference disabled.
+External model inference defaults to the fixture. To opt in, set `SOC_ENABLE_EXTERNAL_LLM=1` and configure `SOC_LLM_UPSTREAM_URL`, `SOC_LLM_UPSTREAM_MODEL` and `SOC_LLM_SECRET_REF` on the SOC service. Mount the lease directory using the [deployment example](docs/credential-brokering.md#configure-provider-access). Use `SOC_LLM_UPSTREAM_KEY` for legacy settings. The upstream URL must be a fixed HTTPS chat/completions endpoint, and the model must be permitted by the agent's policy. Compose keeps external analyst inference disabled.
 
 **Keep HTTPS private.** Bind the Caddy or Nginx listener exclusively to the WireGuard, Tailscale or VPC address. Permit ingress on port `443` only from authorized private hosts using ACLs and firewall rules. Proxy to `http://127.0.0.1:8765` and set upstream `Host: 127.0.0.1:8765` for the service's trusted-host check. Use a certificate trusted by clients, exclude authorization headers from logs, and preserve streaming for the operator event feed. HTTPS-capable clients use the private endpoint. The shipped demo SDK and MCP client require a loopback origin. [Caddy interface binding](https://caddyserver.com/docs/caddyfile/directives/bind) · [Caddy upstream headers](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#headers)
 

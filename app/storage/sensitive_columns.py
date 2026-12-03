@@ -8,6 +8,7 @@ SENSITIVE_COLUMNS = {
     "agents": frozenset({"name", "integrations"}),
     "policies": frozenset({"manifest"}),
     "credentials": frozenset({"secret_digest"}),
+    "credential_references": frozenset({"locator"}),
     "operator_credentials": frozenset({"label", "secret_digest"}),
     "sessions": frozenset({"approved_task", "conversation_digest"}),
     "decisions": frozenset({"request_id", "target", "fingerprint", "review_json"}),

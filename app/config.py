@@ -1,7 +1,25 @@
 from dataclasses import dataclass, field
-from pathlib import Path
-from urllib.parse import urlsplit
 import os
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+
+from .credential_broker import CredentialReference, parse_reference
+from .security import fingerprint
+
+
+def _https_endpoint(value, *, completion=False):
+    try:
+        url = urlsplit(value)
+        if (url.scheme == "https" and url.hostname and not url.username and not url.password
+                and not url.query and not url.fragment and not any(char.isspace() for char in value)
+                and url.path and (not completion or url.path.endswith("/chat/completions"))):
+            # Accessing .port also rejects malformed or out-of-range port numbers.
+            if url.port is None or url.port > 0:
+                return
+    except ValueError:
+        pass
+    raise ValueError("Configure a fixed HTTPS endpoint without credentials, query or fragment")
 
 
 @dataclass(frozen=True)
@@ -15,6 +33,11 @@ class Settings:
     enable_external_analyst: bool = False
     approval_ttl: int = 300
     request_timeout: float = 15.0
+    upstream_secret_ref: str | None = field(default=None, repr=False)
+    analyst_secret_ref: str | None = field(default=None, repr=False)
+    catalogue_url: str | None = None
+    catalogue_secret_ref: str | None = field(default=None, repr=False)
+    trusted_gateway_host: str | None = None
 
     def __post_init__(self):
         if len(self.admin_key) < 32:
@@ -24,12 +47,37 @@ class Settings:
         if not 0 < self.request_timeout <= 60:
             raise ValueError("Invalid upstream timeout")
         if self.enable_external_llm or self.enable_external_analyst:
-            if not (self.upstream_url and self.upstream_key and self.upstream_model):
-                raise ValueError("External inference requires an explicit upstream, model and key")
-            url = urlsplit(self.upstream_url)
-            if (url.scheme != "https" or not url.hostname or url.username or url.password
-                    or url.query or url.fragment or not url.path.endswith("/chat/completions")):
-                raise ValueError("Use a fixed HTTPS chat/completions upstream URL")
+            if not (self.upstream_url and self.upstream_model):
+                raise ValueError("External inference requires an explicit endpoint and model")
+            _https_endpoint(self.upstream_url, completion=True)
+        if bool(self.catalogue_url) != bool(self.catalogue_secret_ref):
+            raise ValueError("Set the catalogue endpoint and credential reference together")
+        if self.catalogue_url:
+            _https_endpoint(self.catalogue_url)
+        if self.trusted_gateway_host and (len(self.trusted_gateway_host) > 253
+                or not re.fullmatch(r"[a-z0-9]+(?:[.-][a-z0-9]+)*", self.trusted_gateway_host)):
+            raise ValueError("Configure one exact trusted gateway hostname")
+        self.credential_references()
+
+    def credential_references(self) -> dict[str, CredentialReference]:
+        refs = {}
+        for enabled, scope, spec in (
+            (self.enable_external_llm, "llm.inference", self.upstream_secret_ref),
+            (self.enable_external_analyst, "llm.analyst", self.analyst_secret_ref),
+        ):
+            if not enabled:
+                continue
+            if spec:
+                refs[scope] = parse_reference(spec, scope=scope, audience=self.upstream_url)
+            elif self.upstream_key:
+                refs[scope] = CredentialReference(scope, "legacy_llm", "SOC_LLM_UPSTREAM_KEY",
+                                                  fingerprint(self.upstream_url))
+            else:
+                raise ValueError("Configure the credential reference for the enabled inference scope")
+        if self.catalogue_secret_ref:
+            scope = "catalogue.read"
+            refs[scope] = parse_reference(self.catalogue_secret_ref, scope=scope, audience=self.catalogue_url)
+        return refs
 
     @classmethod
     def from_env(cls):
@@ -41,4 +89,9 @@ class Settings:
             upstream_model=os.getenv("SOC_LLM_UPSTREAM_MODEL"),
             enable_external_llm=os.getenv("SOC_ENABLE_EXTERNAL_LLM") == "1",
             enable_external_analyst=os.getenv("SOC_ENABLE_EXTERNAL_ANALYST") == "1",
+            upstream_secret_ref=os.getenv("SOC_LLM_SECRET_REF"),
+            analyst_secret_ref=os.getenv("SOC_ANALYST_LLM_SECRET_REF"),
+            catalogue_url=os.getenv("SOC_CATALOGUE_URL"),
+            catalogue_secret_ref=os.getenv("SOC_CATALOGUE_SECRET_REF"),
+            trusted_gateway_host=os.getenv("SOC_TRUSTED_GATEWAY_HOST"),
         )

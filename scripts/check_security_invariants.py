@@ -12,6 +12,17 @@ CHECKS = (
     ("app/db.py", "write", "operational_error", "AUDIT_OR_STORE_WRITE_FAILED"),
     ("app/db.py", "read_store", "connection.execute", "PRAGMA query_only=ON"),
     ("app/core.py", "authorize", "self.db.write_store", None),
+    ("app/core.py", "_sync_credential_references", "self.db.write_store", None),
+    ("app/credential_broker.py", "resolve", "hmac.compare_digest", None),
+    ("app/credential_broker.py", "resolve", "private_transport", None),
+    ("app/gateways/llm.py", "complete", "self.core.broker.resolve", None),
+    ("app/gateways/llm.py", "bounded_upstream", "request.credential.authorization_headers", None),
+    ("app/gateways/llm.py", "bounded_upstream", "private_transport", None),
+    ("app/gateways/tools.py", "_call_catalogue", "self.core.broker.resolve", None),
+    ("app/gateways/tools.py", "_call_catalogue", "self.core.claim_active", None),
+    ("app/gateways/catalogue.py", "lookup", "credential.authorization_headers", None),
+    ("app/gateways/catalogue.py", "lookup", "private_transport", None),
+    ("app/analyst.py", "summarize", "core.broker.resolve", None),
     ("app/core.py", "_decision_event", "record_evaluation", None),
     ("app/core.py", "set_policy", "shadowed_digest", None),
     ("app/governance.py", "activate_draft", "shadowed_digest", None),
@@ -108,6 +119,22 @@ def check_shadow_evidence(module):
     print("Shadow evaluation reads the selected manifest and emits only scoped evidence")
 
 
+def check_broker_boundary(modules):
+    for path, module in modules.items():
+        if path.startswith("app/gateways/") or path == "app/analyst.py":
+            for node in ast.walk(module):
+                if isinstance(node, ast.Attribute) and node.attr == "upstream_key":
+                    raise ValueError(f"Gateway reads the static upstream key in {path}:{node.lineno}")
+    gate = (
+        ("app/gateways/llm.py", "complete", "self.core.authorize", "self.core.broker.resolve"),
+        ("app/gateways/tools.py", "call", "self.core.authorize", "self._call_catalogue"),
+        ("app/gateways/tools.py", "_call_catalogue", "self.core.claim_active", "lookup"),
+    )
+    for path, function, precheck, dispatch in gate:
+        if check_call(modules, path, function, precheck, None) >= check_call(modules, path, function, dispatch, None):
+            raise ValueError(f"Credential dispatch moved ahead of the authorization check in {path}:{function}")
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     modules = {path.relative_to(root).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
@@ -126,6 +153,7 @@ def main() -> int:
         check_runtime_storage(modules)
         check_statement_scope(modules["app/storage/statements.py"])
         check_shadow_evidence(modules["app/shadow.py"])
+        check_broker_boundary(modules)
     except ValueError as exc:
         print(exc)
         return 1

@@ -1,11 +1,14 @@
 """One bounded OpenAI-style non-streaming chat completions route."""
+from dataclasses import dataclass, field
 import json
 import re
 import time
 import httpx
 from ..actions import ChatRequest
 from ..core import SecurityCore, SocError
+from ..credential_broker import BrokerUnavailable, CredentialLease
 from ..guardrails import inspect_for_core
+from ..ops_log import private_transport
 from ..schemas import ActionRequest, ToolOutcome
 from ..security import canonical_json, new_id
 
@@ -36,11 +39,20 @@ def fixture_completion(body):
             "usage": {"prompt_tokens": input_estimate, "completion_tokens": output_estimate, "total_tokens": input_estimate+output_estimate}}
 
 
-def bounded_upstream(settings, body):
-    """Call only the operator-configured endpoint, with no caller-supplied credentials or URL."""
-    headers = {"Authorization": f"Bearer {settings.upstream_key}", "Content-Type": "application/json"}
-    with httpx.Client(timeout=settings.request_timeout, follow_redirects=False, trust_env=False) as client:
-        with client.stream("POST", settings.upstream_url, headers=headers, json=body) as response:
+@dataclass(frozen=True)
+class UpstreamRequest:
+    upstream_url: str
+    request_timeout: float
+    scope: str
+    credential: CredentialLease = field(repr=False)
+
+
+def bounded_upstream(request: UpstreamRequest, body):
+    """Use an execution lease at the fixed HTTPS destination."""
+    with private_transport(), httpx.Client(timeout=request.request_timeout, follow_redirects=False, trust_env=False) as client:
+        request.credential.require(scope=request.scope, audience=request.upstream_url)
+        headers = request.credential.authorization_headers() | {"Content-Type": "application/json"}
+        with client.stream("POST", request.upstream_url, headers=headers, json=body) as response:
             response.raise_for_status()
             received = bytearray()
             for chunk in response.iter_bytes():
@@ -78,21 +90,41 @@ class LLMGateway:
         start = time.monotonic()
         reply = None
         guard_categories = []
+        input_categories = []
+        credential = None
+        reference = None
         usage_source = "unavailable"
         reason, status = "MODEL_COMPLETED", "SUCCEEDED"
+        scope = "llm.inference"
+        external = data.model != FIXTURE_MODEL
         with self.core.db.read_store() as c:
+            c.begin_snapshot()
             _, active = self.core._claimed_row(c, principal, decision.decision_id)
+            if active and external:
+                reference = self.core.credential_reference(c, scope)
         try:
             if not active:
                 status, reason = "FAILED", "EXECUTION_CONTEXT_CHANGED"
-            elif data.model == FIXTURE_MODEL:
+            elif not external:
                 reply = fixture_completion(body)
                 usage_source = "estimated"
             else:
-                reply = bounded_upstream(self.core.settings, body)
-                usage_source = "reported" if any(n is not None for n in _usage(reply)) else "unavailable"
+                settings = self.core.settings
+                credential = self.core.broker.resolve(reference, scope=scope, audience=settings.upstream_url)
+                input_categories = inspect_for_core(self.core, body, extra_secrets=(credential.secret,))
+                if input_categories:
+                    status, reason = "FAILED", "SENSITIVE_CONTENT_BLOCKED"
+                elif reference.provider != "legacy_llm" and not self.core.claim_active(principal, decision.decision_id):
+                    status, reason = "FAILED", "EXECUTION_CONTEXT_CHANGED"
+                else:
+                    request = UpstreamRequest(settings.upstream_url, settings.request_timeout, scope, credential)
+                    reply = bounded_upstream(request, body)
+                    usage_source = "reported" if any(n is not None for n in _usage(reply)) else "unavailable"
             if reply is not None:
-                guard_categories = inspect_for_core(self.core, reply)
+                extra = (credential.secret,) if credential is not None else ()
+                guard_categories = inspect_for_core(self.core, reply, extra_secrets=extra)
+        except BrokerUnavailable:
+            status, reason = "FAILED", "CREDENTIAL_UNAVAILABLE"
         except (httpx.TimeoutException, httpx.RequestError):
             status, reason = "UNKNOWN", "UPSTREAM_OUTCOME_UNKNOWN"
         except (httpx.HTTPStatusError, ValueError, TypeError, json.JSONDecodeError):
@@ -101,6 +133,11 @@ class LLMGateway:
         withheld = False
         with self.core.db.write_store() as c:
             row, still_active = self.core._claimed_row(c, principal, decision.decision_id)
+            if input_categories:
+                self.core.events.append(c, event_type="data.guard_blocked", source="content_guard", actor_type="service",
+                    agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"],
+                    request_id=row["request_id"], decision_id=row["decision_id"], policy_version=row["policy_version"],
+                    reason_code=reason, details={"direction":"input","kind":"llm","categories":input_categories})
             if status == "SUCCEEDED" and guard_categories:
                 withheld, reason = True, "SENSITIVE_MODEL_OUTPUT_BLOCKED"
                 self.core.events.append(c,event_type="data.guard_blocked",source="content_guard",actor_type="service",
@@ -112,12 +149,16 @@ class LLMGateway:
             outcome = ToolOutcome(decision_id=row["decision_id"], request_id=row["request_id"], status=status,
                 reason_code=reason, duration_ms=int((time.monotonic()-start)*1000),
                 output_bytes=len(canonical_json(reply).encode("utf-8")) if reply is not None else 0,
-                dlp_signal="BLOCKED" if guard_categories else "NONE_OBSERVED" if reply is not None else "NOT_INSPECTED",
+                dlp_signal="BLOCKED" if guard_categories or input_categories else "NONE_OBSERVED" if reply is not None else "NOT_INSPECTED",
                 release_status="withheld" if withheld else "permitted" if status == "SUCCEEDED" else "not_applicable",
                 usage_source=usage_source, input_tokens=input_tokens, output_tokens=output_tokens)
             self.core.finish(c, row, outcome)
         if withheld:
             raise SocError(reason, 403)
         if status != "SUCCEEDED":
+            if reason == "CREDENTIAL_UNAVAILABLE":
+                raise SocError(reason, 503)
+            if reason == "SENSITIVE_CONTENT_BLOCKED":
+                raise SocError(reason, 403)
             raise SocError(reason, 504 if status == "UNKNOWN" else 502)
         return reply, decision.decision_id

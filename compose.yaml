@@ -6,11 +6,15 @@ services:
     environment:
       SOC_ADMIN_KEY: ${SOC_ADMIN_KEY:?Set a strong local operator key}
       SOC_DB_PATH: /app/data/soc.sqlite3
-      # Optional upstream. Set all four values in .env to opt in.
+      # Optional external inference. Use a named lease or the legacy static key.
       SOC_ENABLE_EXTERNAL_LLM: "${SOC_ENABLE_EXTERNAL_LLM:-0}"
       SOC_LLM_UPSTREAM_URL: "${SOC_LLM_UPSTREAM_URL:-}"
       SOC_LLM_UPSTREAM_KEY: "${SOC_LLM_UPSTREAM_KEY:-}"
       SOC_LLM_UPSTREAM_MODEL: "${SOC_LLM_UPSTREAM_MODEL:-}"
+      SOC_LLM_SECRET_REF: "${SOC_LLM_SECRET_REF:-}"
+      # Optional read-only store catalogue; mount lease files on the SOC.
+      SOC_CATALOGUE_URL: "${SOC_CATALOGUE_URL:-}"
+      SOC_CATALOGUE_SECRET_REF: "${SOC_CATALOGUE_SECRET_REF:-}"
       SOC_ENABLE_EXTERNAL_ANALYST: "0"
     volumes:
       - soc-data:/app/data

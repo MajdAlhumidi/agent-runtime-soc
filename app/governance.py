@@ -1,7 +1,7 @@
 """Versioned draft, independent review, and exact activation of local policies."""
 import hmac
 from pydantic import ValidationError
-from .actions import TOOL_MODELS
+from .actions import STORE_CATALOG_LOOKUP, TOOL_MODELS
 from .errors import SocError
 from .guardrails import inspect_for_core
 from .identity import require_capability
@@ -29,6 +29,8 @@ def inspect_manifest(core, manifest):
     for rule in manifest.rules:
         if rule.kind == "tool" and rule.name not in TOOL_MODELS:
             invalid.add("UNSUPPORTED_TOOL")
+        if rule.kind == "tool" and rule.name == STORE_CATALOG_LOOKUP and not core.settings.catalogue_url:
+            invalid.add("CATALOGUE_NOT_CONFIGURED")
         if rule.kind == "llm" and (rule.name != "chat_completions" or not set(rule.targets) <= supported_models):
             invalid.add("MODEL_NOT_CONFIGURED")
         if rule.kind == "memory" and (rule.name not in {"memory_read", "memory_write"} or set(rule.targets) != {"demo_memory"}):

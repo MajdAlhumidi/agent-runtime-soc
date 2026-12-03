@@ -18,6 +18,7 @@ from app.storage import migrations
 from app.storage.migrations import run_migrations
 from app.storage.migrations.v0001 import migrate_session_operations
 from app.storage.sensitive_columns import SENSITIVE_COLUMNS
+from app.storage.statements import Statement
 from scripts.backup_sqlite import backup_database, verify_database
 from tests.conftest import policy, register
 
@@ -131,6 +132,7 @@ def test_populated_wal_upgrade_preserves_historical_rows_and_restores(tmp_path):
         ledger = [tuple(row) for row in connection.execute("SELECT * FROM schema_migrations ORDER BY version")]
         assert [(row[0], row[1]) for row in ledger] == [
             ("0001", "baseline"), ("0002", "tenant_keys"), ("0003", "policy_shadowing"),
+            ("0004", "credential_brokering"),
         ]
 
     raw.initialize()
@@ -195,11 +197,85 @@ def test_additive_shadow_migration_preserves_populated_tenant_store(tmp_path, mo
         assert journal_identity(verify_journal(connection)) == initial_journal
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         latest = projected_rows(connection, domain)
-        assert latest.pop("schema_migrations")[:2] == rows.pop("schema_migrations")
+        ledger = latest.pop("schema_migrations")
+        assert ledger[:2] == rows.pop("schema_migrations")
+        assert [row[1] for row in ledger[2:]] == ["0003", "0004"]
         assert latest == rows
-        assert connection.execute("SELECT version FROM schema_migrations ORDER BY version DESC").fetchone()[0] == "0003"
         assert connection.execute("SELECT COUNT(*) FROM policy_shadow_candidates").fetchone()[0] == 0
     assert journal_identity(verify_database(before)) == initial_journal
+
+
+def test_credential_reference_migration_and_wal_restore(tmp_path, monkeypatch):
+    source = tmp_path / "shadow.sqlite3"
+    populate_versionless(source)
+    database = Database(source)
+    with monkeypatch.context() as frozen:
+        frozen.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[:3])
+        database.initialize()
+
+    # Populate the previous phase table as well as the legacy data.
+    with database.write() as connection:
+        connection.execute("""INSERT INTO policy_shadow_candidates
+            (tenant_id, agent_id, change_id, candidate_digest, selected_at)
+            SELECT tenant_id, agent_id, change_id, candidate_digest, 3
+            FROM policy_changes WHERE change_id='legacy-draft'""")
+    with database.read() as connection:
+        domain = domain_columns(connection)
+        assert "credential_references" not in domain
+        before_rows = projected_rows(connection, domain)
+        before_journal = journal_identity(verify_journal(connection))
+
+    rollback = tmp_path / "before-brokering.sqlite3"
+    assert journal_identity(backup_database(source, rollback)) == before_journal
+
+    database.initialize()
+    with database.read() as connection:
+        after_rows = projected_rows(connection, domain)
+        ledger = after_rows.pop("schema_migrations")
+        assert ledger[:-1] == before_rows.pop("schema_migrations")
+        assert ledger[-1][1:3] == ("0004", "credential_brokering")
+        assert after_rows == before_rows
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert journal_identity(verify_journal(connection)) == before_journal
+
+    scope = "catalogue.read"
+    initial = (scope, "env", "SOC_CATALOGUE_LEASE", fingerprint("https://catalogue.invalid/item"))
+    reference = (scope, "file", "/run/secrets/catalogue-lease", initial[-1])
+    with database.write_store() as repository:
+        assert repository.run(Statement.CREDENTIAL_REFERENCE, (scope,)).fetchone() is None
+        repository.run(Statement.UPSERT_CREDENTIAL_REFERENCE, initial)
+        repository.run(Statement.UPSERT_CREDENTIAL_REFERENCE, reference)
+        assert tuple(repository.run(Statement.CREDENTIAL_REFERENCE, (scope,)).fetchone()) == reference
+
+    # Hold a read snapshot while another tenant's matching reference commits to WAL.
+    snapshot = tmp_path / "after-brokering.sqlite3"
+    with database.read() as reader:
+        assert reader.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM credential_references").fetchone()[0] == 1
+        with database.write() as connection:
+            connection.execute("""INSERT INTO credential_references(tenant_id, scope, provider, locator, audience_digest)
+                VALUES ('second-tenant', ?, ?, ?, ?)""", initial)
+        assert reader.execute("SELECT COUNT(*) FROM credential_references").fetchone()[0] == 1
+        assert journal_identity(backup_database(source, snapshot)) == before_journal
+    assert journal_identity(verify_database(rollback)) == before_journal
+
+    restored_path = tmp_path / "restored-brokering.sqlite3"
+    shutil.copy2(snapshot, restored_path)
+    restored = Database(restored_path)
+    restored.initialize()
+    assert journal_identity(restored.verify_integrity()) == before_journal
+    with restored.write_store() as repository:
+        row = repository.run(Statement.CREDENTIAL_REFERENCE, (scope,)).fetchone()
+        assert tuple(row) == reference
+        assert set(row.keys()) == {"scope", "provider", "locator", "audience_digest"}
+        assert repository.run(Statement.DELETE_CREDENTIAL_REFERENCE, (scope,)).rowcount == 1
+        assert repository.run(Statement.CREDENTIAL_REFERENCE, (scope,)).fetchone() is None
+    with restored.read() as connection:
+        remaining = connection.execute("""SELECT tenant_id, scope, provider, locator, audience_digest
+            FROM credential_references""").fetchall()
+        assert [tuple(row) for row in remaining] == [("second-tenant", *initial)]
+        assert connection.execute("SELECT COUNT(*) FROM schema_migrations WHERE version='0004'").fetchone()[0] == 1
 
 
 def test_failed_foreign_key_check_rolls_back_all_pending_versions(tmp_path):
@@ -222,7 +298,7 @@ def test_tenant_schema_constraints_and_sensitive_registry(environment):
     with core.db.read() as connection:
         tables = domain_columns(connection)
         assert "tenant_id" not in tables.pop("schema_migrations")
-        assert len(tables) == 22 and SENSITIVE_COLUMNS.keys() <= tables.keys()
+        assert len(tables) == 23 and SENSITIVE_COLUMNS.keys() <= tables.keys()
         for name, columns in tables.items():
             tenant = next(col for col in connection.execute(f"PRAGMA table_info({name})") if col["name"] == "tenant_id")
             assert (tenant["type"], tenant["notnull"], tenant["dflt_value"], tenant["pk"]) == ("TEXT", 1, "'default'", 1)

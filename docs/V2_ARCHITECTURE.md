@@ -35,6 +35,10 @@ flowchart TD
 
 All input content and reported provenance are untrusted. The protected action is normalized against its explicit adapter schema. Recognized credential material is blocked before budget reservation or outbound inference/retained memory. A protected model response is inspected before release, and its session, credential and policy version are rechecked. The model has no permission to change policy, grant approvals or invoke administrative operations. A reported concern can contribute review evidence only.
 
+## Credential brokering
+
+Phase 1.2 introduces an execution-only credential boundary for configured LLM requests, the optional analyst and the read-only store catalogue. The tool and model gateways require a committed claim and a current session before resolving a server-side reference. Named providers issue a scope- and audience-bound lease. The broker enforces expiry, and the gateway injects the credential only at the configured HTTPS destination. Provider details and values stay outside events and responses. The existing synthetic tools use their local fixture path. See [credential brokering](credential-brokering.md) and [network enforcement limits](../deploy/README.md#limits).
+
 ## Policy lifecycle
 
 The candidate is validated against supported actions and configured model/memory adapters. A proposal stores the active base version and digest, the canonical candidate digest, and the author credential. Review requires a distinct credential with `review_policy`. Activation requires `manage` and rechecks the exact candidate, independent review, supported adapters and active base. The existing policy version is never overwritten. A rollback copies a prior valid manifest to a new candidate and ultimately creates a new monotonic version. Pending approvals remain bound to their original policy version. A budget freeze authorization also becomes ineffective after a policy revision.

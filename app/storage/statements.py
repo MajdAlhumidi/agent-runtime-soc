@@ -7,6 +7,15 @@ from enum import Enum
 
 
 class Statement(Enum):
+    # Credential references
+    CREDENTIAL_REFERENCE = """SELECT scope, provider, locator, audience_digest
+        FROM credential_references WHERE tenant_id=?1 AND scope=?2"""
+    UPSERT_CREDENTIAL_REFERENCE = """INSERT INTO credential_references
+        (tenant_id, scope, provider, locator, audience_digest) VALUES (?1, ?2, ?3, ?4, ?5)
+        ON CONFLICT(tenant_id, scope) DO UPDATE SET
+            provider=excluded.provider, locator=excluded.locator, audience_digest=excluded.audience_digest"""
+    DELETE_CREDENTIAL_REFERENCE = "DELETE FROM credential_references WHERE tenant_id=?1 AND scope=?2"
+
     # Journal
     AUDIT_CHECKPOINT = "SELECT * FROM audit_checkpoint WHERE tenant_id=?1 AND singleton=1"
     EVENT_TAIL = "SELECT * FROM events WHERE tenant_id=?1 ORDER BY seq DESC LIMIT 1"

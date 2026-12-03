@@ -1,0 +1,59 @@
+# Combine this overlay with compose.yaml from the repository root.
+# Docker Engine 28+ is required for isolated bridge gateway mode.
+services:
+  soc:
+    environment:
+      SOC_TRUSTED_GATEWAY_HOST: soc
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    sysctls:
+      net.ipv4.ip_forward: "0"
+    networks:
+      agent_isolated:
+        ipv4_address: 172.30.76.2
+      soc_upstream: {}
+
+  agent:
+    image: "${SOC_AGENT_IMAGE:?Set a trusted agent image}"
+    user: "10002:10002"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev,size=16m
+    environment:
+      SOC_BASE_URL: http://soc:8765
+      SOC_SESSION_ID: "${SOC_AGENT_SESSION_ID:?Set the provisioned session ID}"
+      SOC_AGENT_TOKEN_FILE: /run/secrets/soc_agent_token
+    secrets:
+      - soc_agent_token
+    # Use a fixed local name and no external resolver for this container.
+    extra_hosts:
+      - "soc=172.30.76.2"
+    dns:
+      - 127.0.0.1
+    depends_on:
+      soc:
+        condition: service_healthy
+    networks:
+      - agent_isolated
+
+secrets:
+  soc_agent_token:
+    file: "${SOC_AGENT_TOKEN_PATH:?Set the absolute path to the agent token file}"
+
+networks:
+  agent_isolated:
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config:
+        - subnet: 172.30.76.0/24
+  soc_upstream:
+    driver: bridge
+    enable_ipv6: false

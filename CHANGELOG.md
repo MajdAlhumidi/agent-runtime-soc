@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Phase 1.2 credential brokering and egress isolation
+
+- Added tenant-scoped reference storage in migration `0004`, environment and file lease providers, and a Vault adapter boundary.
+- Wired scoped execution leases into the model, optional analyst, and read-only store catalogue through HTTP and MCP.
+- Added credential-canary coverage for response bodies, transport diagnostics, audit data, exports and fail-closed dispatch.
+- Added Docker Compose, nftables and Kubernetes reference topologies. See [broker setup](docs/credential-brokering.md) and [egress limits](deploy/README.md#limits).
+
 ### Phase 1.1 candidate policy shadowing
 
 - Added owner-controlled candidate shadowing with audited deterministic

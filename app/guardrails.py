@@ -13,7 +13,7 @@ _SECRET_PATTERNS = (
 )
 
 
-def classify_content(value, *, extra_secrets=()):
+def classify_content(value, *, extra_secrets=(), leased_secrets=()):
     """Inspect strings in a bounded JSON value, returning stable category codes.
 
     Callers validate input/output sizes first. In particular, no heuristic is
@@ -21,7 +21,7 @@ def classify_content(value, *, extra_secrets=()):
     """
     categories = set()
     pending = [value]
-    known = tuple(secret for secret in extra_secrets if secret and len(secret) >= 24)
+    known = tuple(secret for secret in extra_secrets if secret and len(secret) >= 24) + tuple(leased_secrets)
     while pending:
         item = pending.pop()
         if isinstance(item, str):
@@ -38,8 +38,9 @@ def classify_content(value, *, extra_secrets=()):
     return sorted(categories)
 
 
-def inspect_for_core(core, value):
-    return classify_content(value, extra_secrets=(core.settings.admin_key, core.settings.upstream_key))
+def inspect_for_core(core, value, *, extra_secrets=()):
+    return classify_content(value, extra_secrets=(core.settings.admin_key, core.settings.upstream_key),
+                            leased_secrets=extra_secrets)
 
 
 def validate_identifier(value: str):

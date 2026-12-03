@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse, FileResponse, StreamingResponse, Res
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .config import Settings
+from .credential_broker import CredentialBroker
 from .core import Principal, SecurityCore, SocError, session_status
 from .db import StoreUnavailable
 from .ops_log import operational_error
@@ -107,7 +108,7 @@ class RequestBounds:
         await self.app(scope, bounded_receive, send)
 
 
-def create_app(settings: Settings | None = None):
+def create_app(settings: Settings | None = None, *, broker: CredentialBroker | None = None):
     settings = settings or Settings.from_env()
     @asynccontextmanager
     async def lifespan(app):
@@ -129,14 +130,17 @@ def create_app(settings: Settings | None = None):
             stop.set()
             await task
     app = FastAPI(title="Agent Runtime SOC", version="0.2.0", lifespan=lifespan)
-    app.state.core = SecurityCore(settings)
+    app.state.core = SecurityCore(settings, broker=broker)
     app.state.settings = settings
     app.state.tool_gateway = ToolGateway(app.state.core)
     app.state.llm_gateway = LLMGateway(app.state.core)
     app.state.memory_gateway = MemoryGateway(app.state.core)
     app.state.detector = DetectionEngine(app.state.core)
     app.add_middleware(RequestBounds)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
+    allowed_hosts = ["localhost", "127.0.0.1", "testserver"]
+    if settings.trusted_gateway_host:
+        allowed_hosts.append(settings.trusted_gateway_host)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
 
     @app.middleware("http")
     async def security_headers(request, call_next):

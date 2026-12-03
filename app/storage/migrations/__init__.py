@@ -2,13 +2,14 @@
 import sqlite3
 import time
 
-from . import v0001, v0002, v0003
+from . import v0001, v0002, v0003, v0004
 
 
 MIGRATIONS = (
     ("0001", "baseline", v0001.apply),
     ("0002", "tenant_keys", v0002.apply),
     ("0003", "policy_shadowing", v0003.apply),
+    ("0004", "credential_brokering", v0004.apply),
 )
 
 

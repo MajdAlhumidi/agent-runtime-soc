@@ -5,9 +5,15 @@ from .schemas import ActionRequest, CatalogueArgs, DiscountArgs, MemoryArgs, Ide
 from .security import canonical_json
 
 
-TOOL_MODELS = {"catalog_lookup": CatalogueArgs, "discount_apply": DiscountArgs}
+STORE_CATALOG_LOOKUP = "store_catalog_lookup"
+TOOL_MODELS = {
+    "catalog_lookup": CatalogueArgs,
+    "discount_apply": DiscountArgs,
+    STORE_CATALOG_LOOKUP: CatalogueArgs,
+}
 TOOL_DESCRIPTIONS = {
     "catalog_lookup": "Read a synthetic catalogue item.",
+    STORE_CATALOG_LOOKUP: "Read a store catalogue item by SKU.",
     "discount_apply": "Apply a discount to a synthetic catalogue item; operator approval may be required.",
 }
 
@@ -55,7 +61,7 @@ class ChatRequest(BaseModel):
                 raise ValueError("Unsupported tool definition")
             name = function.get("name")
             if not isinstance(name, str) or name not in TOOL_MODELS or name in names:
-                raise ValueError("Only registered demo tools are supported")
+                raise ValueError("Only registered tools are supported")
             names.append(name)
         return self
 
@@ -113,7 +119,7 @@ def action_cost(action: ActionRequest, base_units: int) -> int:
 
 def review_details(action: ActionRequest):
     if action.kind == "tool":
-        # The only tools are synthetic catalogue actions with a strict argument schema.
+        # Tool arguments use explicit schemas and exclude upstream credentials.
         return dict(action.arguments)
     if action.kind == "memory":
         value = action.arguments.get("value", "")
