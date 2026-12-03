@@ -26,6 +26,8 @@ SAFETY_CEILING_MS = 126.408
 STRICT_LIMIT_MS = 65.0
 MODEL = "configured-fixture-model"
 UPSTREAM_URL = "https://example.invalid/v1/chat/completions"
+CATALOGUE_URL = "https://catalogue.invalid/v1/item"
+CATALOGUE_TOOL = "store_catalog_lookup"
 
 
 def require(condition, message):
@@ -39,7 +41,7 @@ def percentiles(samples):
             for p in (50, 95, 99)}
 
 
-def provision(client, admin, *, shadow, sequence, sequence_history_rows):
+def provision(client, admin, *, shadow, sequence, sequence_history_rows, parameters):
     rules = [
         {"kind": "tool", "name": "catalog_lookup", "targets": ["SKU-100"], "tasks": ["sales"], "cost_units": 1},
         {"kind": "tool", "name": "discount_apply", "targets": ["SKU-100"], "tasks": ["sales"], "cost_units": 3,
@@ -50,6 +52,15 @@ def provision(client, admin, *, shadow, sequence, sequence_history_rows):
     ]
     if sequence is not None:
         rules[2]["sequence_policy"] = sequence
+    if parameters:
+        parameter_policy = {"argument_schema": {
+            "type": "object", "required": ["sku"], "additionalProperties": False,
+            "properties": {"sku": {"type": "string", "minLength": 7, "maxLength": 80, "enum": ["SKU-100"]}},
+        }, "regex": {"sku": {"allow": [r"^SKU-\d{3}$"], "deny": ["999$"]}},
+            "destination": {"hosts": ["catalogue.invalid"]},
+            "rate_limit": {"max_calls": 1000, "window_seconds": 86400}}
+        rules.append({"kind": "tool", "name": CATALOGUE_TOOL, "targets": ["SKU-100"], "tasks": ["sales"],
+                      "parameter_policy": parameter_policy})
     response = client.post("/admin/agents", headers=admin, json={
         "name": "Fixture sales agent", "framework": "python",
         "integrations": ["mcp_stdio", "llm_proxy", "runtime_sdk"], "policy": {"rules": rules},
@@ -64,6 +75,10 @@ def provision(client, admin, *, shadow, sequence, sequence_history_rows):
                 "window_seconds": sequence["predicates"][0]["window_seconds"], "at_least": sequence_history_rows,
                 "effect": "deny"}]
             candidate_rules.append({**rules[2], "sequence_policy": {"predicates": predicates}})
+        if parameters:
+            candidate_rules[-1] = {**rules[-1], "parameter_policy": {
+                **parameter_policy, "rate_limit": {"max_calls": 1, "window_seconds": 86400},
+            }}
         draft = client.post(f"{agent_path}/policy-drafts", headers=admin, json={
             "expected_version": 1, "policy": {"rules": candidate_rules},
         })
@@ -80,16 +95,19 @@ def provision(client, admin, *, shadow, sequence, sequence_history_rows):
     return {"Authorization": f"Bearer {agent['agent_token']}", "X-SOC-Session": response.json()["session_id"]}
 
 
-def measure(db_path, *, shadow, sequence):
+def measure(db_path, *, shadow, sequence, parameters):
     import httpx
     from fastapi.testclient import TestClient
     from app.config import Settings
-    from app.gateways import llm
+    from app import core
+    from app.gateways import llm, tools
     from app.main import create_app
 
     settings = Settings(db_path=db_path, admin_key=secrets.token_urlsafe(32),
                         upstream_url=UPSTREAM_URL, upstream_key=secrets.token_urlsafe(32),
-                        upstream_model=MODEL, enable_external_llm=True)
+                        upstream_model=MODEL, enable_external_llm=True,
+                        catalogue_url=CATALOGUE_URL if parameters else None,
+                        catalogue_secret_ref="env:SOC_BENCH_CATALOGUE_KEY" if parameters else None)
     admin = {"Authorization": f"Bearer {settings.admin_key}"}
     body = {"model": MODEL, "messages": [{"role": "user", "content": "lookup SKU-100"}], "max_tokens": 32}
     provider_times, totals, overheads = [], [], []
@@ -110,6 +128,14 @@ def measure(db_path, *, shadow, sequence):
         provider_times.append(perf_counter_ns() - start)
         return response
 
+    def mock_catalogue(url, sku, credential, *, timeout):
+        start = perf_counter_ns()
+        credential.require(scope="catalogue.read", audience=url)
+        require(url == CATALOGUE_URL and sku == "SKU-100", "Unexpected catalogue destination or SKU")
+        response = {"sku": sku, "title": "Fixture studio light", "price_cents": 4000}
+        provider_times.append(perf_counter_ns() - start)
+        return response
+
     def mock_client(*args, **kwargs):
         return httpx.Client(*args, **kwargs, transport=httpx.MockTransport(mock_upstream))
 
@@ -118,6 +144,13 @@ def measure(db_path, *, shadow, sequence):
     app = create_app(settings)
     with ExitStack() as stack:
         stack.enter_context(patch.object(llm, "httpx", provider_http))
+        if parameters:
+            captured = time()
+            lease = json.dumps({"token": secrets.token_urlsafe(32), "scope": "catalogue.read",
+                                "audience": CATALOGUE_URL, "expires_at": captured + 900})
+            stack.enter_context(patch.dict(os.environ, {"SOC_BENCH_CATALOGUE_KEY": lease}))
+            stack.enter_context(patch.object(tools, "lookup", mock_catalogue))
+            stack.enter_context(patch.object(core, "now", lambda: captured))
         client = stack.enter_context(TestClient(app))
         seed_count, sequence_rules = 0, None
         if sequence:
@@ -137,7 +170,8 @@ def measure(db_path, *, shadow, sequence):
             sequence_rules = {"predicates": predicates}
 
         headers = provision(client, admin, shadow=shadow, sequence=sequence_rules,
-                            sequence_history_rows=seed_count)
+                            sequence_history_rows=seed_count, parameters=parameters)
+        tool_body = {"name": CATALOGUE_TOOL, "arguments": {"sku": "SKU-100"}, "session_id": headers["X-SOC-Session"]}
         for index in range(-seed_count, WARMUP + SAMPLES):
             if sequence:
                 # One old claim expires per new call. The full window and maximum
@@ -145,10 +179,19 @@ def measure(db_path, *, shadow, sequence):
                 clock[0] = first_sample + index * seconds_per_call
             headers["X-SOC-Request-ID"] = f"phase0-perf-{index:04d}"
             start = perf_counter_ns()
-            response = client.post("/v1/chat/completions", headers=headers, json=body)
+            if parameters:
+                response = client.post("/v1/tools/call", headers=headers,
+                                       json={**tool_body, "request_id": headers["X-SOC-Request-ID"]})
+            else:
+                response = client.post("/v1/chat/completions", headers=headers, json=body)
             elapsed = perf_counter_ns() - start
-            require(response.status_code == 200, f"Completion {index} returned HTTP {response.status_code}")
-            decision_id = response.headers.get("X-SOC-Decision-ID")
+            require(response.status_code == 200, f"Gateway call {index} returned HTTP {response.status_code}")
+            if parameters:
+                result = response.json()
+                require(result["outcome"]["status"] == "SUCCEEDED", "Parameter workload was not dispatched")
+                decision_id = result["decision"]["decision_id"]
+            else:
+                decision_id = response.headers.get("X-SOC-Decision-ID")
             require(decision_id and decision_id not in decision_ids, "Missing or duplicate decision ID")
             decision_ids.add(decision_id)
             require(len(provider_times) == seed_count + index + 1, "Expected exactly one mock execution per completion")
@@ -161,9 +204,10 @@ def measure(db_path, *, shadow, sequence):
             report = client.get("/admin/shadow/report?group_by=tool", headers=admin)
             require(report.status_code == 200, "Shadow report unavailable")
             (row,) = report.json()["rows"]
-            require(row["would_allow"] == seed_count and row["would_deny"] == WARMUP + SAMPLES
-                    and row["effective_allow"] == seed_count + WARMUP + SAMPLES,
-                    "Shadow report did not record one hypothetical denial per effective ALLOW")
+            candidate_allows = 1 if parameters else seed_count
+            total = seed_count + WARMUP + SAMPLES
+            require(row["would_allow"] == candidate_allows and row["would_deny"] == total - candidate_allows
+                    and row["effective_allow"] == total, "Unexpected Shadow report totals")
         with app.state.core.db.read() as connection:
             require(connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal", "SQLite WAL unavailable")
             decisions, charge = connection.execute(
@@ -173,6 +217,9 @@ def measure(db_path, *, shadow, sequence):
             charged = connection.execute("SELECT budget_used FROM sessions").fetchone()[0]
             require(decisions == outcomes == seed_count + WARMUP + SAMPLES, "Durable decisions and outcomes are incomplete")
             require(charged == charge and charged > 0, "Session charge does not balance")
+            if parameters:
+                (claims,) = connection.execute("SELECT SUM(claims) FROM tool_rate_counters").fetchone()
+                require(claims == decisions, "Per-tool rate charges do not balance with claims")
             if sequence:
                 marks, first, last = connection.execute("SELECT COUNT(*),MIN(occurred_at),MAX(occurred_at) FROM events WHERE sequence_steps=1").fetchone()
                 require(marks == decisions and last - first == (marks - 1) * seconds_per_call,
@@ -181,11 +228,12 @@ def measure(db_path, *, shadow, sequence):
             "overhead": percentiles(overheads), "end_to_end": percentiles(totals),
             "mock_callback": percentiles(provider_times[seed_count + WARMUP:]), "journal": "verified",
             "decisions_and_outcomes": decisions, "shadow_enabled": shadow,
+            **({"parameter_policy": True, "rate_charges": claims} if parameters else {}),
             **({"sequence_window_seconds": window, "sequence_history_rows": seed_count,
                 "sequence_predicates_per_policy": len(predicates)} if sequence else {})}
 
 
-def suite(repo, db_dir, revision, *, shadow=False, sequence=False):
+def suite(repo, db_dir, revision, *, shadow=False, sequence=False, parameters=False):
     if revision is None:
         revision = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     # Choose the checked-out implementation before importing the app.
@@ -193,7 +241,7 @@ def suite(repo, db_dir, revision, *, shadow=False, sequence=False):
     runs = []
     for _ in range(RUNS):
         with TemporaryDirectory(prefix="soc-gateway-perf-", dir=db_dir) as temporary:
-            runs.append(measure(Path(temporary) / "soc.sqlite3", shadow=shadow, sequence=sequence))
+            runs.append(measure(Path(temporary) / "soc.sqlite3", shadow=shadow, sequence=sequence, parameters=parameters))
     return {
         "revision": revision,
         "environment": {
@@ -213,12 +261,14 @@ def main():
     mode.add_argument("--baseline", type=Path, help="Clean reference checkout on the same runner")
     mode.add_argument("--strict", action="store_true", help="Require the nightly and pre-release budget")
     parser.add_argument("--shadow", action="store_true", help="Measure the candidate with policy shadowing enabled")
-    parser.add_argument("--sequence", action="store_true", help="Exercise full sequence windows and all predicates")
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--sequence", action="store_true", help="Exercise full sequence windows and all predicates")
+    workload.add_argument("--parameters", action="store_true", help="Exercise canonical schemas, URL/regex checks and durable tool rate limits")
     parser.add_argument("--db-dir", type=Path, help="Parent of isolated, temporary SQLite directories")
     parser.add_argument("--revision", help="Image's source revision when running outside a Git worktree")
     args = parser.parse_args()
-    if args.sequence and args.baseline:
-        parser.error("--sequence compares with the strict budget only, without a legacy baseline")
+    if (args.sequence or args.parameters) and args.baseline:
+        parser.error("The selected workload compares against the strict budget only")
 
     repo = args.repo.resolve(strict=True)
     baseline = None
@@ -229,7 +279,8 @@ def main():
             command.extend(("--db-dir", str(args.db_dir.resolve(strict=True))))
         baseline = json.loads(subprocess.check_output(command, cwd=base, text=True))
 
-    candidate = suite(repo, args.db_dir, args.revision, shadow=args.shadow, sequence=args.sequence)
+    candidate = suite(repo, args.db_dir, args.revision, shadow=args.shadow, sequence=args.sequence,
+                      parameters=args.parameters)
     if baseline is not None:
         require(baseline["environment"] == candidate["environment"], "Runner or dependency environment changed")
         relative_delta = 100 * (candidate["p95_ms"] / baseline["p95_ms"] - 1)

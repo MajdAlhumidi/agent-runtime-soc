@@ -56,7 +56,9 @@ stateDiagram-v2
     Stale --> [*]
 ```
 
-`Stale` is a computed state for a prior draft/review whose base is no longer active. The compatibility direct-update endpoint is owner-only and audited with `OWNER_DIRECT_UPDATE`; it is intentionally not represented as a reviewed change.
+A draft or review becomes stale when its base is superseded. In production the author and reviewer must have separate host-enrolled subjects. The audited compatibility direct-update route is restricted to local mode. New production agents start with default deny until the first reviewed policy is published. [Policy publication and upgrade](parameter-policy.md#production-and-local-operation)
+
+Immutable versions provide the policy reference on each bound authorization decision. Cached validators check the normalized action before the core commits a claim. Tool quotas use a tenant-scoped counter and prior claims in the same transaction. YAML and JSON previews take read-only snapshots and use bounded, sanitized historical evidence. [Parameter policy architecture and limits](parameter-policy.md)
 
 ## Candidate policy shadowing
 

@@ -21,10 +21,17 @@ type TaintEffect='deny'|'require_approval';
 type SequencePredicate={window_seconds:number;steps:string[];effect:TaintEffect}&(
   {predicate:'ordered'}|{predicate:'count';at_least:number}
 );
+type ParameterPolicy={argument_schema?:Record<string,unknown>;urls?:Record<string,unknown>;regex?:Record<string,unknown>;
+  destination?:Record<string,unknown>;rate_limit?:{max_calls:number;window_seconds:number}};
 type PolicyRule={kind:string;name:string;targets:string[];tasks:string[];cost_units:number;require_approval:boolean;schema_version:number;
   taint_conditions?:{when_all:TaintLabel[];effect:TaintEffect}[];lethal_trifecta?:TaintEffect;
-  sequence_policy?:{schema_version:1;predicates:SequencePredicate[]}};
+  sequence_policy?:{schema_version:1;predicates:SequencePredicate[]};parameter_policy?:ParameterPolicy};
 type PolicyManifest={schema_version:number;rules:PolicyRule[]};
+type PolicyFormat='json'|'yaml';
+type PreviewAction='validate'|'diff'|'dry-run';
+type PolicyPreview={operation:PreviewAction;active_version:number;candidate_digest:string;validation:PolicyValidation;
+  rule_diff?:RuleChange[];observations?:number;results?:{would_allow:number;would_deny:number;would_require_approval:number;unavailable:number}};
+const POLICY_FILE_LIMIT=65_536;
 type RuleChange={kind:string;name:string;change:string;before:PolicyRule|null;after:PolicyRule|null};
 type PolicyVersion={version:number;digest:string;created_at:number;policy:PolicyManifest|null;validation:PolicyValidation};
 type PolicyChange={change_id:string;agent_id:string;base_version:number;candidate_digest:string;state:string;created_by:string;reviewed_by:string|null;source_version:number|null;activated_version:number|null;stale:boolean;policy:PolicyManifest;validation:PolicyValidation;rule_diff:RuleChange[]|null;shadowed:boolean};
@@ -155,6 +162,7 @@ function RuleFacts({rule}:{rule:PolicyRule|null}){
     </span>)}
     {rule.taint_conditions?.map((condition,index)=><span key={index}>{condition.when_all.map(label).join(' + ')} → {label(condition.effect)}</span>)}
     {rule.lethal_trifecta&&<span>Outbound trifecta → {label(rule.lethal_trifecta)}</span>}
+    {rule.parameter_policy&&<details><summary>Parameter constraints</summary><pre>{JSON.stringify(rule.parameter_policy,null,2)}</pre></details>}
   </div>;
 }
 
@@ -175,7 +183,7 @@ function PolicyPromotion({change,busy,mutate}:{change:PolicyChange;busy:boolean;
     if(change.shadowed&&!justification)return;
     if(!window.confirm('Activate this exact reviewed policy? Pending approvals and automatic response authorization from the previous version will no longer apply.'))return;
     const body={candidate_digest:change.candidate_digest,...(change.shadowed?{reason:justification}:{})};
-    void mutate(`/admin/policy-changes/${change.change_id}/activate`,body,'Reviewed policy activated.');
+    void mutate(`/admin/policy-changes/${change.change_id}/publish`,body,'Reviewed policy activated.');
   }
 
   return <form className="policy-promotion" onSubmit={activate}>
@@ -220,11 +228,18 @@ export function GovernanceView(props:SharedProps){
   const [selected,setSelected]=useState(''),[reload,setReload]=useState(0),[busy,setBusy]=useState(false);
   const agentId=props.agents.some(a=>a.agent_id===selected)?selected:props.agents[0]?.agent_id||'';
   const {data:history,loading,failure}=useRemote<History>(props,agentId?`/admin/agents/${agentId}/policies`:null,reload);
-  const [editor,setEditor]=useState<{agentId:string;version:number;text:string}|null>(null);
+  const [editor,setEditor]=useState<{agentId:string;version:number;text:string;format:PolicyFormat}|null>(null);
+  const [preview,setPreview]=useState<PolicyPreview|null>(null);
   const current=history?.agent_id===agentId?history:null;
   const active=current?.versions.find(v=>v.version===current.active_version);
   const canManage=props.me.capabilities.includes('manage');
-  useEffect(()=>{if(active?.policy&&(!editor||editor.agentId!==agentId))setEditor({agentId,version:active.version,text:JSON.stringify(active.policy,null,2)});},[agentId,active?.version]);
+  function reloadEditor(){
+    if(active?.policy)setEditor({agentId,version:active.version,text:JSON.stringify(active.policy,null,2),format:'json'});
+    setPreview(null);
+  }
+  useEffect(()=>{
+    if(active?.policy&&(!editor||editor.agentId!==agentId))reloadEditor();
+  },[agentId,active?.version]);
   const mutate:PolicyMutation=async(path,body,message,method='POST')=>{
     setBusy(true);
     try{
@@ -234,10 +249,40 @@ export function GovernanceView(props:SharedProps){
       await props.onRefresh();
     }catch(e){report(props,e);}finally{setBusy(false);}
   };
-  async function submit(e:FormEvent){e.preventDefault();if(!editor||!current)return;let policy:unknown;try{policy=JSON.parse(editor.text);}catch{props.onError('Policy must be valid JSON.');return;}await mutate(`/admin/agents/${agentId}/policy-drafts`,{expected_version:editor.version,policy},'Draft saved. A different authorized credential must review its exact digest.');}
+  async function submit(e:FormEvent){
+    e.preventDefault();
+    if(!editor||!current||editor.version!==current.active_version)return;
+    await mutate('/admin/agents/'+agentId+'/policy-drafts/file',
+      {expected_version:editor.version,format:editor.format,content:editor.text},
+      'Draft saved for independent review.');
+  }
+  async function previewFile(operation:PreviewAction){
+    if(!editor||editor.agentId!==agentId)return;
+    setBusy(true);
+    setPreview(null);
+    try{
+      const result=await post<PolicyPreview>(props.adminKey,'/admin/agents/'+agentId+'/policy/'+operation,
+        {format:editor.format,content:editor.text});
+      setPreview(result);
+    }catch(error){report(props,error);}finally{setBusy(false);}
+  }
+  async function openFile(file:File|undefined){
+    if(!editor||!file)return;
+    const extension=file.name.split('.').at(-1)?.toLowerCase();
+    if(file.size>POLICY_FILE_LIMIT||!extension||!['json','yaml','yml'].includes(extension)){
+      props.onError('Choose a JSON or YAML file up to 64 KiB.');
+      return;
+    }
+    setBusy(true);
+    try{
+      const text=await file.text();
+      setEditor({...editor,text,format:extension==='json'?'json':'yaml'});
+      setPreview(null);
+    }catch(error){report(props,error);}finally{setBusy(false);}
+  }
   if(!props.agents.length)return <Panel title="Policy governance" icon="governance"><Empty>Register an agent first. Policy review is scoped to that agent.</Empty></Panel>;
-  return <div data-testid="governance-view"><RemoteWarning failure={failure} onRetry={()=>setReload(x=>x+1)}/><div className="context-banner"><div><span className="eyebrow">POLICY CHANGE CONTROL</span><h2>Draft, review, activate</h2><p>Review is bound to the candidate digest and current base version. Rollback creates a new monotonic revision; existing approvals cannot authorize a changed policy.</p></div><Badge value={props.me.role}/></div><div className="governance-steps"><div className="governance-step"><span className="agent-avatar"><Icon name="terminal" size={19}/></span><div><strong>01 · Create draft</strong><small>Owner proposes exact rules</small></div></div><div className="governance-step"><span className="agent-avatar"><Icon name="approval" size={19}/></span><div><strong>02 · Independent review</strong><small>Different authorized credential</small></div></div><div className="governance-step"><span className="agent-avatar"><Icon name="shield" size={19}/></span><div><strong>03 · Activate version</strong><small>Owner commits reviewed candidate</small></div></div></div><Panel title="Agent policy" icon="governance" action={<select aria-label="Select policy agent" value={agentId} onChange={e=>{setSelected(e.target.value);setEditor(null);}}>{props.agents.map(a=><option key={a.agent_id} value={a.agent_id}>{a.name}</option>)}</select>}>
-    {!current?<Empty>{loading?'Loading policy history…':'Policy history unavailable.'}</Empty>:<div className="security-body"><div className="split"><div><span className="eyebrow">ACTIVE POLICY</span><h3>Version {current.active_version}</h3><code>{active?.digest}</code></div>{active&&<Badge value={active.validation.supported?'supported':'needs_attention'}/>}</div>{active&&[...active.validation.errors,...active.validation.warnings].map(code=><p className="warning-text small" key={code}>{label(code)}</p>)}<p className="small muted-text">The legacy owner-direct API remains available for compatibility and is separately audited. The console uses independent credential review.</p>{current.shadow_candidate&&<div className="shadow-selection" data-testid="selected-shadow-candidate">
+  return <div data-testid="governance-view"><RemoteWarning failure={failure} onRetry={()=>setReload(x=>x+1)}/><div className="context-banner"><div><span className="eyebrow">POLICY CHANGE CONTROL</span><h2>Draft, review, activate</h2><p>Review is bound to the candidate digest and current base version. Rollback creates a new monotonic revision; existing approvals cannot authorize a changed policy.</p></div><Badge value={props.me.role}/></div><div className="governance-steps"><div className="governance-step"><span className="agent-avatar"><Icon name="terminal" size={19}/></span><div><strong>01 · Create draft</strong><small>Owner proposes exact rules</small></div></div><div className="governance-step"><span className="agent-avatar"><Icon name="approval" size={19}/></span><div><strong>02 · Independent review</strong><small>Different authorized credential</small></div></div><div className="governance-step"><span className="agent-avatar"><Icon name="shield" size={19}/></span><div><strong>03 · Activate version</strong><small>Owner commits reviewed candidate</small></div></div></div><Panel title="Agent policy" icon="governance" action={<select aria-label="Select policy agent" value={agentId} disabled={busy} onChange={e=>{setSelected(e.target.value);setEditor(null);setPreview(null);}}>{props.agents.map(a=><option key={a.agent_id} value={a.agent_id}>{a.name}</option>)}</select>}>
+    {!current?<Empty>{loading?'Loading policy history…':'Policy history unavailable.'}</Empty>:<div className="security-body"><div className="split"><div><span className="eyebrow">ACTIVE POLICY</span><h3>Version {current.active_version}</h3><code>{active?.digest}</code></div>{active&&<Badge value={active.validation.supported?'supported':'needs_attention'}/>}</div>{active&&[...active.validation.errors,...active.validation.warnings].map(code=><p className="warning-text small" key={code}>{label(code)}</p>)}<p className="small muted-text">Production requires independent review before publication.</p>{current.shadow_candidate&&<div className="shadow-selection" data-testid="selected-shadow-candidate">
       <div><strong>Candidate in shadow</strong><p className="small muted-text">
         <code title={current.shadow_candidate.candidate_version}>{short(current.shadow_candidate.candidate_version)}</code>
         {' · Selected '}{timestamp(current.shadow_candidate.selected_at)}
@@ -246,7 +291,47 @@ export function GovernanceView(props:SharedProps){
         `/admin/agents/${agentId}/shadow/${current.shadow_candidate?.change_id}`,undefined,'Shadow evaluation stopped.','DELETE'
       )}>Stop shadow evaluation</button>}
     </div>}</div>}</Panel>
-    {canManage&&current&&<Panel title="Create policy draft" icon="terminal" subtitle="No runtime policy changes until reviewed and activated."><form className="security-body" onSubmit={submit}>{editor&&editor.agentId===agentId?<><div className="split"><span className="small">Base version {editor.version}</span><button type="button" className="secondary" disabled={!active?.policy} onClick={()=>active?.policy&&setEditor({agentId,version:active.version,text:JSON.stringify(active.policy,null,2)})}>Reload active policy</button></div>{editor.version!==current.active_version&&<p className="warning-text small">The base version changed. Reload it before submitting.</p>}<textarea data-testid="policy-editor" aria-label="Candidate policy JSON" className="policy-editor" value={editor.text} onChange={e=>setEditor({...editor,text:e.target.value})} spellCheck={false} maxLength={100000} required/><button data-testid="create-policy-draft" className="primary" disabled={busy||editor.version!==current.active_version}><Icon name="governance" size={16}/>Create draft</button></>:<Empty>No valid active manifest. Review the integrity finding.</Empty>}</form></Panel>}
+    {current&&<Panel title="Policy file" icon="terminal" subtitle="Validate, compare, or replay a JSON or YAML candidate before review.">
+      {editor&&editor.agentId===agentId?<form className="security-body" onSubmit={submit}>
+        <div className="split">
+          <span className="small">Base version {editor.version}</span>
+          <button type="button" className="secondary" disabled={busy||!active?.policy} onClick={reloadEditor}>Reload active policy</button>
+        </div>
+        {editor.version!==current.active_version&&<p className="warning-text small">The base version changed. Reload it before creating a draft.</p>}
+        <div className="card-actions">
+          <label>Policy format <select value={editor.format} disabled={busy}
+            onChange={e=>{setEditor({...editor,format:e.target.value as PolicyFormat});setPreview(null);}}>
+            <option value="json">JSON</option><option value="yaml">YAML</option>
+          </select></label>
+          <label>Open policy file <input type="file" accept=".yaml,.yml,.json" disabled={busy}
+            onChange={e=>{void openFile(e.currentTarget.files?.[0]);e.currentTarget.value='';}}/></label>
+        </div>
+        <textarea data-testid="policy-editor" aria-label="Candidate policy" className="policy-editor" value={editor.text}
+          onChange={e=>{setEditor({...editor,text:e.target.value});setPreview(null);}}
+          disabled={busy} spellCheck={false} maxLength={POLICY_FILE_LIMIT} required/>
+        <div className="card-actions">
+          {([['validate','Validate'],['diff','Compare'],['dry-run','Dry run']] as const).map(([operation,title])=>
+            <button key={operation} type="button" className="secondary" disabled={busy||!editor.text.trim()}
+              onClick={()=>void previewFile(operation)}>{title}</button>)}
+          {canManage&&<button type="submit" data-testid="create-policy-draft" className="primary"
+            disabled={busy||!editor.text.trim()||editor.version!==current.active_version}>Create draft</button>}
+        </div>
+        {preview&&<div className="detail-card" data-testid="policy-file-preview" role="status">
+          <div className="split">
+            <strong>Compared with version {preview.active_version}</strong>
+            <Badge value={preview.validation.supported?'supported':'needs_attention'}/>
+          </div>
+          <code>{preview.candidate_digest}</code>
+          {[...preview.validation.errors,...preview.validation.warnings].map(code=>
+            <p className="warning-text small" key={code}>{label(code)}</p>)}
+          {preview.rule_diff&&<PolicyDiff changes={preview.rule_diff}/>}
+          {preview.results&&<p className="small">
+            {preview.observations} observations · {preview.results.would_allow} would allow · {preview.results.would_deny} would deny ·{' '}
+            {preview.results.would_require_approval} would require approval · {preview.results.unavailable} unavailable
+          </p>}
+        </div>}
+      </form>:<Empty>Load policy history to open the editor.</Empty>}
+    </Panel>}
     {current&&<Panel title="Change requests" icon="approval" subtitle="Select an exact change for shadow evaluation or request independent review.">
       {current.changes.length?<div className="change-list">
         {current.changes.map(change=><PolicyChangeCard key={change.change_id} change={change} operator={props.me}

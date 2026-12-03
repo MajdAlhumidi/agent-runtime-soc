@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Phase 2.4 parameter policy and policy-as-code
+
+- Validate canonical tool arguments with bounded JSON Schema, URL rules, Rust regex, and atomic per-tool quota enforcement across conversation leases.
+- Add YAML and JSON previews and reviewed publication and rollback to the API, CLI and console. Require host-enrolled independent subjects in production and audit attempted direct updates.
+- Protect immutable policy versions and verify counter recovery with migration `0009`. Add strict parameter-policy benchmarks with and without Shadow. See the [parameter policy guide](docs/parameter-policy.md).
+
 ### Phase 2.3 sequence policies
 
 - Add versioned ordered and count predicates with bounded history, transactional enforcement, and continuity across conversation leases.

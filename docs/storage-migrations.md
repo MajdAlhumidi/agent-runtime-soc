@@ -65,6 +65,8 @@ versions. Event cursors and verification fields retain their historical values.
    The next append respects the legacy SQLite sequence high-water mark.
 
 For migration `0008`, see [sequence history upgrade and recovery](sequence-policy.md#migration-and-recovery).
+
+For migration `0009`, see [immutable policy versions and counter recovery](parameter-policy.md#upgrade-and-recovery).
 It populates a covering index from retained gateway events and preserves the
 original audit bytes.
 

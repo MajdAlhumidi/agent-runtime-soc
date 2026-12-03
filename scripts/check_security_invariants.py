@@ -58,7 +58,7 @@ RAW_SQL_METHODS = {"execute", "executescript", "executemany"}
 
 def find_call(tree, name, callee, argument):
     function = next((node for node in ast.walk(tree)
-                     if isinstance(node, ast.FunctionDef) and node.name == name), None)
+                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name), None)
     calls = (node for node in ast.walk(function) if isinstance(node, ast.Call)) if function else ()
     return next((call for call in calls if ast.unparse(call.func) == callee and (
         argument is None or (call.args and isinstance(call.args[0], ast.Constant)
@@ -369,6 +369,76 @@ def check_sequence_boundaries(modules):
     print("Sequence history is bounded, audit-linked and checked before live claims and approval consumption")
 
 
+def check_parameter_policy_boundaries(modules):
+    registrations = migration_registrations(modules)
+    if len(registrations) < 9 or (ast.literal_eval(registrations[8].elts[0]),
+        ast.unparse(registrations[8].elts[2])) != ("0009", "v0009.apply"):
+        raise ValueError("Immutable policies and rate counters require migration 0009")
+    migration = modules["app/storage/migrations/v0009.py"]
+    sql = " ".join(node.value for node in ast.walk(migration)
+                   if isinstance(node, ast.Constant) and isinstance(node.value, str))
+    for guard in ("policy_version_no_update", "policy_version_no_delete", "policy_version_no_replace",
+                  "policy_change_candidate_immutable", "DECISION_POLICY_VERSION_MISSING",
+                  "PRIMARY KEY(tenant_id,agent_id,scope_key,tool_name)",
+                  "FOREIGN KEY(tenant_id,agent_id,policy_version)"):
+        if guard not in sql:
+            raise ValueError(f"Missing policy storage safeguard: {guard}")
+
+    core = modules["app/core.py"]
+    authorize = next(node for node in ast.walk(core) if isinstance(node, ast.FunctionDef) and node.name == "authorize")
+    transaction = next((node for node in authorize.body if isinstance(node, ast.With)
+                        and ast.unparse(node.items[0].context_expr) == "self.db.write_store()"), None)
+    calls = [find_call(core, "authorize", name, None)
+             for name in ("normalize_action", "parameters.denial", "window.count", "window.consume")]
+    audit = max((node.lineno for node in ast.walk(authorize) if isinstance(node, ast.Call)
+                 and ast.unparse(node.func) == "self._decision_event"), default=0)
+    if transaction is None or any(call is None for call in calls) or not set(calls) <= set(ast.walk(transaction)):
+        raise ValueError("Parameter validation and counters must use the existing claim transaction")
+    normalized, parameters, read, consume = (call.lineno for call in calls)
+    if not (normalized < parameters < read < statement_line(authorize, "CHARGE_ACTIVE_SESSION")
+            < statement_line(authorize, "CONSUME_APPROVAL") < consume
+            < statement_line(authorize, "ALLOW_DECISION") < audit):
+        raise ValueError("Rate checking, charging, consumption, claim and audit must be ordered")
+    claim_gate = next((node for node in ast.walk(authorize) if isinstance(node, ast.If)
+                       and ast.unparse(node.test) == "claim and limit is not None"), None)
+    if claim_gate is None or calls[3] not in set(ast.walk(claim_gate)):
+        raise ValueError("Only an actual tool claim may consume rate quota")
+    check_call(modules, "app/shadow.py", "_candidate_result", "window.historical_count", None)
+    if find_call(modules["app/shadow.py"], "_candidate_result", "window.consume", None) is not None:
+        raise ValueError("Shadow policy must never consume rate quota")
+
+    for name in ("register", "set_policy"):
+        function = next(node for node in ast.walk(core) if isinstance(node, ast.FunctionDef) and node.name == name)
+        gate = find_call(core, name, "SocError", "REVIEWED_POLICY_REQUIRED")
+        if gate is None or gate.lineno >= statement_line(function, "INSERT_POLICY") or not any(
+            isinstance(node, ast.If) and "self.settings.production" in ast.unparse(node.test)
+            and gate in set(ast.walk(node)) for node in ast.walk(function)
+        ):
+            raise ValueError("Production policy registration and replacement must require independent review")
+    check_call(modules, "app/governance.py", "review_draft", "SocError", "INDEPENDENT_REVIEW_REQUIRED")
+    check_call(modules, "app/governance.py", "activate_draft", "verify_review_actors", None)
+    check_call(modules, "app/governance.py", "activate_draft", "_base", None)
+    check_call(modules, "app/main.py", "soc_error", "asyncio.to_thread", None)
+    check_call(modules, "app/main.py", "audit_direct_rejection", "core.events.append", None)
+    check_call(modules, "app/policy_files.py", "preview_policy", "core.db.read_store", None)
+    check_call(modules, "app/policy_files.py", "preview_policy", "repository.begin_snapshot", None)
+    check_call(modules, "app/policy_files.py", "_replay_arguments", "inspect_for_core", None)
+    check_call(modules, "app/policy_files.py", "_replay_arguments", "hmac.compare_digest", None)
+    for node in ast.walk(modules["app/policy_files.py"]):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in {"write_store", "consume", "append_integrity"}:
+                raise ValueError("Policy preview may not mutate policy state, quotas or audit")
+    registry = modules["app/storage/sensitive_columns.py"]
+    columns = next(node.value for node in registry.body if isinstance(node, ast.Assign)
+                   and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "SENSITIVE_COLUMNS")
+    registered = {key.value: set(ast.literal_eval(value.args[0])) for key, value in zip(columns.keys, columns.values)}
+    for table, names in {"decisions": {"rate_scope"}, "policy_changes": {"author_subject", "reviewer_subject"},
+                         "tool_rate_counters": {"scope_key"}}.items():
+        if not names <= registered.get(table, set()):
+            raise ValueError(f"Sensitive policy or rate fields missing from registry: {table}")
+    print("Parameter policies use immutable versions, reviewed production writes and atomic tool quotas")
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     modules = {path.relative_to(root).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
@@ -393,6 +463,7 @@ def main() -> int:
         check_dlp_boundaries(modules)
         check_provenance_boundaries(modules)
         check_sequence_boundaries(modules)
+        check_parameter_policy_boundaries(modules)
     except ValueError as exc:
         print(exc)
         return 1

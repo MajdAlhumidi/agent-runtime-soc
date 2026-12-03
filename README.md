@@ -100,6 +100,7 @@ For a non-interactive synthetic smoke demo, use `.\scripts\demo.ps1 -AutoApprove
 7. **Data protection policy**. Review the active DLP version in **Security Posture**. Owners can publish per-class settings for detection, masking, blocking, and sanitized input approval. [DLP operator guide, API, and limits](docs/dlp.md)
 8. **Session provenance**. Review active taint in **Agents**, and the bound snapshot in **Approvals** or a decision trace. Govern deterministic taint conditions through the policy workflow. [Provenance and taint guide](docs/provenance.md)
 9. **Sequence policy**. Add ordered steps or count thresholds to a rule in **Policy Governance** and compare results in **Shadow Report** before promotion. [Rule schema, operation, and recovery](docs/sequence-policy.md)
+10. **Parameter policy and policy files**. Constrain canonical tool arguments, review a YAML or JSON candidate, and publish an immutable version. [Policy file format, CLI, and production enrollment](docs/parameter-policy.md)
 
 | Local operator role | Capabilities |
 |---|---|
@@ -244,6 +245,8 @@ docker compose config --quiet
 docker compose up -d --build --wait
 curl --fail --silent --show-error http://127.0.0.1:8765/health
 ```
+
+Compose starts in production policy mode. Populate `SOC_POLICY_OPERATOR_SUBJECTS` in the private deployment configuration before publishing nonempty agent policies. For the synthetic demo on an isolated local service, set `SOC_DEPLOYMENT_MODE=local` in `.env` before starting Compose. Follow the [production enrollment steps](docs/parameter-policy.md#production-and-local-operation).
 
 The healthcheck waits for HTTP 200 and a JSON status of `ready`. Compose publishes `127.0.0.1:8765:8765` and persists SQLite and its WAL in `soc-data`. A fresh named volume inherits the image's private data directory owned by UID/GID `10001:10001`. Keep default volume copy-up enabled. [Docker volumes](https://docs.docker.com/engine/storage/volumes/)
 
