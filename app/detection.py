@@ -37,6 +37,8 @@ def evaluate_event(event: SecurityEvent) -> Signal | None:
             return Signal("mcp_descriptor_drift", 55, 1.0, "A live MCP identity or descriptor failed its approved pin and the tool was quarantined.")
         if event.event_type in {"mcp.metadata_signal", "mcp.output_signal"}:
             return Signal("mcp_injection_review", 20, 0.4, "MCP text matched a prompt-injection pattern and is available for triage.")
+    if event.event_type == "memory.poisoning_signal" and event.source == "memory_gateway":
+        return Signal("memory_poisoning_review", 20, 0.4, "A memory operation matched an injection pattern and is available for review.")
     if event.event_type == "auth.rejected":
         return Signal("authentication_review", 20, 1.0, "Authentication did not establish a trusted principal.")
     if event.event_type in {"tool.outcome", "llm.outcome", "memory.outcome"} and event.details.get("status") == "UNKNOWN":

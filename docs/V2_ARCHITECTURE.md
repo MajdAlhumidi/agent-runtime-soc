@@ -35,6 +35,14 @@ flowchart TD
 
 All input content and reported provenance are untrusted. The protected action is normalized against its explicit adapter schema. Recognized credential material is blocked before budget reservation or outbound inference/retained memory. A protected model response is inspected before release, and its session, credential and policy version are rechecked. The model has no permission to change policy, grant approvals or invoke administrative operations. A reported concern can contribute review evidence only.
 
+## Lease-private memory
+
+Memory addresses are bound to the tenant, authenticated agent, and lease.
+Delegated leases add the issuer and user subject after validating a lease
+proof. Reads check expiration in the storage transaction and register taint
+before release. Writes commit encrypted attribution with their outcomes.
+[Memory architecture and operations](memory-security.md)
+
 ## Credential brokering
 
 Phase 1.2 introduces an execution-only credential boundary for configured LLM requests, the optional analyst and the read-only store catalogue. The tool and model gateways require a committed claim and a current session before resolving a server-side reference. Named providers issue a scope- and audience-bound lease. The broker enforces expiry, and the gateway injects the credential only at the configured HTTPS destination. Provider details and values stay outside events and responses. The existing synthetic tools use their local fixture path. See [credential brokering](credential-brokering.md) and [network enforcement limits](../deploy/README.md#limits).

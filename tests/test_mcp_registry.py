@@ -443,7 +443,7 @@ def test_populated_0010_upgrade_and_quarantine_survive_wal_restore(tmp_path, mon
         assert journal_identity(verify_audit_cli(settings.db_path)) == before
         with core.db.read() as c:
             assert projected_rows(c, columns) == historical
-            assert c.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0012"
+            assert c.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0013"
             assert c.execute("PRAGMA foreign_key_check").fetchall() == []
             assert "descriptor" in SENSITIVE_COLUMNS["mcp_tool_versions"] and "author_subject" in SENSITIVE_COLUMNS["mcp_pin_changes"]
         install(client, admin, mock)

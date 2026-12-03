@@ -11,12 +11,14 @@ from .db import Database
 from .dlp import action_for
 from .dlp_policy import DLPPolicy, policy_from_session
 from .errors import SocError
-from .delegation import (DelegatedAuthority, TOOL_SCOPES, attach_delegation, delegation_record, execution_authority,
-                         is_delegated, live_delegation, prepare_delegation, protected_resource, revoke_delegation)
+from .delegation import (DelegatedAuthority, MEMORY_SCOPES, TOOL_SCOPES, attach_delegation, delegation_record,
+                         execution_authority, is_delegated, live_delegation, prepare_delegation, protected_resource,
+                         revoke_delegation, scope_for_action)
 from .events import EventCollector
 from .guardrails import inspect_dlp, inspect_for_core
 from .identity import authenticate_operator, require_capability, require_session_scope, credential_status
 from .mcp_registry import configured_endpoint, pin_for_tool, quarantine_tool
+from .memory_provenance import memory_lease_matches, memory_lease_token, requires_memory_lease
 from .response import apply_budget_containment
 from .governance import inspect_manifest, shadowed_digest, verified_manifest
 from .shadow import record_evaluation
@@ -56,6 +58,7 @@ class SecurityCore:
     def __init__(self, settings: Settings, *, broker: CredentialBroker | None = None,
                  key_provider: KeyProvider | None = None):
         self.settings = settings
+        self._memory_lease_key = hmac.digest(settings.admin_key.encode("utf-8"), b"soc-memory-lease-v1", "sha256")
         self.db = Database(settings.db_path, key_provider=key_provider, initial_key_id=settings.data_key_id)
         self.events = EventCollector(known_secrets=(settings.admin_key, settings.upstream_key))
         self.broker = broker if broker is not None else CredentialBroker(legacy_key=settings.upstream_key)
@@ -253,13 +256,26 @@ class SecurityCore:
             if previous and previous["status"] == "frozen":
                 raise SocError("SESSION_FROZEN", 409)
             grant, root_id, reusable = prepare_delegation(self, c, data, operator, previous, captured)
+            has_memory_scope = grant is not None and any(scope in MEMORY_SCOPES.values() for scope in grant.scopes)
+            bind_memory = (self.settings.production or data.bind_memory or has_memory_scope
+                           or (previous is not None and requires_memory_lease(previous)))
+            if bind_memory and not self.db.memory_lifecycle:
+                raise SocError("MEMORY_MIGRATION_REQUIRED", 503)
             if previous and previous["status"] == "active":
                 if previous["expires_at"] > captured and data.reuse_active and reusable:
                     if previous["approved_task"] != data.approved_task:
                         raise SocError("SESSION_TASK_MISMATCH", 409)
-                    return {key: previous[key] for key in (
+                    result = {key: previous[key] for key in (
                         "session_id", "task_id", "agent_id", "status", "budget_limit", "budget_used", "expires_at"
                     )} | {"reused": True} | ({"delegated": True} if grant is not None else {})
+                    if bind_memory:
+                        if previous["bind_memory"] == 0:
+                            c.run(Statement.BIND_SESSION_MEMORY, (previous["session_id"],))
+                            self.events.append(c, event_type="memory.lease_bound", source="registry", actor_type="operator",
+                                actor_id=operator.operator_id, agent_id=data.agent_id, session_id=previous["session_id"],
+                                task_id=previous["task_id"])
+                        result["memory_lease_token"] = memory_lease_token(self._memory_lease_key, data.agent_id, previous["session_id"])
+                    return result
                 c.run(Statement.CLOSE_SESSION, (previous["session_id"],))
                 self.events.append(c, event_type="session.state_changed", source="registry", actor_type="operator",
                     actor_id=operator.operator_id, agent_id=data.agent_id, session_id=previous["session_id"],
@@ -271,14 +287,21 @@ class SecurityCore:
             c.run(Statement.ENSURE_TAINT_SCOPE, (data.agent_id, *scope_key(session_id, digest)))
             if grant is not None:
                 attach_delegation(c, session_id, grant, root_id)
+            lease_token = None
+            if bind_memory:
+                c.run(Statement.BIND_SESSION_MEMORY, (session_id,))
+                lease_token = memory_lease_token(self._memory_lease_key, data.agent_id, session_id)
             self.events.append(c, event_type="session.created", source="registry", actor_type="operator",
                                actor_id=operator.operator_id, agent_id=data.agent_id, session_id=session_id, task_id=task_id,
-                               details={"budget_limit": data.budget_limit, **({"delegated": True} if grant is not None else {})})
+                               details={"budget_limit": data.budget_limit, **({"delegated": True} if grant is not None else {}),
+                                        **({"memory_bound": True} if lease_token is not None else {})})
         result = {"session_id": session_id, "task_id": task_id, "agent_id": data.agent_id, "status": "active"}
         if digest is not None:
             result.update(reused=False, budget_limit=data.budget_limit, budget_used=0, expires_at=expires_at)
         if grant is not None:
             result.update(delegated=True, delegation_expires_at=grant.expires_at)
+        if lease_token is not None:
+            result["memory_lease_token"] = lease_token
         return result
 
     def revoke_session_delegation(self, session_id, operator):
@@ -441,7 +464,8 @@ class SecurityCore:
             return pin, "MCP_LIVE_VERIFICATION_REQUIRED"
         return pin, None
 
-    def authorize(self, principal: Principal, action: ActionRequest, *, claim=False, mcp_observation=None) -> Authorization:
+    def authorize(self, principal: Principal, action: ActionRequest, *, claim=False,
+                  mcp_observation=None, memory_lease=None) -> Authorization:
         """An ALLOW is returned only after the write context commits successfully."""
         with self.db.write_store() as c:
             principal_active = self._principal_active(c, principal)
@@ -468,10 +492,13 @@ class SecurityCore:
                         return Authorization(PolicyDecision(request_id="redacted", decision="DENY", state="denied",
                                                             reason_code="SENSITIVE_METADATA_BLOCKED"))
                     live = live_delegation(self, c, session, now(), record=record)
-                    if action.kind != "tool" or action.name not in TOOL_SCOPES:
+                    if scope_for_action(action.kind, action.name) is None:
                         raise SocError("DELEGATED_ACTION_UNSUPPORTED", 403)
                 except SocError as exc:
                     return self._unbound_denial(c, action, exc.code, principal, session)
+            if action.kind == "memory" and not memory_lease_matches(
+                    self._memory_lease_key, session, memory_lease, require=self.settings.production):
+                return self._unbound_denial(c, action, "MEMORY_LEASE_REQUIRED", principal, session)
             mcp_pin = None
             if action.kind == "tool" and is_mcp_tool(action.name):
                 mcp_pin, denial = self._mcp_gate(c, session, action, mcp_observation)
@@ -793,7 +820,7 @@ class SecurityCore:
             store_evidence(c, session, record, event_id)
         return payload
 
-    def read_outcome(self, principal, decision_id, *, mcp=False):
+    def read_outcome(self, principal, decision_id, *, mcp=False, memory_lease=None):
         with self.db.read_store() as c:
             if mcp:
                 c.begin_snapshot()
@@ -805,6 +832,9 @@ class SecurityCore:
                     (principal.agent_id, decision_id, now())).fetchone()
             if row:
                 session = c.run(Statement.SESSION_BY_ID, (row["session_id"],)).fetchone()
+                if row["action_kind"] == "memory" and not memory_lease_matches(
+                        self._memory_lease_key, session, memory_lease, require=self.settings.production):
+                    return None, None
                 private = ()
                 if is_delegated(session):
                     binding_session = self._session(c, principal.agent_id, row["session_id"])

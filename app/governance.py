@@ -3,6 +3,7 @@ from functools import lru_cache
 import hmac
 from pydantic import ValidationError
 from .actions import STORE_CATALOG_LOOKUP, TOOL_MODELS, mcp_route
+from .delegation import MEMORY_SCOPES, MEMORY_TARGET
 from .mcp_registry import invalidate_unclaimed, injection_signals, verified_descriptor
 from .errors import SocError
 from .guardrails import inspect_dlp, inspect_for_core
@@ -50,7 +51,7 @@ def inspect_manifest(core, manifest):
             invalid.add("CATALOGUE_NOT_CONFIGURED")
         if rule.kind == "llm" and (rule.name != "chat_completions" or not set(rule.targets) <= supported_models):
             invalid.add("MODEL_NOT_CONFIGURED")
-        if rule.kind == "memory" and (rule.name not in {"memory_read", "memory_write"} or set(rule.targets) != {"demo_memory"}):
+        if rule.kind == "memory" and (rule.name not in MEMORY_SCOPES or set(rule.targets) != {MEMORY_TARGET}):
             invalid.add("UNSUPPORTED_MEMORY_ADAPTER")
         if rule.require_approval and rule.kind != "tool":
             invalid.add("APPROVAL_MODE_UNSUPPORTED")

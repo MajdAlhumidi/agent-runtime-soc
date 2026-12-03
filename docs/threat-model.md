@@ -47,4 +47,11 @@ Parameter restrictions narrow the authority of a matched tool rule. The URL eval
 
 Upstream MCP discovery checks the reviewed server identity and descriptor before any tool call. Confirmation of drift creates a durable quarantine and revokes outstanding approval authority for the old pin. Text matches enter the incident stream as triage signals and released MCP results carry external taint. The gateway cannot attest to code running behind an unchanged descriptor. [MCP trust boundaries and limits](mcp-registry.md#limits)
 
+Stored agent text can carry indirect injection. The memory gateway checks
+lease and subject scope, expiry, and the current revision within storage.
+Server write evidence governs provenance. Released reads carry external and
+sensitive taint, and bounded heuristic matches enter the incident stream for
+triage. Encrypted backups and unmanaged storage require their own retention
+and access controls. [Memory security limits](memory-security.md#limits)
+
 Relevant existing evidence includes [concurrent budget tests](../tests/test_phase1_security.py#L63), [exact approval and claim tests](../tests/test_gateways.py#L85), [role restrictions](../tests/test_session_issuance.py#L65), [fail-closed commit tests](../tests/test_session_issuance.py#L303) and [journal tests](../tests/test_v2_data_audit.py). The production findings are assessed in the [roadmap](enterprise-roadmap.md#ten-highest-priority-gaps).

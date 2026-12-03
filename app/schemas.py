@@ -1,7 +1,7 @@
 from typing import Annotated, Literal
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, model_validator
 from .security import canonical_json
-from .delegation import DelegatedGrant, DelegationRequest, Scope, TOOL_SCOPES
+from .delegation import DelegatedGrant, DelegationRequest, Scope, scope_for_action
 from .guardrails import validate_identifier
 from .sequence_policy import SequencePolicy
 from .policy_validation import MAX_POLICY_BYTES, ParameterPolicy
@@ -17,6 +17,9 @@ TaintLabel = Literal["untrusted_external", "sensitive"]
 TrustLabel = Literal["trusted", "untrusted_external", "sensitive"]
 TaintEffect = Literal["deny", "require_approval"]
 ReportedOrigin = Literal["user_message", "file", "web", "email", "tool_output", "memory", "unknown"]
+MEMORY_TTL_DEFAULT = 86_400
+MemoryTTL = Annotated[int, Field(strict=True, ge=1, le=604_800)]
+MemoryRevision = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
 
 
 class Contract(BaseModel):
@@ -56,7 +59,7 @@ class PolicyRule(Contract):
     def tool_parameter_policy(self):
         if self.parameter_policy is not None and self.kind != "tool":
             raise ValueError("Parameter policies require a tool rule")
-        if self.delegated_scopes and (self.kind != "tool" or self.name not in TOOL_SCOPES
+        if self.delegated_scopes and (scope_for_action(self.kind, self.name) is None
                 or len(set(self.delegated_scopes)) != len(self.delegated_scopes)):
             raise ValueError("Invalid delegated tool scopes")
         return self
@@ -234,6 +237,7 @@ class SessionCreate(Contract):
     ttl_seconds: Annotated[int, Field(strict=True, ge=60, le=604800)] = 86400
     external_conversation_id: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None
     reuse_active: Annotated[bool, Field(strict=True)] = False
+    bind_memory: Annotated[bool, Field(strict=True)] = False
     delegation: DelegationRequest | None = Field(default=None, repr=False, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
@@ -386,6 +390,8 @@ class MemoryArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     key: Identifier
     value: str | None = Field(default=None, max_length=4096)
+    ttl_seconds: MemoryTTL | None = None
+    if_revision: MemoryRevision | None = None
 
 
 class RuntimeObservation(Contract):
@@ -416,8 +422,22 @@ class MemoryReadRequest(Contract):
     key: Identifier
 
 
+class ReportedMemoryProvenance(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    origin: ReportedOrigin | None = None
+    source_ref: Identifier | None = None
+    trust_label: TrustLabel | None = None
+
+
 class MemoryWriteRequest(MemoryReadRequest):
     value: Annotated[str, Field(max_length=4096)]
+    ttl_seconds: MemoryTTL | None = None
+    if_revision: MemoryRevision | None = None
+    provenance: ReportedMemoryProvenance | None = Field(default=None, repr=False)
+
+
+class MemoryDeleteRequest(MemoryReadRequest):
+    if_revision: MemoryRevision
 
 
 class AnalystRequest(Contract):

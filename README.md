@@ -76,6 +76,8 @@ Migration `0011` encrypts registered sensitive fields in SQLite and its backups.
 
 Migration `0012` adds issuer-verified catalogue delegation. Configure exact resource ownership and use the [on-behalf-of operator guide](docs/on-behalf-of-identity.md) for issuance, revocation and restore.
 
+Migration `0013` adds encrypted lease-private memory with bounded expiry, revision checks and server-derived provenance. See the [memory security operator guide](docs/memory-security.md).
+
 In another PowerShell terminal:
 
 ```powershell
@@ -154,7 +156,7 @@ Rotate the expiring issuer and agent credentials separately. Conversation renewa
 | OpenAI-style model endpoint | `POST /v1/chat/completions`, bearer agent credential, `X-SOC-Session` and stable `X-SOC-Request-ID` headers | Non-streaming supported chat subset, configured models, internal credits, usage provenance, recognized credential guard at input and output |
 | MCP gateway | MCP Python SDK, stdio transport, `python -m app.gateways.mcp_stdio` with `SOC_BASE_URL`, `SOC_AGENT_TOKEN`, `SOC_SESSION_ID` | Filtered discovery and authorization of the two registered synthetic catalogue tools |
 | Protected tools | `POST /v1/tools/call` (used by MCP and runtime SDK) | Authenticated session, approved targets, policy, budget, approval, and outcome |
-| Memory adapters | `POST /v1/memory/read`, `POST /v1/memory/write` | Separate read/write policy, session-owned demo records, provenance and recognized credential guard |
+| Memory adapters | `POST /v1/memory/read`, `POST /v1/memory/write`, `POST /v1/memory/delete` | Lease-private records, bounded TTL, independent operation policies, and provenance |
 | Runtime reports | `POST /v1/runtime/observe` | Metadata observation only, optional bounded content origin, explicitly marked untrusted and agent-reported |
 | SDK content provenance | `POST /v1/runtime/ingest` or `RuntimeClient.ingest()` | Inspects text submitted into an active lease and records server-derived labels |
 | Decision core | `POST /v1/decisions`, `GET /v1/context/{session_id}` | Durable policy result/reservation; execution still requires a gateway claim |
