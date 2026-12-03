@@ -45,8 +45,10 @@ def test_dlp_policy_wal_upgrade_and_restore(tmp_path, monkeypatch):
     with database.read() as connection:
         assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0005"
 
-    database.initialize()
-    database.initialize()
+    with monkeypatch.context() as dlp_release:
+        dlp_release.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[:6])
+        database.initialize()
+        database.initialize()
     assert journal_identity(verify_audit_cli(live)) == history
     with database.read() as connection:
         assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0006"

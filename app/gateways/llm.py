@@ -4,17 +4,15 @@ import json
 import re
 import time
 import httpx
-from ..actions import ChatRequest
+from ..actions import FIXTURE_MODEL, ChatRequest
 from ..core import SecurityCore, SocError
 from ..credential_broker import BrokerUnavailable, CredentialLease
 from ..dlp import action_for
 from ..guardrails import inspect_dlp
 from ..ops_log import private_transport
+from ..provenance import Source, evidence, session_mask
 from ..schemas import ActionRequest, ToolOutcome
 from ..security import canonical_json, new_id
-
-
-FIXTURE_MODEL = "soc-fixture-sales"
 
 
 def fixture_completion(body):
@@ -103,7 +101,7 @@ class LLMGateway:
         external = auth.action.target != FIXTURE_MODEL
         with self.core.db.read_store() as c:
             c.begin_snapshot()
-            _, active = self.core._claimed_row(c, principal, decision.decision_id)
+            _, active, _ = self.core._claimed_row(c, principal, decision.decision_id)
             if active and external:
                 reference = self.core.credential_reference(c, scope)
         try:
@@ -119,7 +117,7 @@ class LLMGateway:
                 input_guard = inspect_dlp(self.core, body, extra_secrets=(credential.secret,))
                 if input_guard.categories:
                     status, reason = "FAILED", "SENSITIVE_CONTENT_BLOCKED"
-                elif reference.provider != "legacy_llm" and not self.core.claim_active(principal, decision.decision_id):
+                elif not self.core.claim_active(principal, decision.decision_id):
                     status, reason = "FAILED", "EXECUTION_CONTEXT_CHANGED"
                 else:
                     request = UpstreamRequest(settings.upstream_url, settings.request_timeout, scope, credential)
@@ -139,10 +137,12 @@ class LLMGateway:
         dlp_signal = "NONE_OBSERVED" if reply is not None else "NOT_INSPECTED"
         withheld = False
         with self.core.db.write_store() as c:
-            row, still_active = self.core._claimed_row(c, principal, decision.decision_id)
+            row, still_active, session = self.core._claimed_row(c, principal, decision.decision_id)
+            record = None
             if input_guard is not None and input_guard.categories:
                 dlp_signal = "BLOCKED"
                 self.core.record_dlp(c, row, input_guard, "block", direction="input", reason=reason)
+                record = evidence(Source.LLM_INPUT, sensitive=True)
             if status == "SUCCEEDED":
                 if output_action in {"block", "require_approval"}:
                     withheld, reason, dlp_signal = True, "SENSITIVE_MODEL_OUTPUT_BLOCKED", "BLOCKED"
@@ -152,13 +152,16 @@ class LLMGateway:
                     reply, dlp_signal = output_guard.value, "REDACTED"
                 if output_action != "clear":
                     self.core.record_dlp(c, row, output_guard, output_action, direction="output", reason=reason)
+                if output_guard is not None:
+                    source = Source.EXTERNAL_MODEL if external else Source.FIXTURE_MODEL
+                    record = evidence(source, sensitive=bool(output_guard.counts), inherited=session_mask(session), entered=not withheld)
             outcome = ToolOutcome(decision_id=row["decision_id"], request_id=row["request_id"], status=status,
                 reason_code=reason, duration_ms=int((time.monotonic()-start)*1000),
                 output_bytes=len(canonical_json(reply).encode("utf-8")) if reply is not None and not withheld else 0,
                 dlp_signal=dlp_signal,
                 release_status="withheld" if withheld else "permitted" if status == "SUCCEEDED" else "not_applicable",
                 usage_source=usage_source, input_tokens=input_tokens, output_tokens=output_tokens)
-            self.core.finish(c, row, outcome)
+            self.core.finish(c, row, outcome, record=record, session=session)
         if withheld:
             raise SocError(reason, 403)
         if status != "SUCCEEDED":

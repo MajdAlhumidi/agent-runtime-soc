@@ -7,7 +7,9 @@ export type Agent = {
 export type Session = {
   session_id: string; agent_id: string; agent_name: string; task_id: string; approved_task: string;
   status: string; expires_at: number; budget_used: number; budget_limit: number; risk_score: number; confidence: number;
+  taint?: TaintLabel[];
 };
+export type TaintLabel = 'untrusted_external' | 'sensitive';
 export type EventRecord = {
   seq: number; event_id: string; occurred_at: number; event_type: string; source: string;
   actor_type: string; actor_id?: string | null; agent_id: string | null; session_id: string | null;
@@ -20,6 +22,7 @@ export type Pending = {
   target: string; policy_version: number; active_approval_id: string | null; created_at: number;
   arguments: Record<string, unknown>; action_fingerprint: string;
   kind?: string; reason_code?: string; dlp_version?: number;
+  taint?: TaintLabel[];
 };
 export type Incident = {
   incident_id: string; agent_name: string | null; session_id: string | null; risk_score: number;
@@ -33,6 +36,7 @@ export type Decision = {
   task_id: string; name: string; kind: string; target: string; decision: string; state: string;
   reason_code: string; updated_at: number; policy_version: number; cost_units: number;
   approval_id: string | null; outcome_status?: string | null; arguments: Record<string, unknown>; action_fingerprint: string;
+  taint?: TaintLabel[];
 };
 export type Approval = {approval_id: string; expires_at: number; consumed_at: number | null; approved_by: string};
 export type Outcome = {

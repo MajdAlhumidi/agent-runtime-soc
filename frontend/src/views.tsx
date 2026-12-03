@@ -115,7 +115,8 @@ export function AgentsView({agents,sessions,adminKey,canRespond,busy,onState,onE
         const frozen=s.status==='frozen';
         return <tr key={s.session_id}>
           <td><strong>{s.agent_name}</strong><div className="small muted-text">{s.approved_task} · <code title={s.session_id}>{short(s.session_id)}</code></div></td>
-          <td><Badge value={s.status}/>{frozen&&s.expires_at<=Date.now()/1000&&<div className="small muted-text">Lease expired</div>}</td>
+          <td><Badge value={s.status}/>{frozen&&s.expires_at<=Date.now()/1000&&<div className="small muted-text">Lease expired</div>}
+            {Boolean(s.taint?.length)&&<div className="small warning-text" data-testid="session-taint">{s.taint?.map(label).join(', ')}</div>}</td>
           <td><div className={`budget ${usage>=100?'exhausted':''}`}><span>{s.budget_used.toLocaleString()} / {s.budget_limit.toLocaleString()}</span><div className="bar" role="progressbar" aria-label="Session budget used" aria-valuenow={usage} aria-valuemin={0} aria-valuemax={100}><span style={{width:`${usage}%`}}/></div></div></td>
           <td><RiskScore score={s.risk_score}/></td>
           <td className="number-cell">{percent(s.confidence)}</td>
@@ -160,6 +161,7 @@ export function ApprovalsView({pending,busy,canRespond,onApprove,onReject,onTrac
         <div className="split"><Badge value={p.active_approval_id?'approved':'REQUIRE_APPROVAL'}/><span className="small muted-text">Policy v{p.policy_version}</span></div>
         <div className="approval-heading"><span className="agent-avatar amber"><Icon name="approval" size={20}/></span><div><h3>{label(p.name)}</h3><p>{p.agent_name} · {p.target}</p></div></div>
         <dl className="kv-grid"><KeyValue name="Session"><code>{p.session_id}</code></KeyValue><KeyValue name="Request"><code>{p.request_id}</code></KeyValue><KeyValue name="Received">{timestamp(p.created_at)}</KeyValue><KeyValue name="Target">{p.target}</KeyValue></dl>
+        {Boolean(p.taint?.length)&&<p className="small warning-text" data-testid="approval-taint">Taint at review {p.taint?.map(label).join(', ')}</p>}
         <div className="code-heading"><Icon name="terminal" size={15}/> {p.kind==='memory'||p.kind==='llm'?'Request metadata':'Exact parameters'}</div><pre className="approval-parameters">{JSON.stringify(p.arguments,null,2)}</pre>
         {p.reason_code==='DLP_APPROVAL_REQUIRED'&&<p className="small muted-text">DLP policy v{p.dlp_version} binds this approval to the sanitized request. Open the trace to see matched classes.</p>}
         <div className="card-actions"><button className="primary" data-testid="approve-action" disabled={busy||!canRespond||!!p.active_approval_id} onClick={()=>onApprove(p)}><Icon name="check" size={16}/>{p.active_approval_id?'Awaiting retry':p.reason_code==='DLP_APPROVAL_REQUIRED'?'Approve sanitized action':'Approve exact action'}</button><button className="danger-outline" disabled={busy||!canRespond} onClick={()=>onReject(p)}>Reject</button><button className="quiet" onClick={()=>onTrace(p.decision_id)}>Trace <Icon name="arrow" size={15}/></button></div>

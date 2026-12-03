@@ -1,4 +1,4 @@
-"""Small explicit integration SDK. Observation reports never authorize an operation."""
+"""Small integration SDK. Trust and authorization are assigned by the server."""
 import httpx
 from app.security import local_url, new_id
 
@@ -30,5 +30,10 @@ class RuntimeClient:
         return self._post("/v1/memory/read", {"request_id":request_id or new_id(), "key":key})
 
     def observe(self, category, result, *, byte_count=0, observation_id=None, content_origin=None):
+        """Report advisory metadata without changing the session's taint."""
         return self._post("/v1/runtime/observe", {"observation_id":observation_id or new_id(), "category":category,
                                                 "result":result, "byte_count":byte_count, "content_origin":content_origin})
+
+    def ingest(self, content: str, *, content_origin=None):
+        """Submit actual context for server-side inspection before the integration uses it."""
+        return self._post("/v1/runtime/ingest", {"content":content, "content_origin":content_origin})

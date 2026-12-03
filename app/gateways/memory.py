@@ -3,8 +3,9 @@ import time
 
 from ..dlp import action_for
 from ..guardrails import inspect_dlp
+from ..provenance import Source, evidence, session_mask
 from ..schemas import ActionRequest, ToolOutcome
-from ..security import new_id, now
+from ..security import now
 from ..storage.statements import Statement
 
 
@@ -30,12 +31,14 @@ class MemoryGateway:
         dlp_policy = authorization.dlp_policy
         start = time.monotonic()
         with self.core.db.write_store() as c:
-            row, active = self.core._claimed_row(c, principal, decision.decision_id)
+            row, active, session = self.core._claimed_row(c, principal, decision.decision_id)
             provenance, result, metadata = None, None, None
+            record = None
             signal, release = "NOT_INSPECTED", "not_applicable"
             status, reason = "FAILED", "EXECUTION_CONTEXT_CHANGED"
             if active and write:
-                provenance_id = new_id()
+                record = evidence(Source.MEMORY_WRITE, inherited=session_mask(session))
+                provenance_id = record.provenance_id
                 c.run(Statement.UPSERT_MEMORY,
                       (principal.agent_id, row["session_id"], "demo_memory", args["key"], args["value"],
                        "demo_unverified", provenance_id, now()))
@@ -60,6 +63,7 @@ class MemoryGateway:
                         signal, release = ("REDACTED" if verdict == "mask" else "NONE_OBSERVED"), "permitted"
                     if verdict != "clear":
                         self.core.record_dlp(c, row, guard, verdict, direction="output", reason=reason)
+                    record = evidence(Source.MEMORY_READ, parent_id=item["parent_provenance_id"], entered=release == "permitted")
                 else:
                     reason = "MEMORY_NOT_FOUND"
             if metadata is not None:
@@ -69,7 +73,8 @@ class MemoryGateway:
                 reason_code=reason, duration_ms=int((time.monotonic()-start)*1000),
                 output_bytes=len(result["value"].encode("utf-8")) if result is not None and not write else 0,
                 dlp_signal=signal, release_status=release)
-            response["outcome"] = self.core.finish(c, row, outcome, safe_result=metadata, provenance=provenance)
+            response["outcome"] = self.core.finish(c, row, outcome, safe_result=metadata, provenance=provenance,
+                                                   record=record, session=session)
             response["result"] = result
             response["decision"]["state"] = "succeeded" if status == "SUCCEEDED" else "failed"
         return response

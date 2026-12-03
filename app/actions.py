@@ -6,6 +6,7 @@ from .security import canonical_json
 
 
 STORE_CATALOG_LOOKUP = "store_catalog_lookup"
+FIXTURE_MODEL = "soc-fixture-sales"
 TOOL_MODELS = {
     "catalog_lookup": CatalogueArgs,
     "discount_apply": DiscountArgs,
@@ -103,9 +104,9 @@ def normalize_action(action: ActionRequest) -> ActionRequest:
     return action.model_copy(update={"arguments": args})
 
 
-def match_policy_rule(manifest: PolicyManifest, approved_task: str, action: ActionRequest) -> PolicyRule | None:
-    return next((rule for rule in manifest.rules if rule.kind == action.kind and rule.name == action.name
-                 and action.target in rule.targets and approved_task in rule.tasks), None)
+def match_policy_rule(manifest: PolicyManifest, approved_task: str, *, kind: str, name: str, target: str) -> PolicyRule | None:
+    return next((rule for rule in manifest.rules if rule.kind == kind and rule.name == name
+                 and target in rule.targets and approved_task in rule.tasks), None)
 
 
 def action_cost(action: ActionRequest, base_units: int) -> int:

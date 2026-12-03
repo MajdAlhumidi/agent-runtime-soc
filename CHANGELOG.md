@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Phase 2.2 provenance and taint
+
+- Record server-derived provenance for protected input, output, memory, and SDK ingestion. Preserve conversation taint across lease renewal in migration `0007`.
+- Add deterministic taint conditions and outbound trifecta denial or approval. Bind reviews to the taint snapshot and include it in policy Shadow evidence.
+- Show taint in operator session and review views. Verify populated WAL restores and preserve historical canonical audit digests. See the [provenance guide](docs/provenance.md).
+
 ### Phase 2.1 data loss prevention
 
 - Added bounded local recognition and masking of credentials, payment cards, IBANs, email addresses, and phone numbers across protected inputs, outputs, and evidence views.

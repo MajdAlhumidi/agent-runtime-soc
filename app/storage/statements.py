@@ -53,10 +53,13 @@ class Statement(Enum):
     AGENT_CREDENTIAL_ACTIVE = """SELECT 1 FROM credentials k JOIN agents a USING(tenant_id,agent_id)
         WHERE k.tenant_id=?1 AND k.key_id=?2 AND k.agent_id=?3
         AND k.revoked_at IS NULL AND k.expires_at>?4 AND a.status='active'"""
-    SESSION_POLICY_CONTEXT = """SELECT s.*,a.policy_version,a.integrations,p.manifest,p.digest,
+    SESSION_POLICY_CONTEXT = """SELECT s.*,a.policy_version,a.integrations,p.manifest,p.digest,t.flags AS taint_mask,
         d.version AS dlp_version,d.actions AS dlp_actions,d.digest AS dlp_digest
         FROM sessions s JOIN agents a USING(tenant_id,agent_id)
         JOIN policies p ON p.tenant_id=a.tenant_id AND p.agent_id=a.agent_id AND p.version=a.policy_version
+        LEFT JOIN taint_scopes t ON t.tenant_id=s.tenant_id AND t.agent_id=s.agent_id
+          AND t.scope_kind=CASE WHEN s.conversation_digest IS NULL THEN 'session' ELSE 'conversation' END
+          AND t.scope_key=COALESCE(s.conversation_digest,s.session_id)
         LEFT JOIN dlp_policies d ON d.tenant_id=s.tenant_id AND d.version=(
             SELECT MAX(v.version) FROM dlp_policies v WHERE v.tenant_id=?1
         )
@@ -82,8 +85,8 @@ class Statement(Enum):
     SESSION_BY_ID = "SELECT * FROM sessions WHERE tenant_id=?1 AND session_id=?2"
     SET_SESSION_STATUS = "UPDATE sessions SET status=?2 WHERE tenant_id=?1 AND session_id=?3"
     SESSION_BUDGET = "SELECT budget_limit,budget_used FROM sessions WHERE tenant_id=?1 AND session_id=?2"
-    INSERT_DECISION = """INSERT INTO decisions(tenant_id,decision_id,agent_id,session_id,task_id,request_id,fingerprint,policy_version, kind,name,target,review_json,decision,reason_code,state,created_at,updated_at,dlp_version)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)"""
+    INSERT_DECISION = """INSERT INTO decisions(tenant_id,decision_id,agent_id,session_id,task_id,request_id,fingerprint,policy_version, kind,name,target,review_json,decision,reason_code,state,created_at,updated_at,dlp_version,taint_mask,taint_relevance)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)"""
     REFUND_SESSION_BUDGET = "UPDATE sessions SET budget_used=budget_used-?2 WHERE tenant_id=?1 AND session_id=?3"
     DENY_UNCLAIMED_DECISION = """UPDATE decisions SET decision='DENY',reason_code=?2,state='denied',cost_units=0,updated_at=?3
         WHERE tenant_id=?1
@@ -294,18 +297,24 @@ class Statement(Enum):
     INCIDENT_BY_ID = "SELECT * FROM incidents WHERE tenant_id=?1 AND incident_id=?2"
     SET_INCIDENT_STATUS = "UPDATE incidents SET status=?2,updated_at=?3 WHERE tenant_id=?1 AND incident_id=?4"
 
+    # Provenance and stable lease/conversation scope
+    ENSURE_TAINT_SCOPE = """INSERT INTO taint_scopes(tenant_id,agent_id,scope_kind,scope_key,flags)
+        VALUES(?1,?2,?3,?4,0) ON CONFLICT(tenant_id,agent_id,scope_kind,scope_key) DO NOTHING"""
+    MERGE_TAINT = """UPDATE taint_scopes SET flags=flags | ?2
+        WHERE tenant_id=?1 AND agent_id=?3 AND scope_kind=?4 AND scope_key=?5"""
+    INSERT_PROVENANCE = """INSERT INTO provenance_records
+        (tenant_id,session_id,provenance_id,event_id,source,observed_mask,active_mask,entered_session,parent_provenance_id)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)"""
+
     # Gateway adapters
     UPSERT_MEMORY = """INSERT INTO memory_entries(tenant_id,agent_id,session_id,namespace,item_key,value,classification,provenance_id,updated_at)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
         ON CONFLICT(tenant_id,agent_id,session_id,namespace,item_key)
         DO UPDATE SET value=excluded.value,classification=excluded.classification,provenance_id=excluded.provenance_id,updated_at=excluded.updated_at"""
-    MEMORY_BY_KEY = """SELECT value,classification,provenance_id
-        FROM memory_entries
-        WHERE tenant_id=?1
-            AND agent_id=?2
-            AND session_id=?3
-            AND namespace='demo_memory'
-            AND item_key=?4"""
+    MEMORY_BY_KEY = """SELECT m.value,m.classification,m.provenance_id,p.provenance_id AS parent_provenance_id
+        FROM memory_entries m LEFT JOIN provenance_records p ON p.tenant_id=m.tenant_id
+          AND p.session_id=m.session_id AND p.provenance_id=m.provenance_id AND p.source='memory_write'
+        WHERE m.tenant_id=?1 AND m.agent_id=?2 AND m.session_id=?3 AND m.namespace='demo_memory' AND m.item_key=?4"""
     CATALOG_ITEM = "SELECT * FROM mock_catalog WHERE tenant_id=?1 AND sku=?2"
     SET_CATALOG_DISCOUNT = "UPDATE mock_catalog SET discount_percentage=?2 WHERE tenant_id=?1 AND sku=?3"
     INSERT_TOOL_RUN = "INSERT INTO mock_tool_runs(tenant_id,decision_id,name,completed_at) VALUES(?1,?2,?3,?4)"
@@ -325,13 +334,16 @@ class Statement(Enum):
         ORDER BY created_at"""
     DECISION_OUTCOME_PAYLOAD = "SELECT payload FROM outcomes WHERE tenant_id=?1 AND decision_id=?2"
     DECISION_TOOL_RUN_COUNT = "SELECT COUNT(*) FROM mock_tool_runs WHERE tenant_id=?1 AND decision_id=?2"
-    SESSION_LIST = """SELECT s.session_id,s.agent_id,s.task_id,s.approved_task,s.status,s.budget_limit,s.budget_used,
+    SESSION_LIST = """SELECT s.session_id,s.agent_id,s.task_id,s.approved_task,s.status,s.budget_limit,s.budget_used,t.flags AS taint_mask,
             s.created_at,s.expires_at,s.conversation_digest,a.name AS agent_name,
             COALESCE((SELECT MAX(risk_score) FROM incidents i
                 WHERE i.tenant_id=s.tenant_id AND i.session_id=s.session_id AND i.status!='resolved'),0) AS risk_score,
             COALESCE((SELECT MAX(confidence) FROM incidents i
                 WHERE i.tenant_id=s.tenant_id AND i.session_id=s.session_id AND i.status!='resolved'),0) AS confidence
         FROM sessions s JOIN agents a USING(tenant_id,agent_id)
+        LEFT JOIN taint_scopes t ON t.tenant_id=s.tenant_id AND t.agent_id=s.agent_id
+          AND t.scope_kind=CASE WHEN s.conversation_digest IS NULL THEN 'session' ELSE 'conversation' END
+          AND t.scope_key=COALESCE(s.conversation_digest,s.session_id)
         WHERE s.tenant_id=?1 AND (?2 IS NULL OR s.agent_id=?2) AND (?3 IS NULL OR s.session_id=?3)
         ORDER BY s.created_at DESC LIMIT 500"""
     PENDING_APPROVAL_QUEUE = """SELECT d.*,a.name AS agent_name,
@@ -339,7 +351,12 @@ class Statement(Enum):
                 AND p.consumed_at IS NULL AND p.expires_at>strftime('%s','now')
                 ORDER BY p.created_at DESC LIMIT 1) AS active_approval_id
         FROM decisions d JOIN agents a USING(tenant_id,agent_id)
+        JOIN sessions s ON s.tenant_id=d.tenant_id AND s.agent_id=d.agent_id AND s.session_id=d.session_id
+        JOIN taint_scopes t ON t.tenant_id=s.tenant_id AND t.agent_id=s.agent_id
+          AND t.scope_kind=CASE WHEN s.conversation_digest IS NULL THEN 'session' ELSE 'conversation' END
+          AND t.scope_key=COALESCE(s.conversation_digest,s.session_id)
         WHERE d.tenant_id=?1 AND d.state='pending'
+        AND (d.taint_mask & d.taint_relevance)=(t.flags & d.taint_relevance)
         AND d.dlp_version=(SELECT MAX(v.version) FROM dlp_policies v WHERE v.tenant_id=?1)
         ORDER BY d.created_at DESC LIMIT 200"""
     TOOL_RUN_COUNTS = "SELECT name,COUNT(*) AS count FROM mock_tool_runs WHERE tenant_id=?1 GROUP BY name"

@@ -3,6 +3,7 @@ import sqlite3
 from collections import Counter
 from functools import partial
 from .dlp import inspect
+from .provenance import Evidence, labels
 from .schemas import SecurityEvent
 from .security import canonical_json, new_id, now
 from .audit import append_integrity, journal_tail_matches
@@ -16,6 +17,13 @@ class EventCollector:
     def __init__(self, *, known_secrets=()):
         self._known_secrets = tuple(known_secrets)
         self.append = partial(self.append, known_secrets=self._known_secrets)
+
+    @staticmethod
+    def provenance_details(mask: int, evidence: Evidence | None = None):
+        fields = {"taint": labels(mask)}
+        if evidence is not None:
+            fields["data_provenance"] = evidence.details()
+        return fields
 
     @staticmethod
     def append(connection, *, event_type, source, actor_type, dedup_key=None, known_secrets=(), **fields):

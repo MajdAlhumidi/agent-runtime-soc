@@ -153,23 +153,29 @@ try {
   await page.getByTestId('nav-approvals').click();
   const dlpReview=page.getByTestId('pending-approval').filter({hasText:'browser-dlp-memory'});
   await dlpReview.getByText('Request metadata',{exact:true}).waitFor();
+  await dlpReview.getByTestId('approval-taint').filter({hasText:/untrusted external.*sensitive/i}).waitFor();
   assert.ok(!(await dlpReview.innerText()).includes(dlpCanary));
   await dlpReview.getByRole('button',{name:'Approve sanitized action'}).click();
   await page.getByTestId('decision-timeline').waitFor();
   const releasedInput=await writeDlpFixture();
   assert.equal((await releasedInput.json()).outcome.status,'SUCCEEDED');
   await page.getByRole('button',{name:'Close details'}).click();
+  await page.getByTestId('nav-agents').click();
+  await sessionRow.getByTestId('session-taint').filter({hasText:/untrusted external.*sensitive/i}).waitFor();
 
   await page.getByTestId('nav-governance').click();
   await page.getByTestId('policy-editor').waitFor();
   const candidate=JSON.parse(await page.getByTestId('policy-editor').inputValue());
-  candidate.rules.find(rule=>rule.name==='memory_write').tasks=['support'];
+  const memoryRule=candidate.rules.find(rule=>rule.name==='memory_write');
+  memoryRule.tasks=['support'];
+  memoryRule.taint_conditions=[{when_all:['sensitive'],effect:'deny'}];
   await page.getByTestId('policy-editor').fill(JSON.stringify(candidate,null,2));
   await page.getByTestId('create-policy-draft').click();
   const change=page.getByTestId('policy-change');
   await change.getByText('Awaiting a different operator credential.').waitFor();
   await change.getByText('Rule changes (1)',{exact:true}).waitFor();
   assert.match(await change.innerText(),/memory write/i);
+  await change.getByText('sensitive → deny',{exact:true}).waitFor();
   await change.getByRole('button',{name:'Evaluate in shadow'}).click();
   const selectedCandidate=page.getByTestId('selected-shadow-candidate');
   await selectedCandidate.waitFor();
@@ -438,5 +444,5 @@ try {
   await viewerPage.getByTestId('shadow-report-view').getByRole('table').waitFor();
   await viewerPage.close();
   assert.equal(pageErrors.length,0);
-  console.log(`${useChromium ? 'Chromium' : 'Chrome'} smoke passed: issuer login isolation, responder unfreeze, decision parity, bootstrap guidance, approvals, governance, DLP policy access and publication, shadow reporting, journal NDJSON/CSV, keyboard drawer, and ten mobile views.`);
+  console.log(`${useChromium ? 'Chromium' : 'Chrome'} smoke passed: issuer login isolation, responder unfreeze, decision parity, bootstrap guidance, approvals, taint context, governance, DLP policy access and publication, shadow reporting, journal NDJSON/CSV, keyboard drawer, and ten mobile views.`);
 } finally { await browser.close(); }

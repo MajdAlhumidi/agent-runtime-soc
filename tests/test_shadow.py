@@ -393,7 +393,7 @@ def test_shadow_evaluator_uses_server_task_and_only_appends_evidence():
         "candidate_digest": digest, "selected_digest": digest, "change_id": "fixture-candidate",
     }
     decision = {"agent_id": "fixture-agent", "decision_id": "fixture-decision",
-                "decision": "ALLOW", "reason_code": "POLICY_ALLOWED"}
+                "decision": "ALLOW", "reason_code": "POLICY_ALLOWED", "taint_mask": 0}
     repository = Mock(spec=["run"])
     repository.run.return_value.fetchone.return_value = candidate
     root = SimpleNamespace(events=SimpleNamespace(append=Mock()))
@@ -406,7 +406,7 @@ def test_shadow_evaluator_uses_server_task_and_only_appends_evidence():
         dedup_key="shadow:fixture-decision", details={
             "kind": "tool", "action": "catalog_lookup", "effective_version": 4,
             "effective_result": "ALLOW", "effective_reason_code": "POLICY_ALLOWED",
-            "candidate_version": "fixture-candidate", "would_be_decision": "would_deny",
+            "candidate_version": "fixture-candidate", "would_be_decision": "would_deny", "taint": [],
         },
     )
 

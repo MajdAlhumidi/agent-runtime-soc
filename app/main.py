@@ -15,10 +15,11 @@ from .db import StoreUnavailable
 from .dlp_policy import get_policy as get_dlp_policy, replace_policy as replace_dlp_policy
 from .guardrails import inspect_dlp
 from .ops_log import operational_error
+from .provenance import labels, session_mask
 from .schemas import (ActionRequest, AgentCreate, ApprovalRequest, AuditVerification, CredentialCreate, PolicyManifest,
                       DLPPolicyUpdate, DLPPolicyView,
                       SessionCreate, SessionStateRequest, ToolCall, Identifier, IncidentStatusRequest,
-                      MemoryReadRequest, MemoryWriteRequest, RuntimeObservation, AnalystRequest, OperatorCreate,
+                      MemoryReadRequest, MemoryWriteRequest, RuntimeObservation, RuntimeIngest, ProvenanceReceipt, AnalystRequest, OperatorCreate,
                       PolicyDraftRequest, PolicyRollbackRequest, PolicyReviewRequest, PolicyActivateRequest, ResponsePolicyRequest,
                       ShadowCandidateRequest, ShadowCandidateView)
 from .actions import ChatRequest
@@ -347,8 +348,9 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
             else:
                 rows = c.run(Statement.SESSION_LIST, filters).fetchall()
             captured = now()
-            return [{**{key: row[key] for key in row.keys() if key != "conversation_digest"},
-                     "status": session_status(row, captured)} for row in rows]
+            return [{**{key: row[key] for key in row.keys() if key not in {"conversation_digest", "taint_mask"}},
+                     "status": session_status(row, captured),
+                     **({} if scoped else {"taint": labels(session_mask(row))})} for row in rows]
 
     @app.post("/admin/sessions/{session_id}/state")
     def session_state(session_id: str, data: SessionStateRequest, request: Request, operator: Responder):
@@ -360,7 +362,8 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
         with core.db.read_store() as c:
             rows = c.run(Statement.PENDING_APPROVAL_QUEUE).fetchall()
             return [inspect_dlp(core, {**{k: row[k] for k in ("decision_id","request_id","agent_id","agent_name","session_id","kind","name","target","reason_code","policy_version","dlp_version","created_at","active_approval_id")},
-                "action_fingerprint": row["fingerprint"], "arguments": json.loads(row["review_json"])}).value or {} for row in rows]
+                "action_fingerprint": row["fingerprint"], "arguments": json.loads(row["review_json"]),
+                "taint": labels(row["taint_mask"])}).value or {} for row in rows]
 
     @app.post("/admin/decisions/{decision_id}/approve")
     def approve(decision_id: str, data: ApprovalRequest, request: Request, operator: Responder):
@@ -433,6 +436,12 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
     @app.post("/v1/runtime/observe")
     def runtime_observe(data: RuntimeObservation, request: Request, principal: Agent):
         return core_for(request).observe(principal, data)
+
+    @app.post("/v1/runtime/ingest", response_model=ProvenanceReceipt,
+              summary="Record provenance for data supplied through an active agent lease")
+    def runtime_ingest(data: RuntimeIngest, request: Request, principal: Agent):
+        """Inspect actual content and record server-derived labels without storing or returning the content."""
+        return core_for(request).ingest(principal, data)
 
     @app.post("/v1/chat/completions")
     def chat_completion(data: ChatRequest, request: Request, principal: Agent,

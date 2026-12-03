@@ -116,7 +116,7 @@ def check_shadow_evidence(module):
             or ast.literal_eval(event["source"]) != "policy_shadow"
             or ast.literal_eval(event["actor_type"]) != "service"
             or fields != {"kind", "action", "effective_version", "effective_result", "effective_reason_code",
-                          "candidate_version", "would_be_decision"}
+                          "candidate_version", "would_be_decision", "taint"}
             or {"actor_id", "request_id", "decision"} & event.keys()):
         raise ValueError("Shadow evidence exposes data outside the approved envelope")
     if any(isinstance(node, ast.Attribute) and ast.unparse(node) in {"action.arguments", "action.target"}
@@ -269,6 +269,67 @@ def check_dlp_boundaries(modules):
     print("DLP policy versions bind approved actions, and redaction precedes the canonical audit hash")
 
 
+def check_provenance_boundaries(modules):
+    registrations = migration_registrations(modules)
+    if len(registrations) < 7 or (ast.literal_eval(registrations[6].elts[0]),
+                                 ast.unparse(registrations[6].elts[2])) != ("0007", "v0007.apply"):
+        raise ValueError("Provenance must follow the versioned DLP migration")
+
+    core_path = "app/core.py"
+    authorizer = next(node for node in ast.walk(modules[core_path])
+                      if isinstance(node, ast.FunctionDef) and node.name == "authorize")
+    ordered = [
+        check_call(modules, core_path, "authorize", "self.db.write_store", None),
+        check_call(modules, core_path, "authorize", "session_mask", None),
+        check_call(modules, core_path, "authorize", "request_evidence", None),
+        check_call(modules, core_path, "authorize", "fingerprint", None),
+        check_call(modules, core_path, "authorize", "policy_restriction", None),
+        statement_line(authorizer, "AVAILABLE_BOUND_APPROVAL"),
+        statement_line(authorizer, "CHARGE_ACTIVE_SESSION"),
+        statement_line(authorizer, "CONSUME_APPROVAL"),
+        statement_line(authorizer, "ALLOW_DECISION"),
+    ]
+    if ordered != sorted(ordered):
+        raise ValueError("Server-derived taint must be evaluated before the live approval, charge and claim")
+    bound = find_call(modules[core_path], "authorize", "fingerprint", None)
+    if not any(isinstance(node, ast.Dict) and any(
+        isinstance(key, ast.Constant) and key.value == "taint_mask" and ast.unparse(value) == "bound_taint"
+        for key, value in zip(node.keys, node.values)
+    ) for node in ast.walk(bound)):
+        raise ValueError("Nonempty taint must be bound to the action fingerprint")
+
+    for name in ("_decision_event", "finish", "ingest"):
+        audit = check_call(modules, core_path, name, "self.events.append", None)
+        provenance = check_call(modules, core_path, name, "store_evidence", None)
+        if audit >= provenance:
+            raise ValueError("Provenance must reference an audit event committed in the same transaction")
+    if find_call(modules[core_path], "observe", "store_evidence", None) is not None:
+        raise ValueError("Agent observation metadata cannot mutate authoritative provenance")
+    ingest = find_call(modules[core_path], "ingest", "evidence", None)
+    if ingest is None or ast.unparse(ingest.args[0]) != "Source.SDK_INPUT":
+        raise ValueError("SDK ingestion must use the server's own source label")
+    check_call(modules, core_path, "approve", "session_mask", None)
+    for name in ("authorize", "approve", "_claimed_row"):
+        check_call(modules, core_path, name, "taint_context_changed", None)
+    check_call(modules, core_path, "_claimed_row", "policy_restriction", None)
+    check_call(modules, "app/shadow.py", "_candidate_result", "policy_restriction", None)
+
+    for path, function, dispatch in (("app/gateways/llm.py", "complete", "bounded_upstream"),
+                                     ("app/gateways/tools.py", "_call_catalogue", "lookup")):
+        if check_call(modules, path, function, "self.core.claim_active", None) >= check_call(modules, path, function, dispatch, None):
+            raise ValueError("Outbound dispatch must recheck the current taint-aware claim")
+
+    catalog = next(node for node in modules["app/storage/statements.py"].body
+                   if isinstance(node, ast.ClassDef) and node.name == "Statement")
+    sql = {node.targets[0].id: node.value.value for node in catalog.body
+           if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Constant)}
+    if "SET flags=flags | ?2" not in sql["MERGE_TAINT"] or "DO NOTHING" not in sql["ENSURE_TAINT_SCOPE"]:
+        raise ValueError("Taint state must accumulate and existing conversation scopes must survive rollover")
+    if "(d.taint_mask & d.taint_relevance)=(t.flags & d.taint_relevance)" not in sql["PENDING_APPROVAL_QUEUE"]:
+        raise ValueError("The review queue must skip snapshots with changed relevant taint")
+    print("Provenance is server-attributed and audit-linked, and effective and shadow policies share the taint evaluator")
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     modules = {path.relative_to(root).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
@@ -291,6 +352,7 @@ def main() -> int:
         check_offline_evaluation(root, modules)
         check_versioned_audit(root, modules)
         check_dlp_boundaries(modules)
+        check_provenance_boundaries(modules)
     except ValueError as exc:
         print(exc)
         return 1

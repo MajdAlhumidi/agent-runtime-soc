@@ -10,11 +10,28 @@ Budget = Annotated[int, Field(strict=True, ge=1, le=1_000_000_000)]
 Kind = Literal["tool", "llm", "memory"]
 DecisionValue = Literal["ALLOW", "DENY", "REQUIRE_APPROVAL"]
 OutcomeValue = Literal["SUCCEEDED", "FAILED", "UNKNOWN"]
+TaintLabel = Literal["untrusted_external", "sensitive"]
+TrustLabel = Literal["trusted", "untrusted_external", "sensitive"]
+TaintEffect = Literal["deny", "require_approval"]
+ReportedOrigin = Literal["user_message", "file", "web", "email", "tool_output", "memory", "unknown"]
 
 
 class Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     schema_version: Literal[1] = 1
+
+
+class TaintCondition(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    when_all: list[TaintLabel] = Field(min_length=1, max_length=2)
+    effect: TaintEffect
+
+    @model_validator(mode="after")
+    def unique_labels(self):
+        if len(set(self.when_all)) != len(self.when_all):
+            raise ValueError("Taint labels must be unique")
+        return self
 
 
 class PolicyRule(Contract):
@@ -24,6 +41,9 @@ class PolicyRule(Contract):
     tasks: list[Identifier] = Field(min_length=1, max_length=16)
     cost_units: Budget = 1
     require_approval: bool = False
+    # Omitted values preserve existing manifest and candidate digests.
+    taint_conditions: list[TaintCondition] = Field(default_factory=list, max_length=3, exclude_if=lambda value: not value)
+    lethal_trifecta: TaintEffect | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PolicyManifest(Contract):
@@ -168,6 +188,7 @@ class AgentSecurityContext(Contract):
     budget_limit: int
     budget_used: int
     integrations: list[str]
+    taint: list[TaintLabel] = Field(default_factory=list)
 
 
 class ActionRequest(Contract):
@@ -295,7 +316,20 @@ class RuntimeObservation(Contract):
     category: Literal["local_tool", "memory_read", "memory_write", "input_review"]
     result: Literal["completed", "failed", "review_requested"]
     byte_count: NonNegative = 0
-    content_origin: Literal["user_message", "file", "web", "tool_output", "memory", "unknown"] | None = None
+    content_origin: ReportedOrigin | None = None
+
+
+class RuntimeIngest(Contract):
+    session_id: Identifier
+    content: Annotated[str, Field(strict=True, min_length=1, max_length=32000)]
+    content_origin: ReportedOrigin | None = None
+
+
+class ProvenanceReceipt(Contract):
+    provenance_id: str
+    source: Literal["sdk_input"]
+    labels: list[TrustLabel]
+    taint: list[TaintLabel]
 
 
 class MemoryReadRequest(Contract):

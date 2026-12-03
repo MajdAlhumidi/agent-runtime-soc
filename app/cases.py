@@ -2,13 +2,15 @@
 import json
 from .core import SocError
 from .guardrails import inspect_dlp
+from .provenance import labels
 from .storage.statements import Statement
 
 
 def decision_view(row):
     fields = ("decision_id","agent_id","session_id","task_id","request_id","kind","name","target", "policy_version", "dlp_version",
               "decision","reason_code","state","cost_units","approval_id","created_at","updated_at","claimed_at")
-    return {**{key:row[key] for key in fields}, "action_fingerprint":row["fingerprint"], "arguments":json.loads(row["review_json"])}
+    return {**{key:row[key] for key in fields}, "action_fingerprint":row["fingerprint"],
+            "arguments":json.loads(row["review_json"]), "taint": labels(row["taint_mask"])}
 
 
 def list_decisions(core, limit=200):

@@ -6,6 +6,7 @@ from ..actions import STORE_CATALOG_LOOKUP
 from ..credential_broker import BrokerUnavailable
 from ..dlp import Inspection, action_for
 from ..guardrails import inspect_dlp
+from ..provenance import Source, evidence
 from .catalogue import CatalogueError, lookup
 from pydantic import TypeAdapter, ValidationError
 from ..storage.statements import Statement
@@ -35,7 +36,7 @@ class ToolGateway:
         start = time.monotonic()
         try:
             with self.core.db.write_store() as c:
-                row, active = self.core._claimed_row(c, principal, decision.decision_id)
+                row, active, session = self.core._claimed_row(c, principal, decision.decision_id)
                 result = None
                 if not active:
                     status, reason = "FAILED", "EXECUTION_CONTEXT_CHANGED"
@@ -49,7 +50,8 @@ class ToolGateway:
                     reason_code=reason, duration_ms=int((time.monotonic()-start)*1000),
                     output_bytes=len(canonical_json(result).encode("utf-8")) if result is not None else 0,
                     dlp_signal=signal, release_status=release)
-                payload = self.core.finish(c, row, outcome, safe_result=result)
+                record = evidence(Source.LOCAL_TOOL, sensitive=bool(guard.counts), entered=release == "permitted") if guard is not None else None
+                payload = self.core.finish(c, row, outcome, safe_result=result, record=record, session=session)
             response.update(outcome=payload, result=result)
             response["decision"]["state"] = {"SUCCEEDED":"succeeded", "FAILED":"failed", "UNKNOWN":"unknown"}[status]
             return response
@@ -57,7 +59,7 @@ class ToolGateway:
             # A timeout is not evidence of a successful or failed external action.
             # The local synthetic transaction was rolled back; no automatic redispatch occurs.
             with self.core.db.write_store() as c:
-                row, _ = self.core._claimed_row(c, principal, decision.decision_id)
+                row, _, _ = self.core._claimed_row(c, principal, decision.decision_id)
                 outcome = ToolOutcome(decision_id=row["decision_id"], request_id=row["request_id"], status="UNKNOWN",
                     reason_code="TOOL_TIMEOUT", duration_ms=int((time.monotonic()-start)*1000))
                 response["outcome"] = self.core.finish(c, row, outcome)
@@ -71,7 +73,7 @@ class ToolGateway:
         url = self.core.settings.catalogue_url
         with self.core.db.read_store() as c:
             c.begin_snapshot()
-            _, active = self.core._claimed_row(c, principal, decision_id)
+            _, active, _ = self.core._claimed_row(c, principal, decision_id)
             reference = self.core.credential_reference(c, scope) if active else None
 
         result = None
@@ -100,20 +102,24 @@ class ToolGateway:
                     output_guard = Inspection(value=None, counts={"configured_credential": 1})
 
         with self.core.db.write_store() as c:
-            row, still_active = self.core._claimed_row(c, principal, decision_id)
+            row, still_active, session = self.core._claimed_row(c, principal, decision_id)
+            record = None
             result, reason, release, signal = self._protect_result(c, row, result, output_guard, dlp_policy, reason,
                 blocked_reason="CATALOGUE_OUTPUT_BLOCKED")
             if input_guard is not None:
                 signal = "BLOCKED"
                 self.core.record_dlp(c, row, input_guard, "block", direction="input", reason=reason)
+                record = evidence(Source.TOOL_INPUT, sensitive=True)
             if release == "permitted" and not still_active:
                 result = None
                 reason, release = "CATALOGUE_RESULT_CONTEXT_CHANGED", "withheld"
+            if output_guard is not None:
+                record = evidence(Source.EXTERNAL_TOOL, sensitive=bool(output_guard.counts), entered=release == "permitted")
             outcome = ToolOutcome(decision_id=decision_id, request_id=row["request_id"], status=status, reason_code=reason,
                 duration_ms=int((time.monotonic()-start)*1000),
                 output_bytes=len(canonical_json(result).encode("utf-8")) if result is not None else 0,
                 dlp_signal=signal, release_status=release)
-            payload = self.core.finish(c, row, outcome, safe_result=result)
+            payload = self.core.finish(c, row, outcome, safe_result=result, record=record, session=session)
         response.update(outcome=payload, result=result)
         response["decision"]["state"] = {"SUCCEEDED":"succeeded", "FAILED":"failed", "UNKNOWN":"unknown"}[status]
         return response
