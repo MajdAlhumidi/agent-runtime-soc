@@ -29,6 +29,13 @@ type AgentCredential={key_id:string;expires_at:number;status:string};
 type Issued={token:string;id:string;description:string;expires_at:number};
 
 const PILLAR_ICONS:IconName[]=['scope','shield','spark','identity','activity','lock','governance'];
+const DLP_CLASSES={api_key:'API keys',bearer_credential:'Bearer credentials',service_token:'Service tokens',
+  private_key:'Private keys',payment_card:'Payment cards',iban:'IBANs',email:'Email addresses',phone:'Phone numbers'} as const;
+const DLP_ACTIONS={mask:'Mask',block:'Block',require_approval:'Require approval'} as const;
+const DLP_PATH='/admin/dlp-policy';
+type DlpClass=keyof typeof DLP_CLASSES;
+type DlpAction=keyof typeof DLP_ACTIONS;
+type DlpPolicy={version:number;actions:Record<DlpClass,DlpAction>};
 
 function errorMessage(error:unknown){return error instanceof Error?error.message:'Operation unavailable';}
 function report(props:SharedProps,error:unknown){if(error instanceof RequestError&&error.status===401)props.onExpired();else props.onError(errorMessage(error));}
@@ -57,6 +64,57 @@ function EvidenceLinks({ids,onOpen}:{ids:string[];onOpen:(id:string)=>void}){
   return ids.length?<div className="evidence-links">{ids.map(id=><button key={id} className="evidence-link" onClick={()=>onOpen(id)}><Icon name="link" size={12}/>Event {short(id)}</button>)}</div>:<span className="small muted-text">No matching evidence recorded yet.</span>;
 }
 
+function DlpPolicyPanel(props:SharedProps){
+  const canManage=props.me.capabilities.includes('manage');
+  const [reload,setReload]=useState(0);
+  const [draft,setDraft]=useState<DlpPolicy|null>(null);
+  const [busy,setBusy]=useState(false);
+  const [conflict,setConflict]=useState(false);
+  const {data:current,loading,failure}=useRemote<DlpPolicy>({...props,revision:0},DLP_PATH,reload);
+  const classes=Object.keys(DLP_CLASSES) as DlpClass[];
+  const changed=draft&&current&&classes.some(key=>draft.actions[key]!==current.actions[key]);
+  const stale=conflict||(draft&&draft.version!==current?.version);
+
+  function reloadPolicy(){
+    setDraft(null);
+    setConflict(false);
+    setReload(value=>value+1);
+  }
+
+  async function publish(event:FormEvent){
+    event.preventDefault();
+    if(!canManage||!draft||!changed||stale||busy||loading||failure)return;
+    setBusy(true);
+    try{
+      const policy=await api<DlpPolicy>(props.adminKey,DLP_PATH,{method:'PUT',
+        body:JSON.stringify({expected_version:draft.version,actions:draft.actions})});
+      reloadPolicy();
+      props.onNotice(`Data protection policy v${policy.version} published.`);
+    }catch(error){
+      if(error instanceof RequestError&&error.status===409)setConflict(true);
+      else report(props,error);
+    }finally{setBusy(false);}
+  }
+
+  return <Panel title="Data protection policy" icon="lock" subtitle="Applies to protected model, tool, memory, and analyst traffic."
+    action={current&&<button type="button" className="secondary" disabled={busy||loading} onClick={reloadPolicy}><Icon name="refresh" size={16}/>Reload policy</button>}>
+    <RemoteWarning failure={failure} onRetry={reloadPolicy}/>
+    {current?<form className="security-body" onSubmit={publish}>
+      <strong data-testid="dlp-policy-version">Active version {current.version}</strong>
+      {stale&&<p role="alert" className="warning-text">The policy changed while you were editing. Reload it before publishing.</p>}
+      <div className="dlp-classes">{classes.map(key=><div key={key}>
+        <span>{DLP_CLASSES[key]}</span>
+        {canManage?<select aria-label={DLP_CLASSES[key]} value={(draft??current).actions[key]} disabled={busy||!!stale||loading||!!failure}
+          onChange={event=>setDraft({version:current.version,actions:{...(draft??current).actions,[key]:event.target.value as DlpAction}})}>
+          {(Object.keys(DLP_ACTIONS) as DlpAction[]).map(action=><option key={action} value={action}>{DLP_ACTIONS[action]}</option>)}
+        </select>:<strong>{DLP_ACTIONS[current.actions[key]]}</strong>}
+      </div>)}</div>
+      <p className="small muted-text">SOC credentials and configured or leased secrets are always blocked. Output requiring approval is withheld.</p>
+      {canManage&&<div className="card-actions"><button type="submit" className="primary" disabled={!changed||!!stale||busy||loading||!!failure}>Publish DLP policy</button></div>}
+    </form>:<Empty>{loading?'Loading data protection policy…':'Data protection policy is unavailable.'}</Empty>}
+  </Panel>;
+}
+
 export function PostureView(props:SharedProps & {onOpenEvent:(id:string)=>void}){
   const [reload,setReload]=useState(0),[busy,setBusy]=useState(false),[verification,setVerification]=useState<JournalVerification|null>(null);
   const {data:p,loading,failure}=useRemote<Posture>(props,'/admin/posture',reload);
@@ -71,7 +129,8 @@ export function PostureView(props:SharedProps & {onOpenEvent:(id:string)=>void})
   if(!p)return <><RemoteWarning failure={failure} onRetry={()=>setReload(x=>x+1)}/><Panel title="Security posture" icon="shield" subtitle="Evidence-backed control inventory"><Empty>{loading?'Loading posture…':'Posture is unavailable.'}</Empty></Panel></>;
   return <div data-testid="posture-view"><RemoteWarning failure={failure} onRetry={()=>setReload(x=>x+1)}/>
     <div className="context-banner"><div><span className="eyebrow">V2 / DEFENSIVE CONTROL PLANE</span><h2>Seven security pillars</h2><p>Configuration, observed evidence, and residual exposure are different. This assessment covers the local protected adapters only.</p></div><span className="small muted-text">Snapshot {timestamp(p.generated_at)}</span></div>
-    <div className="metrics"><Metric label="AGENTS WITH GATEWAY EVIDENCE" icon="scope" value={`${p.summary.agents_with_gateway_evidence}/${p.summary.registered_agents}`} sub="Observed, not an attack coverage score" tone="teal"/><Metric label="ACTIVE AGENT KEYS" icon="identity" value={p.summary.active_agent_credentials} sub={`${p.summary.expiring_agent_credentials} expire within 24 hours`}/><Metric label="CONTENT GUARD BLOCKS" icon="shield" value={p.summary.content_blocks} sub="Recognized credential categories" tone="amber"/><Metric label="AUTOMATIC CONTAINMENTS" icon="activity" value={p.summary.executed_responses} sub={`${p.summary.enabled_response_policies} agents opted in`} tone="violet"/></div>
+    <div className="metrics"><Metric label="AGENTS WITH GATEWAY EVIDENCE" icon="scope" value={`${p.summary.agents_with_gateway_evidence}/${p.summary.registered_agents}`} sub="Observed, not an attack coverage score" tone="teal"/><Metric label="ACTIVE AGENT KEYS" icon="identity" value={p.summary.active_agent_credentials} sub={`${p.summary.expiring_agent_credentials} expire within 24 hours`}/><Metric label="CONTENT GUARD BLOCKS" icon="shield" value={p.summary.content_blocks} sub="Recognized sensitive content" tone="amber"/><Metric label="AUTOMATIC CONTAINMENTS" icon="activity" value={p.summary.executed_responses} sub={`${p.summary.enabled_response_policies} agents opted in`} tone="violet"/></div>
+    <DlpPolicyPanel {...props}/>
     <Panel title="Control assessment" icon="shield" subtitle="Select a linked event to inspect evidence in the journal."><div className="control-summary">{([{status:"observed",text:"Observed evidence",icon:"check"},{status:"configured",text:"Configured",icon:"scope"},{status:"needs_attention",text:"Needs attention",icon:"incident"}] as {status:string;text:string;icon:IconName}[]).map(item=><div className={"control-summary-item "+(item.status==="observed"?"observed":item.status==="needs_attention"?"attention":"")} key={item.status}><Icon name={item.icon} size={15}/><strong>{p.controls.filter(control=>control.status===item.status).length}</strong>{item.text}</div>)}</div><div className="control-grid">{p.controls.map(c=><article className="control-card" key={c.number} data-testid="posture-control"><div className="split"><span className="pillar-number"><span className="pillar-icon"><Icon name={PILLAR_ICONS[c.number-1]||"shield"} size={19}/></span>0{c.number}</span><Badge value={c.status}/></div><h3>{c.title}</h3><p>{c.detail}</p><div className="control-next"><span className="eyebrow">NEXT CHECK</span><p>{c.next_step}</p></div><EvidenceLinks ids={c.evidence_ids} onOpen={props.onOpenEvent}/></article>)}</div></Panel>
     <Panel title="Agent protection coverage" icon="scope" subtitle="Declared integration vs. observed activity. A tool event does not prove the MCP transport or complete interception of an agent.">{p.agents.length?<div className="coverage-list">{p.agents.map(a=><article className="coverage-card" key={a.agent_id}><div className="split"><div><h3>{a.name}</h3><div className="small muted-text">{a.framework} · policy v{a.policy_version} · {a.policy.rule_count} rules · {a.credentials.active} active keys · {a.sessions.active} active sessions</div></div><Badge value={!a.policy.supported||a.policy.warnings.length?'needs_attention':a.policy.integrity||'configured'}/></div>{[...a.policy.errors,...a.policy.warnings].map(code=><p className="small warning-text" key={code}>{label(code)}</p>)}<div className="path-grid">{a.coverage.map(path=><div className="path-tile" key={path.id}><div className="split"><strong>{path.title}</strong><Badge value={path.status}/></div><p>{path.declared?'Declared':'Not declared'} · {label(path.enforcement)}</p><div className="split"><span className="path-count">{path.observed_count} events</span>{path.last_event_id&&<button className="quiet" onClick={()=>props.onOpenEvent(path.last_event_id!)}><Icon name="link" size={14}/>Evidence</button>}</div></div>)}</div></article>)}</div>:<Empty>Register an agent and run the demo to establish adapter evidence.</Empty>}</Panel>
     <div className="security-two-column"><Panel title="Local audit integrity" icon="lock" subtitle="The checkpoint and chain live in the same SQLite database." action={<button data-testid="verify-audit" className="secondary" disabled={busy} onClick={()=>void verify()}><Icon name="check" size={16}/>Verify full journal</button>}><div className="security-body"><div className="split"><Badge value={p.journal.status}/><span>{p.journal.event_count} events</span></div><p className="small muted-text">Tail check on each append. Full scan at startup and on request. Existing records through sequence {p.journal.baseline_seq} were baselined on upgrade.</p>{verification&&<div className="detail-card" data-testid="journal-verification"><div className="split"><Badge value={verification.status}/><span>{verification.checked_events} checked</span></div><p>{label(verification.reason_code)} · {timestamp(verification.verified_at)}</p>{verification.first_inconsistent_seq!==null&&<p>First inconsistent sequence: {verification.first_inconsistent_seq}</p>}{verification.last_seq!==p.journal.last_seq&&<p className="warning-text small">The journal changed since this verification.</p>}<code>{verification.head_digest}</code></div>}{(verification?.writes_blocked||p.journal.writes_blocked)&&<p className="warning-text" role="alert">Journal integrity fault: protected writes are blocked. Preserve the database and investigate a verified backup before restarting.</p>}<p className="small muted-text">This is local consistency verification, not independent evidence anchoring. Keep protected backups.</p></div></Panel><Panel title="Response authorization" icon="activity" subtitle="Manual by default. No score-only or model-triggered containment."><div className="security-body">{p.agents.length?p.agents.map(a=><div key={a.agent_id} className="response-row"><div><strong>{a.name}</strong><p className="small muted-text">{label(a.response_policy.effective_mode)} · {label(a.response_policy.status)}</p></div>{canManage&&<button className={a.response_policy.effective_mode==='freeze_on_budget_exhaustion'?'secondary':'danger-outline'} disabled={busy} onClick={()=>void responsePolicy(a)}>{a.response_policy.effective_mode==='freeze_on_budget_exhaustion'?'Use manual review':'Enable budget freeze'}</button>}</div>):<Empty>No agents registered.</Empty>}</div></Panel></div>

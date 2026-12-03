@@ -155,10 +155,13 @@ def check_offline_evaluation(root, modules):
     check_call({runner_path: runner}, runner_path, "step", "_side_effect_delta", None)
 
 
+def migration_registrations(modules):
+    return next(node.value.elts for node in modules[MIGRATION_PATH].body if isinstance(node, ast.Assign)
+                and any(isinstance(target, ast.Name) and target.id == "MIGRATIONS" for target in node.targets))
+
+
 def check_versioned_audit(root, modules):
-    migration = modules[MIGRATION_PATH]
-    registrations = next(node.value.elts for node in migration.body if isinstance(node, ast.Assign)
-                         and any(isinstance(target, ast.Name) and target.id == "MIGRATIONS" for target in node.targets))
+    registrations = migration_registrations(modules)
     versions = [ast.literal_eval(registration.elts[0]) for registration in registrations]
     if versions[:5] != ["0001", "0002", "0003", "0004", "0005"] or ast.unparse(registrations[4].elts[2]) != "v0005.apply":
         raise ValueError("Audit version migration must follow the existing installation history")
@@ -191,6 +194,81 @@ def check_versioned_audit(root, modules):
     print("Versioned journal appends precede checkpoint updates, and offline verification uses a read-only snapshot")
 
 
+def statement_line(function, statement):
+    for call in ast.walk(function):
+        if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "run"
+                and call.args and ast.unparse(call.args[0]) == "Statement." + statement):
+            return call.lineno
+    raise ValueError(f"Missing repository operation in {function.name}: {statement}")
+
+
+def check_dlp_boundaries(modules):
+    registrations = migration_registrations(modules)
+    if len(registrations) < 6 or (ast.literal_eval(registrations[5].elts[0]),
+                                 ast.unparse(registrations[5].elts[2])) != ("0006", "v0006.apply"):
+        raise ValueError("DLP policy storage must follow the versioned audit migration")
+
+    core_path = "app/core.py"
+    authorizer = next(node for node in ast.walk(modules[core_path])
+                      if isinstance(node, ast.FunctionDef) and node.name == "authorize")
+    fingerprint = find_call(modules[core_path], "authorize", "fingerprint", None)
+    if fingerprint is None or not fingerprint.args or not isinstance(fingerprint.args[0], ast.Dict):
+        raise ValueError("The decision fingerprint must bind a canonical action record")
+    bindings = {key.value: ast.unparse(value) for key, value in zip(fingerprint.args[0].keys, fingerprint.args[0].values)
+                if isinstance(key, ast.Constant)}
+    if (bindings.get("arguments"), bindings.get("dlp_version"), bindings.get("dlp_counts")) != (
+            "safe_arguments", "dlp_policy.version", "inspection.counts"):
+        raise ValueError("The action fingerprint must bind redacted arguments, the DLP version, and match counts")
+    order = [
+        check_call(modules, core_path, "authorize", "policy_from_session", None),
+        check_call(modules, core_path, "authorize", "inspect_dlp", None),
+        check_call(modules, core_path, "authorize", "action_for", None),
+        fingerprint.lineno,
+        statement_line(authorizer, "AVAILABLE_BOUND_APPROVAL"),
+        statement_line(authorizer, "CHARGE_ACTIVE_SESSION"),
+        statement_line(authorizer, "CONSUME_APPROVAL"),
+    ]
+    if order != sorted(order):
+        raise ValueError("DLP must precede action binding, budget charges, and consumption of approvals")
+
+    writer_path = "app/dlp_policy.py"
+    writer = next(node for node in ast.walk(modules[writer_path])
+                  if isinstance(node, ast.FunctionDef) and node.name == "replace_policy")
+    writer_capability = find_call(modules[writer_path], "replace_policy", "require_capability", None)
+    if (writer_capability is None or len(writer_capability.args) != 3
+            or not isinstance(writer_capability.args[2], ast.Constant) or writer_capability.args[2].value != "manage"):
+        raise ValueError("Publishing a DLP policy requires owner authority")
+    policy_write_order = [
+        check_call(modules, writer_path, "replace_policy", "core.db.write_store", None),
+        check_call(modules, writer_path, "replace_policy", "require_capability", None),
+        check_call(modules, writer_path, "replace_policy", "current_policy", None),
+        statement_line(writer, "INSERT_DLP_POLICY"),
+        check_call(modules, writer_path, "replace_policy", "core.events.append", None),
+    ]
+    if policy_write_order != sorted(policy_write_order):
+        raise ValueError("DLP policy updates must remain authorized and audited in the write transaction")
+
+    event_path = "app/events.py"
+    collector = next(node for node in ast.walk(modules[event_path])
+                     if isinstance(node, ast.FunctionDef) and node.name == "append")
+    scans = [call.lineno for call in ast.walk(collector) if isinstance(call, ast.Call)
+             and ast.unparse(call.func) == "inspect"]
+    if (not scans or max(scans) >= statement_line(collector, "INSERT_EVENT")
+            or statement_line(collector, "INSERT_EVENT") >= check_call(
+                modules, event_path, "append", "append_integrity", None)):
+        raise ValueError("Event redaction must precede storage and calculation of the canonical audit hash")
+
+    llm_path = "app/gateways/llm.py"
+    llm = next(node for node in ast.walk(modules[llm_path]) if isinstance(node, ast.FunctionDef) and node.name == "complete")
+    dispatch = check_call(modules, llm_path, "complete", "bounded_upstream", None)
+    leased_scans = [call.lineno for call in ast.walk(llm) if isinstance(call, ast.Call)
+                    and ast.unparse(call.func) == "inspect_dlp"
+                    and any(keyword.arg == "extra_secrets" for keyword in call.keywords)]
+    if len(leased_scans) < 2 or not min(leased_scans) < dispatch < max(leased_scans):
+        raise ValueError("Lease-aware DLP must guard provider input and output")
+    print("DLP policy versions bind approved actions, and redaction precedes the canonical audit hash")
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     modules = {path.relative_to(root).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
@@ -212,6 +290,7 @@ def main() -> int:
         check_broker_boundary(modules)
         check_offline_evaluation(root, modules)
         check_versioned_audit(root, modules)
+        check_dlp_boundaries(modules)
     except ValueError as exc:
         print(exc)
         return 1

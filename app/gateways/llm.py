@@ -7,7 +7,8 @@ import httpx
 from ..actions import ChatRequest
 from ..core import SecurityCore, SocError
 from ..credential_broker import BrokerUnavailable, CredentialLease
-from ..guardrails import inspect_for_core
+from ..dlp import action_for
+from ..guardrails import inspect_dlp
 from ..ops_log import private_transport
 from ..schemas import ActionRequest, ToolOutcome
 from ..security import canonical_json, new_id
@@ -87,16 +88,19 @@ class LLMGateway:
         if not auth.dispatch:
             raise SocError("REQUEST_ALREADY_CLAIMED" if decision.decision == "ALLOW" else decision.reason_code,
                            409 if decision.decision == "ALLOW" else 403)
+        body = auth.action.arguments["body"]
+        dlp_policy = auth.dlp_policy
         start = time.monotonic()
         reply = None
-        guard_categories = []
-        input_categories = []
+        output_guard = None
+        output_action = "clear"
+        input_guard = None
         credential = None
         reference = None
         usage_source = "unavailable"
         reason, status = "MODEL_COMPLETED", "SUCCEEDED"
         scope = "llm.inference"
-        external = data.model != FIXTURE_MODEL
+        external = auth.action.target != FIXTURE_MODEL
         with self.core.db.read_store() as c:
             c.begin_snapshot()
             _, active = self.core._claimed_row(c, principal, decision.decision_id)
@@ -111,8 +115,9 @@ class LLMGateway:
             else:
                 settings = self.core.settings
                 credential = self.core.broker.resolve(reference, scope=scope, audience=settings.upstream_url)
-                input_categories = inspect_for_core(self.core, body, extra_secrets=(credential.secret,))
-                if input_categories:
+                # The broker can introduce a new exact secret into our guard set after authorization.
+                input_guard = inspect_dlp(self.core, body, extra_secrets=(credential.secret,))
+                if input_guard.categories:
                     status, reason = "FAILED", "SENSITIVE_CONTENT_BLOCKED"
                 elif reference.provider != "legacy_llm" and not self.core.claim_active(principal, decision.decision_id):
                     status, reason = "FAILED", "EXECUTION_CONTEXT_CHANGED"
@@ -122,7 +127,8 @@ class LLMGateway:
                     usage_source = "reported" if any(n is not None for n in _usage(reply)) else "unavailable"
             if reply is not None:
                 extra = (credential.secret,) if credential is not None else ()
-                guard_categories = inspect_for_core(self.core, reply, extra_secrets=extra)
+                output_guard = inspect_dlp(self.core, reply, extra_secrets=extra)
+                output_action = action_for(output_guard, dlp_policy.actions)
         except BrokerUnavailable:
             status, reason = "FAILED", "CREDENTIAL_UNAVAILABLE"
         except (httpx.TimeoutException, httpx.RequestError):
@@ -130,26 +136,26 @@ class LLMGateway:
         except (httpx.HTTPStatusError, ValueError, TypeError, json.JSONDecodeError):
             status, reason = "FAILED", "UPSTREAM_RESPONSE_FAILED"
         input_tokens, output_tokens = _usage(reply) if reply is not None else (None, None)
+        dlp_signal = "NONE_OBSERVED" if reply is not None else "NOT_INSPECTED"
         withheld = False
         with self.core.db.write_store() as c:
             row, still_active = self.core._claimed_row(c, principal, decision.decision_id)
-            if input_categories:
-                self.core.events.append(c, event_type="data.guard_blocked", source="content_guard", actor_type="service",
-                    agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"],
-                    request_id=row["request_id"], decision_id=row["decision_id"], policy_version=row["policy_version"],
-                    reason_code=reason, details={"direction":"input","kind":"llm","categories":input_categories})
-            if status == "SUCCEEDED" and guard_categories:
-                withheld, reason = True, "SENSITIVE_MODEL_OUTPUT_BLOCKED"
-                self.core.events.append(c,event_type="data.guard_blocked",source="content_guard",actor_type="service",
-                    agent_id=row["agent_id"],session_id=row["session_id"],task_id=row["task_id"],
-                    request_id=row["request_id"],decision_id=row["decision_id"],policy_version=row["policy_version"],reason_code=reason,
-                    details={"direction":"output","kind":"llm","categories":guard_categories})
-            elif status == "SUCCEEDED" and not still_active:
-                withheld, reason = True, "MODEL_RESULT_CONTEXT_CHANGED"
+            if input_guard is not None and input_guard.categories:
+                dlp_signal = "BLOCKED"
+                self.core.record_dlp(c, row, input_guard, "block", direction="input", reason=reason)
+            if status == "SUCCEEDED":
+                if output_action in {"block", "require_approval"}:
+                    withheld, reason, dlp_signal = True, "SENSITIVE_MODEL_OUTPUT_BLOCKED", "BLOCKED"
+                elif not still_active:
+                    withheld, reason = True, "MODEL_RESULT_CONTEXT_CHANGED"
+                if output_action == "mask":
+                    reply, dlp_signal = output_guard.value, "REDACTED"
+                if output_action != "clear":
+                    self.core.record_dlp(c, row, output_guard, output_action, direction="output", reason=reason)
             outcome = ToolOutcome(decision_id=row["decision_id"], request_id=row["request_id"], status=status,
                 reason_code=reason, duration_ms=int((time.monotonic()-start)*1000),
-                output_bytes=len(canonical_json(reply).encode("utf-8")) if reply is not None else 0,
-                dlp_signal="BLOCKED" if guard_categories or input_categories else "NONE_OBSERVED" if reply is not None else "NOT_INSPECTED",
+                output_bytes=len(canonical_json(reply).encode("utf-8")) if reply is not None and not withheld else 0,
+                dlp_signal=dlp_signal,
                 release_status="withheld" if withheld else "permitted" if status == "SUCCEEDED" else "not_applicable",
                 usage_source=usage_source, input_tokens=input_tokens, output_tokens=output_tokens)
             self.core.finish(c, row, outcome)

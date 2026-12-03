@@ -136,6 +136,7 @@ def test_populated_wal_upgrade_preserves_historical_rows_and_restores(tmp_path):
         assert [(row[0], row[1]) for row in ledger] == [
             ("0001", "baseline"), ("0002", "tenant_keys"), ("0003", "policy_shadowing"),
             ("0004", "credential_brokering"), ("0005", "audit_canonical_versioning"),
+            ("0006", "dlp_policies"),
         ]
 
     raw.initialize()
@@ -202,7 +203,7 @@ def test_additive_shadow_migration_preserves_populated_tenant_store(tmp_path, mo
         latest = projected_rows(connection, domain)
         ledger = latest.pop("schema_migrations")
         assert ledger[:2] == rows.pop("schema_migrations")
-        assert [row[1] for row in ledger[2:]] == ["0003", "0004", "0005"]
+        assert [row[1] for row in ledger[2:]] == ["0003", "0004", "0005", "0006"]
         assert latest == rows
         assert connection.execute("SELECT COUNT(*) FROM policy_shadow_candidates").fetchone()[0] == 0
     assert journal_identity(verify_database(before)) == initial_journal
@@ -314,8 +315,10 @@ def test_v0004_audit_upgrade_preserves_history_and_restores_mixed_wal(tmp_path, 
     upgraded_path = tmp_path / "upgrade-copy.sqlite3"
     shutil.copy2(rollback, upgraded_path)
     database = Database(upgraded_path)
-    database.initialize()
-    database.initialize()
+    with monkeypatch.context() as audit_upgrade:
+        audit_upgrade.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[:5])
+        database.initialize()
+        database.initialize()
     with database.read() as connection:
         current = projected_rows(connection, original_schema)
         assert current["schema_migrations"][:-1] == original_rows["schema_migrations"]
@@ -404,7 +407,7 @@ def test_tenant_schema_constraints_and_sensitive_registry(environment):
     with core.db.read() as connection:
         tables = domain_columns(connection)
         assert "tenant_id" not in tables.pop("schema_migrations")
-        assert len(tables) == 23 and SENSITIVE_COLUMNS.keys() <= tables.keys()
+        assert len(tables) == 24 and SENSITIVE_COLUMNS.keys() <= tables.keys()
         for name, columns in tables.items():
             tenant = next(col for col in connection.execute(f"PRAGMA table_info({name})") if col["name"] == "tenant_id")
             assert (tenant["type"], tenant["notnull"], tenant["dflt_value"], tenant["pk"]) == ("TEXT", 1, "'default'", 1)

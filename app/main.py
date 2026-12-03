@@ -12,8 +12,11 @@ from .config import Settings
 from .credential_broker import CredentialBroker
 from .core import Principal, SecurityCore, SocError, session_status
 from .db import StoreUnavailable
+from .dlp_policy import get_policy as get_dlp_policy, replace_policy as replace_dlp_policy
+from .guardrails import inspect_dlp
 from .ops_log import operational_error
 from .schemas import (ActionRequest, AgentCreate, ApprovalRequest, AuditVerification, CredentialCreate, PolicyManifest,
+                      DLPPolicyUpdate, DLPPolicyView,
                       SessionCreate, SessionStateRequest, ToolCall, Identifier, IncidentStatusRequest,
                       MemoryReadRequest, MemoryWriteRequest, RuntimeObservation, AnalystRequest, OperatorCreate,
                       PolicyDraftRequest, PolicyRollbackRequest, PolicyReviewRequest, PolicyActivateRequest, ResponsePolicyRequest,
@@ -25,7 +28,7 @@ from .gateways.memory import MemoryGateway
 from .detection import DetectionEngine
 from .cases import list_decisions, timeline
 from .analyst import summarize
-from .integrations.wazuh import export_events
+from .integrations.wazuh import export_events, export_events_csv
 from .security import canonical_json, now
 from .identity import (OperatorPrincipal, operator_active, list_operators, issue_operator, revoke_operator,
                        require_capability, require_session_scope)
@@ -217,6 +220,16 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
     def posture(request: Request, operator: Reader):
         return build_posture(core_for(request), operator)
 
+    @app.get("/admin/dlp-policy", response_model=DLPPolicyView)
+    def dlp_policy(request: Request, operator: Reader):
+        """Read the current version of the tenant's DLP policy."""
+        return get_dlp_policy(core_for(request), operator)
+
+    @app.put("/admin/dlp-policy", response_model=DLPPolicyView)
+    def publish_dlp_policy(data: DLPPolicyUpdate, request: Request, operator: Owner):
+        """Publish a complete replacement using the currently observed version."""
+        return replace_dlp_policy(core_for(request), operator, data)
+
     @app.get("/admin/audit/verify", responses={200: {"model": AuditVerification}})
     def audit_integrity(request: Request, operator: Reader):
         """Verify a read-only snapshot of the local journal.
@@ -343,10 +356,11 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
 
     @app.get("/admin/approvals/pending")
     def pending_approvals(request: Request, operator: Reader):
-        with core_for(request).db.read_store() as c:
+        core = core_for(request)
+        with core.db.read_store() as c:
             rows = c.run(Statement.PENDING_APPROVAL_QUEUE).fetchall()
-            return [{**{k: row[k] for k in ("decision_id","request_id","agent_id","agent_name","session_id","name","target","policy_version","created_at","active_approval_id")},
-                     "action_fingerprint": row["fingerprint"], "arguments": json.loads(row["review_json"])} for row in rows]
+            return [inspect_dlp(core, {**{k: row[k] for k in ("decision_id","request_id","agent_id","agent_name","session_id","kind","name","target","reason_code","policy_version","dlp_version","created_at","active_approval_id")},
+                "action_fingerprint": row["fingerprint"], "arguments": json.loads(row["review_json"])}).value or {} for row in rows]
 
     @app.post("/admin/decisions/{decision_id}/approve")
     def approve(decision_id: str, data: ApprovalRequest, request: Request, operator: Responder):
@@ -365,11 +379,12 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
 
     @app.get("/admin/events/{event_id}")
     def event_detail(event_id: str, request: Request, operator: Reader):
-        with core_for(request).db.read_store() as c:
+        core = core_for(request)
+        with core.db.read_store() as c:
             row = c.run(Statement.EVENT_BY_ID, (event_id,)).fetchone()
             if not row:
                 raise SocError("EVENT_NOT_FOUND", 404)
-            return {"seq":row["seq"], **json.loads(row["payload"])}
+            return core.events.view(row)
 
     @app.get("/admin/export.ndjson")
     def export_ndjson(request: Request, operator: Reader, after: int = Query(default=0, ge=0), limit: int = Query(default=500, ge=1, le=5000)):
@@ -377,6 +392,14 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
         with core.db.read_store() as c:
             data = export_events(core.events.page(c, after=after, limit=limit))
         return Response(data, media_type="application/x-ndjson", headers={"Content-Disposition":"attachment; filename=agent-soc-events.ndjson"})
+
+    @app.get("/admin/export.csv", summary="Export redacted audit metadata as CSV",
+             response_class=Response, responses={200: {"content": {"text/csv": {}}}})
+    def export_csv(request: Request, operator: Reader, after: int = Query(default=0, ge=0), limit: int = Query(default=500, ge=1, le=5000)):
+        core = core_for(request)
+        with core.db.read_store() as c:
+            data = export_events_csv(core.events.page(c, after=after, limit=limit))
+        return Response(data, media_type="text/csv", headers={"Content-Disposition":"attachment; filename=agent-soc-events.csv"})
 
     @app.post("/v1/decisions")
     def evaluate(data: ActionRequest, request: Request, principal: Agent):
@@ -420,8 +443,9 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
 
     @app.get("/admin/demo/catalogue")
     def demo_catalogue(request: Request, operator: Reader):
-        with core_for(request).db.read_store() as c:
-            return {"items": [dict(row) for row in c.run(Statement.CATALOG_ITEMS)],
+        core = core_for(request)
+        with core.db.read_store() as c:
+            return {"items": [inspect_dlp(core, dict(row)).value or {} for row in c.run(Statement.CATALOG_ITEMS)],
                     "executions": [dict(row) for row in c.run(Statement.TOOL_RUN_COUNTS)]}
 
     @app.get("/admin/incidents")

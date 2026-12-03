@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+from .guardrails import inspect_for_core
 from .identity import require_capability
 from .schemas import DecisionValue, Identifier, Kind
 from .storage.statements import Statement
@@ -121,7 +122,8 @@ def build_shadow_report(
             "effective_version": details.effective_version,
             "candidate_version": details.candidate_version,
         }
-        key = tuple(dimensions[field] for field in fields)
+        key = tuple("redacted" if isinstance(dimensions[field], str) and inspect_for_core(core, dimensions[field])
+                    else dimensions[field] for field in fields)
         counts = groups.setdefault(key, Counter())
         counts["evaluations"] += 1
         counts[_EFFECTIVE_COUNTS[details.effective_result]] += 1
@@ -132,7 +134,8 @@ def build_shadow_report(
 
     has_more = len(records) > limit
     oldest_seq = page[-1]["seq"] if page else None
-    return ShadowReport(group_by=group_by, agent_id=agent_id, window=ShadowReportWindow(
+    visible_agent = "redacted" if agent_id is not None and inspect_for_core(core, agent_id) else agent_id
+    return ShadowReport(group_by=group_by, agent_id=visible_agent, window=ShadowReportWindow(
         oldest_seq=oldest_seq, newest_seq=page[0]["seq"] if page else None,
         has_more=has_more, next_before=oldest_seq if has_more else None, scanned=len(page), skipped=skipped,
     ), rows=[

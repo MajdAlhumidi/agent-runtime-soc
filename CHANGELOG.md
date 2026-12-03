@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Phase 2.1 data loss prevention
+
+- Added bounded local recognition and masking of credentials, payment cards, IBANs, email addresses, and phone numbers across protected inputs, outputs, and evidence views.
+- Added a versioned tenant DLP policy, owner controls, and approval binding for sanitized input in additive migration `0006`.
+- Preserved historical audit digests and extended redaction to journal and export views. See the [DLP operator guide](docs/dlp.md).
+
 ### Phase 1.4 local audit integrity
 
 - Added canonical version `1` and explicit chain metadata with additive SQLite migration `0005`. Historical rows keep their digests and remain verifiable.

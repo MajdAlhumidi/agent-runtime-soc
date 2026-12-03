@@ -127,11 +127,37 @@ try {
   await page.getByTestId('verify-audit').click();
   await page.getByTestId('journal-verification').waitFor();
   assert.match(await page.getByTestId('journal-verification').innerText(),/verified/i);
+  const emailRule=page.getByRole('combobox',{name:'Email addresses'});
+  const publishDlp=page.getByRole('button',{name:'Publish DLP policy'});
+  await page.getByText('Active version 1',{exact:true}).waitFor();
+  assert.equal(await emailRule.inputValue(),'mask');
+  assert.equal(await publishDlp.isDisabled(),true);
+  await emailRule.selectOption('require_approval');
+  await publishDlp.click();
+  await page.getByText('Active version 2',{exact:true}).waitFor();
+  assert.equal(await emailRule.inputValue(),'require_approval');
   await page.evaluate(()=>window.scrollTo(0,0));
   await captureScreenshot(page, {path:`${output}/security-posture-v2.png`,fullPage:true});
   await captureScreenshot(page, {path:`${output}/security-posture-preview.png`});
   await page.locator('.evidence-link').first().click();
   await page.getByRole('dialog',{name:'Evidence details'}).waitFor();
+  await page.getByRole('button',{name:'Close details'}).click();
+
+  const dlpCanary='phase-smoke@example.test';
+  const dlpInput=JSON.stringify({session_id:session,request_id:'browser-dlp-memory',key:'browser-dlp',value:`Synthetic note for ${dlpCanary}`});
+  const writeDlpFixture=()=>fetch(`${base}/v1/memory/write`,{method:'POST',
+    headers:{Authorization:`Bearer ${agent}`,'Content-Type':'application/json'},body:dlpInput});
+  const heldInput=await writeDlpFixture();
+  assert.equal(heldInput.status,200);
+  assert.equal((await heldInput.json()).decision.reason_code,'DLP_APPROVAL_REQUIRED');
+  await page.getByTestId('nav-approvals').click();
+  const dlpReview=page.getByTestId('pending-approval').filter({hasText:'browser-dlp-memory'});
+  await dlpReview.getByText('Request metadata',{exact:true}).waitFor();
+  assert.ok(!(await dlpReview.innerText()).includes(dlpCanary));
+  await dlpReview.getByRole('button',{name:'Approve sanitized action'}).click();
+  await page.getByTestId('decision-timeline').waitFor();
+  const releasedInput=await writeDlpFixture();
+  assert.equal((await releasedInput.json()).outcome.status,'SUCCEEDED');
   await page.getByRole('button',{name:'Close details'}).click();
 
   await page.getByTestId('nav-governance').click();
@@ -236,6 +262,10 @@ try {
   await reviewer.getByRole('button',{name:'Open security console'}).click();
   await reviewer.getByTestId('activity-chart').waitFor();
   assert.equal(await reviewer.getByTestId('bootstrap-credential').count(), 0);
+  await reviewer.getByTestId('nav-security-posture').click();
+  await reviewer.getByTestId('dlp-policy-version').waitFor();
+  assert.equal(await reviewer.getByRole('combobox',{name:'Email addresses'}).count(),0);
+  assert.equal(await reviewer.getByRole('button',{name:'Publish DLP policy'}).count(),0);
   await reviewer.getByTestId('nav-governance').click();
   await reviewer.getByRole('button',{name:'Approve exact policy'}).waitFor();
   assert.equal(await reviewer.getByTestId('create-policy-draft').count(),0);
@@ -349,7 +379,14 @@ try {
   assert.equal(downloaded.suggestedFilename(),'agent-soc-events.ndjson');
   const exported=await readFile(await downloaded.path(),'utf8');
   assert.ok(exported.trim().split('\n').map(line=>JSON.parse(line)).length>0);
-  assert.ok(!exported.includes(admin)&&!exported.includes(agent)&&!exported.includes(analystKey)&&!exported.includes(issuerKey));
+  assert.ok(![admin,agent,analystKey,issuerKey,dlpCanary].some(value=>exported.includes(value)));
+  const csvDownload=page.waitForEvent('download');
+  await page.getByRole('button',{name:'Export CSV',exact:true}).click();
+  const csv=await csvDownload;
+  assert.equal(csv.suggestedFilename(),'agent-soc-events.csv');
+  const csvContents=await readFile(await csv.path(),'utf8');
+  assert.match(csvContents,/^soc_product,.*dlp_counts/m);
+  assert.ok(![admin,agent,analystKey,issuerKey,dlpCanary].some(value=>csvContents.includes(value)));
   await page.evaluate(()=>window.scrollTo(0,0));
   await captureScreenshot(page, {path:`${output}/events-redesign.png`});
 
@@ -392,5 +429,5 @@ try {
   await viewerPage.getByTestId('shadow-report-view').getByRole('table').waitFor();
   await viewerPage.close();
   assert.equal(pageErrors.length,0);
-  console.log(`${useChromium ? 'Chromium' : 'Chrome'} smoke passed: issuer login isolation, responder unfreeze, decision parity, bootstrap guidance, approvals, governance, shadow reporting and exports, NDJSON, keyboard drawer, and ten mobile views.`);
+  console.log(`${useChromium ? 'Chromium' : 'Chrome'} smoke passed: issuer login isolation, responder unfreeze, decision parity, bootstrap guidance, approvals, governance, DLP policy access and publication, shadow reporting, journal NDJSON/CSV, keyboard drawer, and ten mobile views.`);
 } finally { await browser.close(); }

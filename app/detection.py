@@ -3,6 +3,7 @@ import json
 from dataclasses import dataclass
 from pydantic import ValidationError
 from .core import SecurityCore, SocError
+from .guardrails import inspect_dlp
 from .identity import require_capability
 from .schemas import SecurityEvent
 from .security import fingerprint, new_id, now
@@ -38,7 +39,7 @@ def evaluate_event(event: SecurityEvent) -> Signal | None:
     if event.event_type == "runtime.observation" and event.details.get("result") == "review_requested":
         return Signal("agent_reported_review", 15, 0.4, "The instrumented agent reported a concern. The signal has not been independently verified.")
     if event.event_type == "data.guard_blocked" and event.source == "content_guard":
-        return Signal("protected_content", 30, 0.8, "A protected data boundary blocked a recognized credential category. Pattern recognition is not proof of compromise or intent.")
+        return Signal("protected_content", 30, 0.8, "A protected data boundary blocked a recognized sensitive data category. Pattern recognition is not proof of compromise or intent.")
     if event.event_type == "admin.action_rejected" and event.reason_code == "OPERATOR_PERMISSION_REQUIRED":
         return Signal("operator_permission_review", 20, 1.0, "A trusted operator credential lacked the capability required for an administrative operation.")
     return None
@@ -100,17 +101,28 @@ class DetectionEngine:
         self.process_once()
         with self.core.db.read_store() as c:
             rows = c.run(Statement.RECENT_INCIDENTS).fetchall()
-            return [dict(row) for row in rows]
+            return [inspect_dlp(self.core, dict(row)).value or {} for row in rows]
 
-    def detail(self, incident_id):
-        self.process_once()
+    def detail(self, incident_id, *, refresh=True, redact=True):
+        if refresh:
+            self.process_once()
         with self.core.db.read_store() as c:
             row = c.run(Statement.INCIDENT_WITH_AGENT, (incident_id,)).fetchone()
             if not row:
                 raise SocError("INCIDENT_NOT_FOUND", 404)
             evidence = c.run(Statement.INCIDENT_EVIDENCE, (incident_id,)).fetchall()
-            return {**dict(row), "evidence": [{"seq": item["seq"], "event": json.loads(item["payload"]),
-                **{k:item[k] for k in ("signal","contribution","confidence","explanation")}} for item in evidence]}
+        incident = dict(row)
+        if redact:
+            incident = inspect_dlp(self.core, incident).value or {}
+        review = []
+        for item in evidence:
+            event = json.loads(item["payload"])
+            attributes = {key:item[key] for key in ("signal", "contribution", "confidence", "explanation")}
+            if redact:
+                event = self.core.events.event_copy(event)
+                attributes = inspect_dlp(self.core, attributes).value or {}
+            review.append({"seq": item["seq"], "event": event, **attributes})
+        return {**incident, "evidence": review}
 
     def set_status(self, incident_id, status, operator):
         with self.core.db.write_store() as c:

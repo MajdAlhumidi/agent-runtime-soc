@@ -19,6 +19,7 @@ export type Pending = {
   decision_id: string; request_id: string; agent_name: string; session_id: string; name: string;
   target: string; policy_version: number; active_approval_id: string | null; created_at: number;
   arguments: Record<string, unknown>; action_fingerprint: string;
+  kind?: string; reason_code?: string; dlp_version?: number;
 };
 export type Incident = {
   incident_id: string; agent_name: string | null; session_id: string | null; risk_score: number;

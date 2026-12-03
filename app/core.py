@@ -7,9 +7,11 @@ from .actions import (STORE_CATALOG_LOOKUP, TOOL_MODELS, action_cost, match_poli
 from .config import Settings
 from .credential_broker import CredentialBroker, CredentialReference
 from .db import Database
+from .dlp import action_for
+from .dlp_policy import DLPPolicy, policy_from_session
 from .errors import SocError
 from .events import EventCollector
-from .guardrails import inspect_for_core
+from .guardrails import inspect_dlp, inspect_for_core
 from .identity import authenticate_operator, require_capability, require_session_scope, credential_status
 from .response import apply_budget_containment
 from .governance import shadowed_digest
@@ -31,6 +33,8 @@ class Principal:
 class Authorization:
     decision: PolicyDecision
     dispatch: bool = False
+    action: ActionRequest | None = None
+    dlp_policy: DLPPolicy | None = None
 
 
 def session_status(row, captured):
@@ -43,7 +47,7 @@ class SecurityCore:
     def __init__(self, settings: Settings, *, broker: CredentialBroker | None = None):
         self.settings = settings
         self.db = Database(settings.db_path)
-        self.events = EventCollector()
+        self.events = EventCollector(known_secrets=(settings.admin_key, settings.upstream_key))
         self.broker = broker if broker is not None else CredentialBroker(legacy_key=settings.upstream_key)
         self._credential_references = settings.credential_references()
         self.db.initialize()
@@ -302,10 +306,25 @@ class SecurityCore:
         c.run(Statement.INSERT_DECISION,
             (decision_id, principal.agent_id, session["session_id"], session["task_id"], action.request_id, digest,
              session["policy_version"], action.kind, action.name, action.target if permitted else "unapproved",
-             canonical_json(review_details(action) if permitted else {}), decision, reason, state, now(), now()))
+             canonical_json(review_details(action) if permitted else {}), decision, reason, state, now(), now(),
+             session["dlp_version"]))
         return c.run(Statement.DECISION_BY_ID, (decision_id,)).fetchone()
 
-    def _deny(self, c, principal, session, action, digest, existing, reason, *, guard_categories=None, shadow_context=None):
+    def record_dlp(self, c, row, inspection, operation, *, direction, reason, decision_event_id=None):
+        event_type = {"mask": "data.guard_redacted", "require_approval": "data.guard_review", "block": "data.guard_blocked"}[operation]
+        release_status = "redacted" if operation == "mask" else "withheld"
+        if operation == "require_approval" and direction == "input":
+            release_status = "pending"
+        self.events.append(c, event_type=event_type,
+            source="content_guard", actor_type="service", agent_id=row["agent_id"],
+            session_id=row["session_id"], task_id=row["task_id"], request_id=row["request_id"],
+            decision_id=row["decision_id"], policy_version=row["policy_version"], reason_code=reason,
+            details={"direction": direction, "kind": row["kind"], "categories": inspection.categories,
+                     "counts": inspection.counts, "action": operation, "dlp_policy_version": row["dlp_version"],
+                     "release_status": release_status,
+                     **({"decision_event_id": decision_event_id} if decision_event_id else {})})
+
+    def _deny(self, c, principal, session, action, digest, existing, reason, *, inspection=None, shadow_context=None):
         if existing is None:
             row = self._create_decision(c, principal, session, action, digest, decision="DENY", reason=reason, state="denied")
         else:
@@ -315,11 +334,8 @@ class SecurityCore:
                       (reason, now(), existing["decision_id"]))
             row = c.run(Statement.DECISION_BY_ID, (existing["decision_id"],)).fetchone()
         event_id = self._decision_event(c, row, principal, shadow_context=shadow_context)
-        if guard_categories:
-            self.events.append(c, event_type="data.guard_blocked", source="content_guard", actor_type="service",
-                agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"], request_id=row["request_id"],
-                decision_id=row["decision_id"], policy_version=row["policy_version"], reason_code=reason,
-                details={"direction":"input", "kind":row["kind"], "categories":guard_categories, "decision_event_id":event_id})
+        if inspection is not None:
+            self.record_dlp(c, row, inspection, "block", direction="input", reason=reason, decision_event_id=event_id)
         if reason == "BUDGET_EXHAUSTED":
             apply_budget_containment(self, c, row, event_id)
         return Authorization(self._response(c, row))
@@ -339,15 +355,32 @@ class SecurityCore:
                 return self._unbound_denial(c, action, "SESSION_NOT_AVAILABLE", principal)
             try:
                 action = normalize_action(action)
-                digest = fingerprint({"agent": principal.agent_id, "session": session["session_id"], "task": session["task_id"],
-                                      "kind": action.kind, "name": action.name, "target": action.target, "arguments": action.arguments})
             except (ValueError, ValidationError, TypeError, RecursionError):
                 return self._unbound_denial(c, action, "INVALID_OR_UNSUPPORTED_ACTION", principal, session)
+            dlp_policy = policy_from_session(session)
+            inspection = inspect_dlp(self, action.arguments)
+            dlp_operation = action_for(inspection, dlp_policy.actions)
+            safe_arguments = inspection.value
+            if dlp_operation in {"mask", "require_approval"}:
+                try:
+                    action = normalize_action(action.model_copy(update={"arguments": safe_arguments}))
+                    safe_arguments = action.arguments
+                except (ValueError, ValidationError, TypeError, RecursionError):
+                    dlp_operation = "block"
+            # Bind the exact executable payload and the verdict inputs. A literal
+            # redaction marker in a retry must not skip an earlier DLP hold.
+            digest = fingerprint({"agent": principal.agent_id, "session": session["session_id"], "task": session["task_id"],
+                                  "kind": action.kind, "name": action.name, "target": action.target,
+                                  "arguments": safe_arguments, "dlp_version": dlp_policy.version, "dlp_counts": inspection.counts})
             existing = c.run(Statement.SESSION_REQUEST_DECISION,
                                  (principal.agent_id, action.session_id, action.request_id)).fetchone()
             if existing is None and session["conversation_digest"] is not None and c.run(Statement.CONVERSATION_REQUEST_EXISTS, (principal.agent_id, session["conversation_digest"], action.request_id)).fetchone():
                 return self._unbound_denial(c, action, "REQUEST_BOUND_TO_PREVIOUS_SESSION", principal, session)
-            if existing and existing["fingerprint"] != digest:
+            if existing and existing["dlp_version"] != dlp_policy.version:
+                if existing["state"] in {"pending", "reserved"}:
+                    return self._deny(c, principal, session, action, digest, existing, "DLP_POLICY_CHANGED")
+                return self._unbound_denial(c, action, "DLP_POLICY_CHANGED", principal, session)
+            if existing and not hmac.compare_digest(existing["fingerprint"], digest):
                 return self._unbound_denial(c, action, "REQUEST_CONFLICT", principal, session)
             if existing and existing["state"] in {"claimed", "succeeded", "failed", "unknown"}:
                 if session["status"] != "active" or session["expires_at"] <= now():
@@ -358,16 +391,15 @@ class SecurityCore:
                     self._manifest(session)
                 except (ValidationError, ValueError):
                     return self._unbound_denial(c, action, "INVALID_POLICY", principal, session)
-                return Authorization(self._response(c, existing, replayed=True))
+                return Authorization(self._response(c, existing, replayed=True), dlp_policy=dlp_policy)
             if existing and existing["state"] == "denied":
                 return Authorization(self._response(c, existing, replayed=True))
             if session["status"] != "active" or session["expires_at"] <= now():
                 return self._deny(c, principal, session, action, digest, existing, "SESSION_NOT_ACTIVE")
             if existing and existing["policy_version"] != session["policy_version"]:
                 return self._deny(c, principal, session, action, digest, existing, "POLICY_CHANGED")
-            categories = inspect_for_core(self, action.arguments)
-            if categories:
-                return self._deny(c, principal, session, action, digest, existing, "SENSITIVE_CONTENT_BLOCKED", guard_categories=categories)
+            if dlp_operation == "block":
+                return self._deny(c, principal, session, action, digest, existing, "SENSITIVE_CONTENT_BLOCKED", inspection=inspection)
             try:
                 rule = self._rule(session, action)
             except (ValidationError, ValueError):
@@ -388,18 +420,24 @@ class SecurityCore:
                 return self._deny(c, principal, session, action, digest, existing, "APPROVAL_MODE_UNSUPPORTED",
                                   shadow_context=shadow_context)
             cost = action_cost(action, rule.cost_units)
+            first_decision = existing is None
+            approval_required = rule.require_approval or dlp_operation == "require_approval"
+            pending_reason = "DLP_APPROVAL_REQUIRED" if dlp_operation == "require_approval" else "APPROVAL_REQUIRED"
             if existing is None:
                 existing = self._create_decision(c, principal, session, action, digest, decision="REQUIRE_APPROVAL",
-                                                 reason="APPROVAL_REQUIRED", state="pending", permitted=True)
+                                                 reason=pending_reason, state="pending", permitted=True)
             approval = None
-            if rule.require_approval:
+            if approval_required:
                 approval = c.run(Statement.AVAILABLE_BOUND_APPROVAL,
                     (existing["decision_id"], digest, session["policy_version"], now())).fetchone()
                 if not claim or approval is None:
                     # Repeated pending checks return the durable decision without duplicating events.
                     seen = c.run(Statement.DECISION_EVENT_EXISTS, (existing["decision_id"],)).fetchone()
                     if not seen:
-                        self._decision_event(c, existing, principal, shadow_context=shadow_context)
+                        event_id = self._decision_event(c, existing, principal, shadow_context=shadow_context)
+                        if dlp_operation != "clear":
+                            self.record_dlp(c, existing, inspection, dlp_operation, direction="input",
+                                            reason=pending_reason, decision_event_id=event_id)
                     return Authorization(self._response(c, existing, replayed=bool(seen)))
             if existing["state"] == "reserved" and not claim:
                 return Authorization(self._response(c, existing, replayed=True))
@@ -424,8 +462,10 @@ class SecurityCore:
             c.run(Statement.ALLOW_DECISION,
                       (state, cost, approval_id, now() if claim else None, now(), existing["decision_id"]))
             row = c.run(Statement.DECISION_BY_ID, (existing["decision_id"],)).fetchone()
-            self._decision_event(c, row, principal, shadow_context=shadow_context)
-            return Authorization(self._response(c, row), dispatch=claim)
+            event_id = self._decision_event(c, row, principal, shadow_context=shadow_context)
+            if first_decision and dlp_operation == "mask":
+                self.record_dlp(c, row, inspection, "mask", direction="input", reason="DLP_MASKED", decision_event_id=event_id)
+            return Authorization(self._response(c, row), dispatch=claim, action=action, dlp_policy=dlp_policy)
 
     def approve(self, decision_id: str, expected_fingerprint: str, operator):
         with self.db.write_store() as c:
@@ -435,7 +475,9 @@ class SecurityCore:
                 raise SocError("APPROVAL_NOT_PENDING", 409)
             session = self._session(c, row["agent_id"], row["session_id"])
             if (not session or session["status"] != "active" or session["expires_at"] <= now()
-                    or row["policy_version"] != session["policy_version"] or row["fingerprint"] != expected_fingerprint):
+                    or row["policy_version"] != session["policy_version"]
+                    or row["dlp_version"] != policy_from_session(session).version
+                    or not hmac.compare_digest(row["fingerprint"], expected_fingerprint)):
                 raise SocError("APPROVAL_CONTEXT_CHANGED", 409)
             try:
                 self._manifest(session)
@@ -457,7 +499,7 @@ class SecurityCore:
         with self.db.write_store() as c:
             require_capability(c, operator, "respond")
             row = c.run(Statement.DECISION_BY_ID, (decision_id,)).fetchone()
-            if not row or row["state"] != "pending" or row["fingerprint"] != expected_fingerprint:
+            if not row or row["state"] != "pending" or not hmac.compare_digest(row["fingerprint"], expected_fingerprint):
                 raise SocError("APPROVAL_NOT_PENDING", 409)
             c.run(Statement.REJECT_DECISION,
                       (now(), decision_id))
@@ -476,6 +518,7 @@ class SecurityCore:
         if active:
             try:
                 self._manifest(session)
+                active = row["dlp_version"] == policy_from_session(session).version
             except (ValidationError, ValueError):
                 active = False
         if active and row["approval_id"]:
@@ -489,7 +532,8 @@ class SecurityCore:
             raise SocError("OUTCOME_CONTEXT_INVALID", 409)
         payload = outcome.model_dump(mode="json")
         c.run(Statement.INSERT_OUTCOME, (row["decision_id"], row["request_id"], outcome.status,
-                  canonical_json(payload), canonical_json(safe_result) if safe_result is not None else None, now()))
+                      canonical_json(payload),
+                      canonical_json(inspect_dlp(self, safe_result).value) if safe_result is not None else None, now()))
         state = {"SUCCEEDED": "succeeded", "FAILED": "failed", "UNKNOWN": "unknown"}[outcome.status]
         c.run(Statement.FINISH_DECISION, (state, now(), row["decision_id"]))
         details = {key: value for key, value in payload.items() if key not in {"schema_version", "decision_id", "request_id"}}
@@ -508,7 +552,8 @@ class SecurityCore:
             row = c.run(Statement.ACTIVE_AGENT_OUTCOME,
                     (principal.agent_id, decision_id, now())).fetchone()
             if row:
-                return json.loads(row["payload"]), json.loads(row["safe_result"]) if row["safe_result"] else None
+                result = inspect_dlp(self, json.loads(row["safe_result"])).value if row["safe_result"] else None
+                return json.loads(row["payload"]), result
         return None, None
 
     def tools(self, principal, session_id):

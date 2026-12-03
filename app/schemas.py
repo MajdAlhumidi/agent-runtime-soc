@@ -37,6 +37,36 @@ class PolicyManifest(Contract):
         return self
 
 
+DLPAction = Literal["mask", "block", "require_approval"]
+DLP_VERSION_MAX = 2_147_483_647
+DLPVersion = Annotated[int, Field(strict=True, ge=1, le=DLP_VERSION_MAX)]
+
+
+class DLPPolicyActions(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    api_key: DLPAction
+    bearer_credential: DLPAction
+    service_token: DLPAction
+    private_key: DLPAction
+    payment_card: DLPAction
+    iban: DLPAction
+    email: DLPAction
+    phone: DLPAction
+
+
+class DLPPolicyUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version: DLPVersion
+    actions: DLPPolicyActions
+
+
+class DLPPolicyView(BaseModel):
+    version: DLPVersion
+    actions: DLPPolicyActions
+
+
 class AgentCreate(Contract):
     name: Annotated[str, Field(min_length=1, max_length=80)]
     framework: Identifier

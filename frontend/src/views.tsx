@@ -16,29 +16,29 @@ export function EventsView({events, agents, adminKey, onOpen, onTrace, onError}:
   const [query,setQuery] = useState('');
   const [kind,setKind] = useState('all');
   const [agentId,setAgentId] = useState('all');
-  const [exporting,setExporting] = useState(false);
+  const [exporting,setExporting] = useState<'ndjson'|'csv'|null>(null);
   const types = [...new Set(events.map(e => e.event_type))].sort();
   const agentNames = new Map(agents.map(a => [a.agent_id, a.name]));
   const filtered = events.filter(e => (kind === 'all' || e.event_type === kind) && (agentId === 'all' || (agentId === 'unattributed' ? e.agent_id === null : e.agent_id === agentId)) && match([e,agentNames.get(e.agent_id || '')],query));
   const page = usePage(filtered, PAGE_SIZE);
-  async function exportJournal() {
+  async function exportJournal(format:'ndjson'|'csv') {
     if (!events.length) return;
-    setExporting(true);
+    setExporting(format);
     try {
-      // The server's export is an allowlisted NDJSON journal, ordered by sequence.
       // Start at the current loaded journal window, not at a UI filter or an invented cursor.
       const after = Math.max(0, Math.min(...events.map(e => e.seq)) - 1);
-      const response = await fetch(`/admin/export.ndjson?after=${after}&limit=${events.length}`, {headers:{Authorization:`Bearer ${adminKey}`}, cache:'no-store'});
+      const response = await fetch(`/admin/export.${format}?after=${after}&limit=${events.length}`, {headers:{Authorization:`Bearer ${adminKey}`}, cache:'no-store'});
       if (!response.ok) throw new RequestError(response.status, 'JOURNAL_EXPORT_FAILED');
       const url = URL.createObjectURL(await response.blob());
       const link = document.createElement('a');
       link.href = url;
-      link.download = 'agent-soc-events.ndjson';
+      link.download = `agent-soc-events.${format}`;
       document.body.appendChild(link); link.click(); link.remove();
       window.setTimeout(() => URL.revokeObjectURL(url),1000);
-    } catch(error) { onError(error); } finally { setExporting(false); }
+    } catch(error) { onError(error); } finally { setExporting(null); }
   }
-  return <Panel title="Security event journal" subtitle="The latest 250 records from the durable audit journal. Filters apply to the loaded window." icon="events" action={<button className="secondary" title="Download the recent sanitized journal window, before filters" disabled={!events.length||exporting} onClick={() => void exportJournal()}><Icon name="download" size={16}/>{exporting?'Exporting…':'Export NDJSON'}</button>}>
+  return <Panel title="Security event journal" subtitle="The latest 250 records from the durable audit journal. Filters apply to the loaded window." icon="events"
+    action={(['ndjson','csv'] as const).map(format=><button key={format} className="secondary" title="Download the recent sanitized journal window, before filters" disabled={!events.length||!!exporting} onClick={()=>void exportJournal(format)}><Icon name="download" size={16}/>{exporting===format?'Exporting…':`Export ${format.toUpperCase()}`}</button>)}>
     <Filters count={filtered.length} total={events.length}>
       <SearchField name="Filter events" placeholder="Search event, agent, ID or reason…" value={query} onChange={value=>{setQuery(value);page.resetPage();}}/>
       <select aria-label="Event type" value={kind} onChange={e=>{setKind(e.target.value);page.resetPage();}}><option value="all">All event types</option>{types.map(type=><option key={type} value={type}>{label(type)}</option>)}</select>
@@ -155,13 +155,14 @@ export function ApprovalsView({pending,busy,canRespond,onApprove,onReject,onTrac
     <div className="metrics three-metrics"><Metric label="PENDING ACTIONS" value={pending.length} sub="Loaded review queue" tone="blue" icon="approval"/><Metric label="AWAITING REVIEW" value={waiting} sub="No active operator approval" tone="amber" icon="clock"/><Metric label="APPROVED · AWAITING RETRY" value={pending.length-waiting} sub="An agent must retry the exact request" tone="teal" icon="check"/></div>
     <Panel title="Pending action reviews" subtitle="An approval authorizes only the displayed action, arguments, session and policy version." icon="approval">
       <Filters count={filtered.length} total={pending.length}><div className="segmented" role="group" aria-label="Approval queue filter">{[{id:'all',text:'All'},{id:'waiting',text:'Awaiting review'},{id:'granted',text:'Approved'}].map(option=><button key={option.id} aria-pressed={status===option.id} type="button" onClick={()=>setStatus(option.id)}>{option.text}</button>)}</div><SearchField name="Filter approvals" placeholder="Search agent, operation or request…" value={query} onChange={setQuery}/></Filters>
-      <div className="queue-callout"><Callout tone={canRespond?'info':'warning'}>{canRespond?'Verify the exact target and parameters before allowing the action. The approval does not execute it.':'Your operator role can inspect these requests but cannot approve or reject them.'}</Callout></div>
+      <div className="queue-callout"><Callout tone={canRespond?'info':'warning'}>{canRespond?'Review the target and available request details. Approval authorizes one matching retry.':'Your operator role can inspect these requests but cannot approve or reject them.'}</Callout></div>
       {!filtered.length?<Empty icon="approval">No pending actions in this view.</Empty>:<div className="approval-grid">{filtered.map(p=><article className="approval-card" data-testid="pending-approval" key={p.decision_id}>
         <div className="split"><Badge value={p.active_approval_id?'approved':'REQUIRE_APPROVAL'}/><span className="small muted-text">Policy v{p.policy_version}</span></div>
         <div className="approval-heading"><span className="agent-avatar amber"><Icon name="approval" size={20}/></span><div><h3>{label(p.name)}</h3><p>{p.agent_name} · {p.target}</p></div></div>
         <dl className="kv-grid"><KeyValue name="Session"><code>{p.session_id}</code></KeyValue><KeyValue name="Request"><code>{p.request_id}</code></KeyValue><KeyValue name="Received">{timestamp(p.created_at)}</KeyValue><KeyValue name="Target">{p.target}</KeyValue></dl>
-        <div className="code-heading"><Icon name="terminal" size={15}/> Exact parameters</div><pre className="approval-parameters">{JSON.stringify(p.arguments,null,2)}</pre>
-        <div className="card-actions"><button className="primary" data-testid="approve-action" disabled={busy||!canRespond||!!p.active_approval_id} onClick={()=>onApprove(p)}><Icon name="check" size={16}/>{p.active_approval_id?'Awaiting retry':'Approve exact action'}</button><button className="danger-outline" disabled={busy||!canRespond} onClick={()=>onReject(p)}>Reject</button><button className="quiet" onClick={()=>onTrace(p.decision_id)}>Trace <Icon name="arrow" size={15}/></button></div>
+        <div className="code-heading"><Icon name="terminal" size={15}/> {p.kind==='memory'||p.kind==='llm'?'Request metadata':'Exact parameters'}</div><pre className="approval-parameters">{JSON.stringify(p.arguments,null,2)}</pre>
+        {p.reason_code==='DLP_APPROVAL_REQUIRED'&&<p className="small muted-text">DLP policy v{p.dlp_version} binds this approval to the sanitized request. Open the trace to see matched classes.</p>}
+        <div className="card-actions"><button className="primary" data-testid="approve-action" disabled={busy||!canRespond||!!p.active_approval_id} onClick={()=>onApprove(p)}><Icon name="check" size={16}/>{p.active_approval_id?'Awaiting retry':p.reason_code==='DLP_APPROVAL_REQUIRED'?'Approve sanitized action':'Approve exact action'}</button><button className="danger-outline" disabled={busy||!canRespond} onClick={()=>onReject(p)}>Reject</button><button className="quiet" onClick={()=>onTrace(p.decision_id)}>Trace <Icon name="arrow" size={15}/></button></div>
       </article>)}</div>}
     </Panel>
   </>;

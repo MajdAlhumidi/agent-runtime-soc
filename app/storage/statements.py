@@ -53,9 +53,13 @@ class Statement(Enum):
     AGENT_CREDENTIAL_ACTIVE = """SELECT 1 FROM credentials k JOIN agents a USING(tenant_id,agent_id)
         WHERE k.tenant_id=?1 AND k.key_id=?2 AND k.agent_id=?3
         AND k.revoked_at IS NULL AND k.expires_at>?4 AND a.status='active'"""
-    SESSION_POLICY_CONTEXT = """SELECT s.*,a.policy_version,a.integrations,p.manifest,p.digest
+    SESSION_POLICY_CONTEXT = """SELECT s.*,a.policy_version,a.integrations,p.manifest,p.digest,
+        d.version AS dlp_version,d.actions AS dlp_actions,d.digest AS dlp_digest
         FROM sessions s JOIN agents a USING(tenant_id,agent_id)
         JOIN policies p ON p.tenant_id=a.tenant_id AND p.agent_id=a.agent_id AND p.version=a.policy_version
+        LEFT JOIN dlp_policies d ON d.tenant_id=s.tenant_id AND d.version=(
+            SELECT MAX(v.version) FROM dlp_policies v WHERE v.tenant_id=?1
+        )
         WHERE s.tenant_id=?1 AND s.session_id=?2 AND s.agent_id=?3"""
     INSERT_AGENT_CREDENTIAL = "INSERT INTO credentials(tenant_id,key_id,agent_id,secret_digest,created_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6)"
     INSERT_AGENT = """INSERT INTO agents(tenant_id,agent_id,name,framework,integrations,status,policy_version,created_at)
@@ -78,8 +82,8 @@ class Statement(Enum):
     SESSION_BY_ID = "SELECT * FROM sessions WHERE tenant_id=?1 AND session_id=?2"
     SET_SESSION_STATUS = "UPDATE sessions SET status=?2 WHERE tenant_id=?1 AND session_id=?3"
     SESSION_BUDGET = "SELECT budget_limit,budget_used FROM sessions WHERE tenant_id=?1 AND session_id=?2"
-    INSERT_DECISION = """INSERT INTO decisions(tenant_id,decision_id,agent_id,session_id,task_id,request_id,fingerprint,policy_version, kind,name,target,review_json,decision,reason_code,state,created_at,updated_at)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)"""
+    INSERT_DECISION = """INSERT INTO decisions(tenant_id,decision_id,agent_id,session_id,task_id,request_id,fingerprint,policy_version, kind,name,target,review_json,decision,reason_code,state,created_at,updated_at,dlp_version)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)"""
     REFUND_SESSION_BUDGET = "UPDATE sessions SET budget_used=budget_used-?2 WHERE tenant_id=?1 AND session_id=?3"
     DENY_UNCLAIMED_DECISION = """UPDATE decisions SET decision='DENY',reason_code=?2,state='denied',cost_units=0,updated_at=?3
         WHERE tenant_id=?1
@@ -139,7 +143,11 @@ class Statement(Enum):
     FINISH_DECISION = "UPDATE decisions SET state=?2,updated_at=?3 WHERE tenant_id=?1 AND decision_id=?4 AND state='claimed'"
     ACTIVE_AGENT_OUTCOME = """SELECT o.* FROM outcomes o JOIN decisions d USING(tenant_id,decision_id)
         JOIN sessions s USING(tenant_id,session_id)
-        WHERE o.tenant_id=?1 AND d.agent_id=?2 AND d.decision_id=?3 AND s.status='active' AND s.expires_at>?4"""
+        JOIN agents a ON a.tenant_id=d.tenant_id AND a.agent_id=d.agent_id
+        WHERE o.tenant_id=?1 AND d.agent_id=?2 AND d.decision_id=?3
+        AND s.agent_id=d.agent_id AND s.status='active' AND s.expires_at>?4
+        AND a.status='active' AND a.policy_version=d.policy_version
+        AND d.dlp_version=(SELECT MAX(v.version) FROM dlp_policies v WHERE v.tenant_id=?1)"""
     OPERATOR_CREDENTIAL = "SELECT * FROM operator_credentials WHERE tenant_id=?1 AND operator_id=?2"
     OPERATOR_ACTIVE = """SELECT 1
         FROM operator_credentials
@@ -192,6 +200,9 @@ class Statement(Enum):
         WHERE a.tenant_id=?1 AND a.agent_id=?2 AND a.status='active'"""
     POLICY_BY_VERSION = "SELECT * FROM policies WHERE tenant_id=?1 AND agent_id=?2 AND version=?3"
     POLICY_HISTORY = "SELECT * FROM policies WHERE tenant_id=?1 AND agent_id=?2 ORDER BY version DESC LIMIT 100"
+    CURRENT_DLP_POLICY = """SELECT version AS dlp_version,actions AS dlp_actions,digest AS dlp_digest
+        FROM dlp_policies WHERE tenant_id=?1 ORDER BY version DESC LIMIT 1"""
+    INSERT_DLP_POLICY = "INSERT INTO dlp_policies(tenant_id,version,actions,digest) VALUES(?1,?2,?3,?4)"
     POLICY_CHANGE_HISTORY = "SELECT * FROM policy_changes WHERE tenant_id=?1 AND agent_id=?2 ORDER BY created_at DESC LIMIT 100"
     INSERT_POLICY_CHANGE = """INSERT INTO policy_changes(tenant_id,change_id,agent_id,base_version,base_digest,candidate_manifest, candidate_digest,source_version,state,created_by,created_at)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'draft',?9,?10)"""
@@ -328,7 +339,9 @@ class Statement(Enum):
                 AND p.consumed_at IS NULL AND p.expires_at>strftime('%s','now')
                 ORDER BY p.created_at DESC LIMIT 1) AS active_approval_id
         FROM decisions d JOIN agents a USING(tenant_id,agent_id)
-        WHERE d.tenant_id=?1 AND d.state='pending' ORDER BY d.created_at DESC LIMIT 200"""
+        WHERE d.tenant_id=?1 AND d.state='pending'
+        AND d.dlp_version=(SELECT MAX(v.version) FROM dlp_policies v WHERE v.tenant_id=?1)
+        ORDER BY d.created_at DESC LIMIT 200"""
     TOOL_RUN_COUNTS = "SELECT name,COUNT(*) AS count FROM mock_tool_runs WHERE tenant_id=?1 GROUP BY name"
     POSTURE_EVENT_COUNTS = """SELECT j.event_type,s.total,j.event_id FROM
             (SELECT tenant_id,event_type,COUNT(*) AS total,MAX(seq) AS last_seq
