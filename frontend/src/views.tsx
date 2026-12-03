@@ -161,6 +161,7 @@ export function ApprovalsView({pending,busy,canRespond,onApprove,onReject,onTrac
         <div className="split"><Badge value={p.active_approval_id?'approved':'REQUIRE_APPROVAL'}/><span className="small muted-text">Policy v{p.policy_version}</span></div>
         <div className="approval-heading"><span className="agent-avatar amber"><Icon name="approval" size={20}/></span><div><h3>{label(p.name)}</h3><p>{p.agent_name} · {p.target}</p></div></div>
         <dl className="kv-grid"><KeyValue name="Session"><code>{p.session_id}</code></KeyValue><KeyValue name="Request"><code>{p.request_id}</code></KeyValue><KeyValue name="Received">{timestamp(p.created_at)}</KeyValue><KeyValue name="Target">{p.target}</KeyValue></dl>
+        {p.delegated&&<p className="small muted-text" data-testid="approval-delegation">On behalf of a verified end user</p>}
         {Boolean(p.taint?.length)&&<p className="small warning-text" data-testid="approval-taint">Taint at review {p.taint?.map(label).join(', ')}</p>}
         <div className="code-heading"><Icon name="terminal" size={15}/> {p.kind==='memory'||p.kind==='llm'?'Request metadata':'Exact parameters'}</div><pre className="approval-parameters">{JSON.stringify(p.arguments,null,2)}</pre>
         {p.reason_code==='DLP_APPROVAL_REQUIRED'&&<p className="small muted-text">DLP policy v{p.dlp_version} binds this approval to the sanitized request. Open the trace to see matched classes.</p>}

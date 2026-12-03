@@ -102,6 +102,8 @@ An additive V1-to-V2 migration records the highest existing sequence as the base
 
 Phase 1.0 adds a repository and forward-only migrations for the single server-owned tenant. The existing audit format and operator and agent API shapes are preserved. Follow the [storage upgrade and recovery guide](storage-migrations.md) when upgrading an existing volume.
 
+Phase 2.7a adds a verified end-user grant and resource-specific authority to supported tool claims. Migration `0012` stores protected lease and decision bindings so renewal, revocation, and approvals use the same subject boundary. [Delegated identity](on-behalf-of-identity.md)
+
 ## Operational data contracts
 
 The existing version-1 API/event contracts remain compatible: `SecurityEvent.actor_id`, `ToolOutcome.release_status`, and `RuntimeObservation.content_origin` are additive fields. `ToolOutcome.status` records the observed operation result; `release_status` records permission to return data and does not prove delivery. A model can finish successfully while the gateway withholds output. Pre-dispatch denials have no execution outcome. Previously recorded V1 outcomes and events remain readable. The optional NDJSON exporter allowlists actor IDs and non-sensitive status metadata in addition to its earlier fields.

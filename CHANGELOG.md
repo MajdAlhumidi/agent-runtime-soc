@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Phase 2.7a on-behalf-of identity
+
+- Bind end-user grants to trusted issuers and conversation leases. Apply the intersection of agent, user, and resource scopes before claims, with subject binding on single-use approvals and attenuated handoffs.
+- Carry verified delegation into the catalogue broker and Shadow Mode. Recheck expiration and revocation before dispatch and release.
+- Encrypt delegation records and decision bindings in migration `0012`. Document verified WAL recovery and operator controls. [On-behalf-of identity](docs/on-behalf-of-identity.md)
+
 ### Phase 2.6 encryption at rest
 
 - Encrypt every registered SQLite sensitive column with versioned AES-256-GCM envelopes and wrapped tenant keys. Add a pluggable KMS interface, local key custody and a bounded data-key cache.

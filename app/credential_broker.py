@@ -13,6 +13,7 @@ from time import monotonic
 from typing import Protocol
 
 from .ops_log import private_transport
+from .delegation import DelegatedAuthority
 from .security import fingerprint, now
 
 
@@ -138,6 +139,7 @@ class CredentialLease:
     scope: str
     audience: str = field(repr=False)
     expires_at: float
+    delegation: DelegatedAuthority | None = field(default=None, repr=False)
     _deadline: float = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -146,6 +148,8 @@ class CredentialLease:
             raise BrokerUnavailable()
         current = _timestamp(now())
         expires_at = min(_timestamp(self.expires_at), current + _MAX_LEASE_SECONDS)
+        if self.delegation is not None:
+            expires_at = min(expires_at, self.delegation.expires_at)
         if expires_at <= current:
             raise BrokerUnavailable()
         object.__setattr__(self, "expires_at", expires_at)
@@ -155,14 +159,20 @@ class CredentialLease:
         if _timestamp(now()) >= self.expires_at or _timestamp(monotonic()) >= self._deadline:
             raise BrokerUnavailable()
 
-    def require(self, *, scope: str, audience: str) -> None:
+    def require(self, *, scope: str, audience: str, target: str | None = None) -> None:
         self._assert_current()
         if (self.scope, self.audience) != (scope, audience):
+            raise BrokerUnavailable()
+        if self.delegation is not None and not self.delegation.permits("store_catalog_lookup", scope, target):
             raise BrokerUnavailable()
 
     def authorization_headers(self) -> dict[str, str]:
         self._assert_current()
-        return {"Authorization": f"Bearer {self.secret}"}
+        headers = {"Authorization": f"Bearer {self.secret}"}
+        if self.delegation is not None:
+            headers.update({"X-SOC-Delegated-Subject": self.delegation.subject,
+                            "X-SOC-Delegated-Scope": self.scope})
+        return headers
 
 
 class CredentialBroker:
@@ -170,7 +180,12 @@ class CredentialBroker:
         self._providers = {"env": _EnvironmentProvider(), "file": _FileProvider(), **(providers or {})}
         self._legacy_key = legacy_key
 
-    def resolve(self, reference: CredentialReference | None, *, scope: str, audience: str) -> CredentialLease:
+    def resolve(self, reference: CredentialReference | None, *, scope: str, audience: str,
+                delegation: DelegatedAuthority | None = None) -> CredentialLease:
+        if delegation is not None and (not isinstance(delegation, DelegatedAuthority)
+                or not delegation.permits("store_catalog_lookup", scope, delegation.target)
+                or delegation.expires_at <= now()):
+            raise BrokerUnavailable()
         if (not isinstance(reference, CredentialReference) or reference.scope != scope
                 or not isinstance(scope, str) or scope not in _ALLOWED_SCOPES
                 or not isinstance(audience, str) or not audience.isprintable()):
@@ -188,7 +203,7 @@ class CredentialBroker:
                 issued = provider.issue(reference.locator, scope=scope, audience=audience)
             if not isinstance(issued, LeasedSecret) or (issued.scope, issued.audience) != (scope, audience):
                 raise BrokerUnavailable()
-            return CredentialLease(issued.token, scope, audience, issued.expires_at)
+            return CredentialLease(issued.token, scope, audience, issued.expires_at, delegation=delegation)
         except Exception:
             # Provider diagnostics can contain credentials. Leave the exception context here.
             pass

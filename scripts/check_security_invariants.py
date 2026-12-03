@@ -113,7 +113,11 @@ def check_shadow_evidence(module):
         raise ValueError("Shadow evaluation may only read the bound candidate and append evidence")
     append = next(call for call in operations if ast.unparse(call.func) == "core.events.append")
     event = {argument.arg: argument.value for argument in append.keywords}
-    fields = {ast.literal_eval(key) for key in event["details"].keys}
+    fields = {ast.literal_eval(key) for key in event["details"].keys if key is not None}
+    extra = [value for key, value in zip(event["details"].keys, event["details"].values) if key is None]
+    if (len(extra) != 1 or not isinstance(extra[0], ast.IfExp)
+            or ast.literal_eval(extra[0].body) != {"delegated": True} or ast.literal_eval(extra[0].orelse) != {}):
+        raise ValueError("Shadow delegation evidence may expose only a boolean marker")
     if (ast.literal_eval(event["event_type"]) != "policy.shadow_evaluated"
             or ast.literal_eval(event["source"]) != "policy_shadow"
             or ast.literal_eval(event["actor_type"]) != "service"
@@ -433,7 +437,7 @@ def check_parameter_policy_boundaries(modules):
                 raise ValueError("Policy preview may not mutate policy state, quotas or audit")
     registry = modules["app/storage/sensitive_columns.py"]
     columns = next(node.value for node in registry.body if isinstance(node, ast.Assign)
-                   and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "SENSITIVE_COLUMNS")
+                   and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "SENSITIVE_COLUMNS_V0011")
     registered = {key.value: set(ast.literal_eval(value.args[0])) for key, value in zip(columns.keys, columns.values)}
     for table, names in {"decisions": {"rate_scope"}, "policy_changes": {"author_subject", "reviewer_subject"},
                          "tool_rate_counters": {"scope_key"}}.items():
@@ -514,11 +518,38 @@ def check_encryption_at_rest(root, modules):
     check_call(modules, "app/crypto.py", "seal", "os.urandom", None)
     check_call(modules, "app/crypto.py", "open", "self._cipher.decrypt", None)
     probe = subprocess.run([sys.executable, "-m", "pytest", "-q",
-                            "tests/test_encryption_at_rest.py::test_all_registered_fields_are_ciphertext"],
+                            "tests/test_encryption_at_rest.py::test_all_registered_fields_are_ciphertext",
+                            "tests/test_delegated_identity.py::test_migration_0012_encrypts_new_fields_and_restores_wal"],
                            cwd=root, timeout=90, check=False)
     if probe.returncode != 0:
         raise ValueError("Raw SQLite encryption coverage failed for the sensitive column registry")
     print("Every registered sensitive column stores a versioned envelope on live writes and legacy backfill")
+
+
+def check_delegated_identity(modules):
+    migrations = migration_registrations(modules)
+    if len(migrations) < 12 or (ast.literal_eval(migrations[11].elts[0]),
+                                ast.unparse(migrations[11].elts[2])) != ("0012", "v0012.apply"):
+        raise ValueError("On-behalf-of identity requires migration 0012")
+    core_path = "app/core.py"
+    claim = modules[core_path]
+    authorizer = next(node for node in ast.walk(claim) if isinstance(node, ast.FunctionDef) and node.name == "authorize")
+    tx = next((node for node in authorizer.body if isinstance(node, ast.With)
+               and ast.unparse(node.items[0].context_expr) == "self.db.write_store()"), None)
+    check = find_call(claim, "authorize", "execution_authority", None)
+    if tx is None or check is None or check not in set(ast.walk(tx)) or check.lineno >= statement_line(authorizer, "CHARGE_ACTIVE_SESSION"):
+        raise ValueError("Delegated authority must restrict the atomic claim before any budget charge")
+    check_call(modules, core_path, "create_session", "prepare_delegation", None)
+    check_call(modules, core_path, "revoke_session_delegation", "require_capability", None)
+    for method in ("approve", "_claimed_row", "read_outcome"):
+        check_call(modules, core_path, method, "self._decision_delegation", None)
+    gate = "app/gateways/tools.py"
+    check_call(modules, gate, "_call_catalogue", "self.core.claim_active", None)
+    check_call(modules, "app/credential_broker.py", "resolve", "delegation.permits", None)
+    check_call(modules, "app/gateways/catalogue.py", "lookup", "credential.require", None)
+    check_call(modules, "app/shadow.py", "_candidate_result", "execution_authority", None)
+    check_call(modules, "app/delegation.py", "intersect_scopes", "frozenset(agent_scopes).intersection", None)
+    print("Delegation uses issuer grants and exact intersected resource authority at claim, approval and dispatch")
 
 
 def main() -> int:
@@ -547,6 +578,7 @@ def main() -> int:
         check_sequence_boundaries(modules)
         check_parameter_policy_boundaries(modules)
         check_mcp_boundaries(modules)
+        check_delegated_identity(modules)
         check_encryption_at_rest(root, modules)
     except (ValueError, subprocess.TimeoutExpired) as exc:
         print(exc)

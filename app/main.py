@@ -411,7 +411,7 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
     def response_policy(agent_id: str, data: ResponsePolicyRequest, request: Request, operator: Owner):
         return set_response_policy(core_for(request), operator, agent_id, data)
 
-    @app.post("/admin/sessions", status_code=201)
+    @app.post("/admin/sessions", status_code=201, summary="Issue an agent lease with optional verified end-user delegation")
     def make_session(data: SessionCreate, request: Request, response: Response, operator: SessionIssuer):
         session = core_for(request).create_session(data, operator)
         if session.get("reused"):
@@ -441,6 +441,10 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
     def session_state(session_id: str, data: SessionStateRequest, request: Request, operator: Responder):
         return core_for(request).change_session(session_id, data.state, operator)
 
+    @app.post("/admin/sessions/{session_id}/delegation/revoke", summary="Revoke a conversation's delegation")
+    def revoke_delegation(session_id: Identifier, request: Request, operator: Responder):
+        return core_for(request).revoke_session_delegation(session_id, operator)
+
     @app.get("/admin/approvals/pending")
     def pending_approvals(request: Request, operator: Reader):
         core = core_for(request)
@@ -448,6 +452,7 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
             rows = c.run(Statement.PENDING_APPROVAL_QUEUE).fetchall()
             return [inspect_dlp(core, {**{k: row[k] for k in ("decision_id","request_id","agent_id","agent_name","session_id","kind","name","target","reason_code","policy_version","dlp_version","created_at","active_approval_id")},
                 "action_fingerprint": row["fingerprint"], "arguments": json.loads(row["review_json"]),
+                **({"delegated": True} if "delegation_binding" in row.keys() and row["delegation_binding"] is not None else {}),
                 "taint": labels(row["taint_mask"])}).value or {} for row in rows]
 
     @app.post("/admin/decisions/{decision_id}/approve")
@@ -500,7 +505,7 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
             row = core._session(c, principal.agent_id, session_id)
             if not row or not core._principal_active(c, principal):
                 raise SocError("SESSION_NOT_AVAILABLE", 403)
-            return core._context(row)
+            return core._context(c, row)
 
     @app.get("/v1/tools")
     def discover_tools(session_id: Identifier, request: Request, principal: Agent):

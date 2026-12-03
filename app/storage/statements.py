@@ -91,6 +91,21 @@ class Statement(Enum):
     INSERT_SESSION = """INSERT INTO sessions(tenant_id,session_id,agent_id,task_id,approved_task,status,budget_limit,created_at,expires_at,conversation_digest)
         VALUES(?1,?2,?3,?4,soc_seal(?1,'sessions','approved_task',?5),?6,?7,?8,?9,soc_seal(?1,'sessions','conversation_digest',?10))"""
     SESSION_BY_ID = "SELECT * FROM soc_read_sessions WHERE tenant_id=?1 AND session_id=?2"
+    SESSION_DELEGATION = """SELECT d.grant,d.parent_session_id,d.root_session_id,r.revoked_at AS root_revoked_at
+        FROM soc_read_session_delegations d JOIN session_delegations r
+        ON r.tenant_id=d.tenant_id AND r.session_id=d.root_session_id
+        WHERE d.tenant_id=?1 AND d.session_id=?2"""
+    INSERT_SESSION_DELEGATION = """INSERT INTO session_delegations(tenant_id,session_id,root_session_id,parent_session_id,grant)
+        VALUES(?1,?2,?3,?4,soc_seal(?1,'session_delegations','grant',?5))"""
+    MARK_SESSION_DELEGATED = "UPDATE sessions SET has_delegation=1 WHERE tenant_id=?1 AND session_id=?2"
+    REVOKE_SESSION_DELEGATION = """UPDATE session_delegations SET revoked_at=?2
+        WHERE tenant_id=?1 AND session_id=?3 AND root_session_id=session_id AND revoked_at IS NULL"""
+    BIND_DELEGATED_DECISION = """UPDATE decisions SET delegation_binding=soc_seal(?1,'decisions','delegation_binding',?3)
+        WHERE tenant_id=?1 AND decision_id=?2 AND delegation_binding IS NULL"""
+    DELEGATION_ISSUER_ACTIVE = """SELECT 1 FROM operator_credentials o WHERE o.tenant_id=?1 AND o.operator_id=?2
+        AND o.revoked_at IS NULL AND o.expires_at>?4 AND (o.role='owner' OR (o.role='session_issuer' AND EXISTS(
+            SELECT 1 FROM session_issuer_agents a WHERE a.tenant_id=o.tenant_id AND a.operator_id=o.operator_id
+            AND a.agent_id=?3)))"""
     SET_SESSION_STATUS = "UPDATE sessions SET status=?2 WHERE tenant_id=?1 AND session_id=?3"
     SESSION_BUDGET = "SELECT budget_limit,budget_used FROM soc_read_sessions WHERE tenant_id=?1 AND session_id=?2"
     INSERT_DECISION = """INSERT INTO decisions(tenant_id,decision_id,agent_id,session_id,task_id,request_id,fingerprint,policy_version, kind,name,target,review_json,decision,reason_code,state,created_at,updated_at,dlp_version,taint_mask,taint_relevance,sequence_binding)
@@ -180,7 +195,8 @@ class Statement(Enum):
     INSERT_OUTCOME = """INSERT INTO outcomes(tenant_id,decision_id,request_id,status,payload,safe_result,completed_at)
         VALUES(?1,?2,soc_seal(?1,'outcomes','request_id',?3),?4,soc_seal(?1,'outcomes','payload',?5),soc_seal(?1,'outcomes','safe_result',?6),?7)"""
     FINISH_DECISION = "UPDATE decisions SET state=?2,updated_at=?3 WHERE tenant_id=?1 AND decision_id=?4 AND state='claimed'"
-    ACTIVE_AGENT_OUTCOME = """SELECT o.* FROM soc_read_outcomes o JOIN soc_read_decisions d USING(tenant_id,decision_id)
+    ACTIVE_AGENT_OUTCOME = """SELECT o.*,d.session_id,d.kind AS action_kind,
+        d.name AS action_name,d.target AS action_target FROM soc_read_outcomes o JOIN soc_read_decisions d USING(tenant_id,decision_id)
         JOIN soc_read_sessions s USING(tenant_id,session_id)
         JOIN soc_read_agents a ON a.tenant_id=d.tenant_id AND a.agent_id=d.agent_id
         WHERE o.tenant_id=?1 AND d.agent_id=?2 AND d.decision_id=?3

@@ -76,6 +76,12 @@ def require_session_scope(c, operator, agent_id):
         raise SocError("OPERATOR_PERMISSION_REQUIRED", 403)
 
 
+def delegation_issuer_active(c, issuer_id, agent_id, captured):
+    if issuer_id == "bootstrap":
+        return True
+    return c.run(Statement.DELEGATION_ISSUER_ACTIVE, (issuer_id, agent_id, captured)).fetchone() is not None
+
+
 def list_operators(core, operator):
     with core.db.read_store() as c:
         require_capability(c, operator, "manage")

@@ -18,6 +18,7 @@ export type EventRecord = {
   details: Record<string, unknown>;
 };
 export type Pending = {
+  delegated?: boolean;
   decision_id: string; request_id: string; agent_name: string; session_id: string; name: string;
   target: string; policy_version: number; active_approval_id: string | null; created_at: number;
   arguments: Record<string, unknown>; action_fingerprint: string;

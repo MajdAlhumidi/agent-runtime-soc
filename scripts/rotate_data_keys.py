@@ -11,6 +11,7 @@ if not __package__:
 
 from app.db import Database, StoreUnavailable
 from app.key_provider import INITIAL_LOCAL_KEY, KeyUnavailable, LocalKeyProvider, validate_key_id
+from app.storage.migrations import MIGRATIONS
 from app.storage.sqlite import rotate_keys
 
 
@@ -32,7 +33,7 @@ def main() -> int:
         database = Database(path, key_provider=provider, initial_key_id=os.getenv("SOC_DATA_KEY_ID", INITIAL_LOCAL_KEY))
         database.initialize()
         if args.mode == "backfill":
-            result = {"status": "ready", "migration": "0011"}
+            result = {"status": "ready", "migration": MIGRATIONS[-1][0]}
         else:
             target = validate_key_id(args.to_key)
             with database.write() as connection:

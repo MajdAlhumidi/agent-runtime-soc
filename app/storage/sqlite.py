@@ -6,7 +6,7 @@ from threading import Lock
 
 from ..crypto import FIELD_OVERHEAD, FIELD_V1, TOKEN_BYTES, TOKEN_START, DataKeys, KeyCache, WrappedKeys
 from ..key_provider import INITIAL_LOCAL_KEY, KeyUnavailable, LocalKeyProvider, validate_key_id
-from .sensitive_columns import SENSITIVE_COLUMNS
+from .sensitive_columns import SENSITIVE_COLUMNS, SENSITIVE_COLUMNS_V0011
 from .tenant import DEFAULT_TENANT
 
 
@@ -150,9 +150,9 @@ class SQLiteConnections:
                 connection.close()
 
 
-def register_live_views(connection):
+def register_live_views(connection, registry):
     """Project the original SQL row shape with authenticated plaintext fields."""
-    for table, protected in SENSITIVE_COLUMNS.items():
+    for table, protected in registry.items():
         columns = [row["name"] for row in connection.execute(f"PRAGMA table_info({table})")]
         if not protected <= set(columns):
             raise sqlite3.DatabaseError("SENSITIVE_COLUMN_MISSING")
@@ -163,9 +163,9 @@ def register_live_views(connection):
         connection.execute(f"CREATE VIEW soc_read_{table} AS SELECT {projection} FROM {table}")
 
 
-def register_ciphertext_guards(connection):
+def register_ciphertext_guards(connection, registry):
     """Prevent a missed repository write from persisting an unsealed field."""
-    for table, protected in SENSITIVE_COLUMNS.items():
+    for table, protected in registry.items():
         invalid = " OR ".join(
             f"(NEW.{column} IS NOT NULL AND (typeof(NEW.{column})!='blob' "
             f"OR length(NEW.{column})<{FIELD_OVERHEAD} OR substr(NEW.{column},1,{len(FIELD_V1)})!=X'{FIELD_V1.hex()}'))"
@@ -183,6 +183,8 @@ def maintenance_updates(connection, *, rotating=False):
         raise sqlite3.DatabaseError("WRITE_TRANSACTION_REQUIRED")
     guards = []
     names = _IMMUTABLE_UPDATE_TRIGGERS + (("storage_legacy_locator_update",) if rotating else ())
+    if rotating and connection.execute("SELECT 1 FROM schema_migrations WHERE version='0012'").fetchone():
+        names += ("delegation_grant_no_update", "delegation_decision_binding_once")
     for name in names:
         row = connection.execute("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?", (name,)).fetchone()
         if row is None:
@@ -194,9 +196,9 @@ def maintenance_updates(connection, *, rotating=False):
         connection.execute(sql)
 
 
-def rewrite_fields(connection, tenant, new_keys, old_keys=None):
+def rewrite_fields(connection, tenant, new_keys, old_keys=None, *, registry=SENSITIVE_COLUMNS):
     """Stream each table by rowid and change only representation within the caller's transaction."""
-    for table, protected in SENSITIVE_COLUMNS.items():
+    for table, protected in registry.items():
         columns = sorted(protected)
         projection = ",".join(columns)
         assignments = ",".join(f"{column}=?" for column in columns)
@@ -228,14 +230,14 @@ def encrypt_existing_fields(connection, *, provider=None, initial_key_id=INITIAL
     if isinstance(provider, LocalKeyProvider):
         provider.provision(initial_key_id)
     tenants = {DEFAULT_TENANT}
-    for table in SENSITIVE_COLUMNS:
+    for table in SENSITIVE_COLUMNS_V0011:
         tenants.update(row[0] for row in connection.execute(f"SELECT DISTINCT tenant_id FROM {table}"))
     with maintenance_updates(connection):
         for tenant in sorted(tenants):
             keys = DataKeys.generate()
             metadata = keys.wrap(provider, tenant, initial_key_id)
             insert_keys(connection, metadata, cleanup=upgrade and tenant == DEFAULT_TENANT)
-            rewrite_fields(connection, tenant, keys)
+            rewrite_fields(connection, tenant, keys, registry=SENSITIVE_COLUMNS_V0011)
 
 
 def cleanup_backfill(connection):

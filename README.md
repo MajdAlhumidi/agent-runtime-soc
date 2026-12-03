@@ -74,6 +74,8 @@ Once V2 is running, these commands make and verify a new, non-overwriting local 
 
 Migration `0011` encrypts registered sensitive fields in SQLite and its backups. Restore with the wrapping keys that match the snapshot. Keep the key directory separate from database backups. See the [encryption, upgrade and recovery guide](docs/encryption-at-rest.md).
 
+Migration `0012` adds issuer-verified catalogue delegation. Configure exact resource ownership and use the [on-behalf-of operator guide](docs/on-behalf-of-identity.md) for issuance, revocation and restore.
+
 In another PowerShell terminal:
 
 ```powershell

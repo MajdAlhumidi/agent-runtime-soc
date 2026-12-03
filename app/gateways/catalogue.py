@@ -56,7 +56,8 @@ def _contains_secret(payload, secret: str) -> bool:
 
 def lookup(url: str, sku: str, credential: CredentialLease, *, timeout: float) -> dict | None:
     """Use a short-lived lease for one read of the authorized SKU."""
-    credential.require(scope="catalogue.read", audience=url)
+    boundary = {"target": sku} if getattr(credential, "delegation", None) is not None else {}
+    credential.require(scope="catalogue.read", audience=url, **boundary)
     try:
         sku = CatalogueArgs(sku=sku).sku
     except ValidationError:

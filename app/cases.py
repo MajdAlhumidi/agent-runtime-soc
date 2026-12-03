@@ -12,6 +12,7 @@ def decision_view(row, mcp=None):
               "decision","reason_code","state","cost_units","approval_id","created_at","updated_at","claimed_at")
     return {**{key:row[key] for key in fields}, "action_fingerprint":row["fingerprint"],
             "arguments":json.loads(row["review_json"]), "taint": labels(row["taint_mask"]),
+            **({"delegated": True} if "delegation_binding" in row.keys() and row["delegation_binding"] is not None else {}),
             **({"mcp": mcp} if mcp else {})}
 
 

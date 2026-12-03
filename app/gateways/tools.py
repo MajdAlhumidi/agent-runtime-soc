@@ -5,6 +5,7 @@ from ..security import canonical_json
 from ..actions import STORE_CATALOG_LOOKUP, is_mcp_tool, mcp_route
 from ..mcp_registry import MCPObservation, injection_signals, pin_for_tool, quarantine_tool
 from ..credential_broker import BrokerUnavailable
+from ..delegation import TOOL_SCOPES
 from ..dlp import Inspection, action_for
 from ..guardrails import inspect_dlp, inspect_for_core
 from ..provenance import Source, evidence
@@ -99,9 +100,12 @@ class ToolGateway:
             if decision.decision == "ALLOW" and decision.decision_id:
                 response["outcome"], response["result"] = self.core.read_outcome(principal, decision.decision_id)
             return response
-        action, dlp_policy = authorized.action, authorized.dlp_policy
+        action, dlp_policy, delegation = authorized.action, authorized.dlp_policy, authorized.delegation
         if action.name == STORE_CATALOG_LOOKUP:
-            return self._call_catalogue(principal, action, dlp_policy, decision.decision_id, response)
+            return self._call_catalogue(principal, action, dlp_policy, decision.decision_id, response,
+                                        delegation=delegation)
+        execution_scope = {"delegation": delegation} if delegation is not None else {}
+        private = (delegation.subject,) if delegation is not None else ()
         start = time.monotonic()
         try:
             with self.core.db.write_store() as c:
@@ -110,9 +114,9 @@ class ToolGateway:
                 if not active:
                     status, reason = "FAILED", "EXECUTION_CONTEXT_CHANGED"
                 else:
-                    result = self._perform(c, row, action.arguments)
+                    result = self._perform(c, row, action.arguments, **execution_scope)
                     status, reason = ("SUCCEEDED", "TOOL_COMPLETED") if result is not None else ("FAILED", "ITEM_NOT_FOUND")
-                guard = inspect_dlp(self.core, result) if result is not None else None
+                guard = inspect_dlp(self.core, result, extra_secrets=private) if result is not None else None
                 result, reason, release, signal = self._protect_result(c, row, result, guard, dlp_policy, reason,
                     blocked_reason="SENSITIVE_TOOL_OUTPUT_BLOCKED")
                 outcome = ToolOutcome(decision_id=row["decision_id"], request_id=row["request_id"], status=status,
@@ -185,7 +189,7 @@ class ToolGateway:
         response["result"] = result
         return response
 
-    def _call_catalogue(self, principal, action, dlp_policy, decision_id, response):
+    def _call_catalogue(self, principal, action, dlp_policy, decision_id, response, *, delegation=None):
         # Resolve the credential only for a committed, still-active claim.
         start = time.monotonic()
         scope = "catalogue.read"
@@ -200,7 +204,8 @@ class ToolGateway:
         status, reason = "FAILED", "EXECUTION_CONTEXT_CHANGED"
         if active:
             try:
-                credential = self.core.broker.resolve(reference, scope=scope, audience=url)
+                execution_scope = {"delegation": delegation} if delegation is not None else {}
+                credential = self.core.broker.resolve(reference, scope=scope, audience=url, **execution_scope)
                 if self.core.claim_active(principal, decision_id):
                     sku = action.arguments["sku"]
                     if credential.secret in sku:
@@ -211,7 +216,8 @@ class ToolGateway:
                         if result is None:
                             reason = "CATALOGUE_NOT_FOUND"
                         else:
-                            output_guard = inspect_dlp(self.core, result, extra_secrets=(credential.secret,))
+                            private = (delegation.subject,) if delegation is not None else ()
+                            output_guard = inspect_dlp(self.core, result, extra_secrets=(credential.secret, *private))
                             status, reason = "SUCCEEDED", "CATALOGUE_LOOKUP_COMPLETED"
             except BrokerUnavailable:
                 reason = "CREDENTIAL_UNAVAILABLE"
@@ -256,7 +262,9 @@ class ToolGateway:
         return result, reason, "permitted", "NONE_OBSERVED"
 
     @staticmethod
-    def _perform(c, row, args):
+    def _perform(c, row, args, *, delegation=None):
+        if delegation is not None and not delegation.permits(row["name"], TOOL_SCOPES.get(row["name"]), args["sku"]):
+            raise SocError("DELEGATED_SCOPE_DENIED", 403)
         item = c.run(Statement.CATALOG_ITEM, (args["sku"],)).fetchone()
         if item is None:
             return None

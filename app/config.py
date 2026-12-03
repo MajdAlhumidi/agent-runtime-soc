@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from .actions import MCP_SERVER_ID_PATTERN
 from .credential_broker import CredentialReference, parse_reference
+from .delegation import ResourceGrant, configure_resources
 from .policy_validation import URLPolicy
 from .security import fingerprint
 from .key_provider import INITIAL_LOCAL_KEY, validate_key_id
@@ -69,6 +70,7 @@ class Settings:
     mcp_endpoints: Mapping[str, str] = field(default_factory=dict, repr=False)
     mcp_endpoint_digests: Mapping[str, str] = field(init=False, repr=False)
     data_key_id: str = INITIAL_LOCAL_KEY
+    delegation_resources: Mapping[str, ResourceGrant] = field(default_factory=dict, repr=False)
 
     @property
     def production(self):
@@ -112,6 +114,7 @@ class Settings:
         object.__setattr__(self, "mcp_endpoint_digests", MappingProxyType({
             key: fingerprint(value) for key, value in endpoints.items()
         }))
+        object.__setattr__(self, "delegation_resources", configure_resources(self.delegation_resources))
         self.credential_references()
 
     def credential_references(self) -> dict[str, CredentialReference]:
@@ -144,6 +147,13 @@ class Settings:
             mcp_endpoints = json.loads(os.getenv("SOC_MCP_ENDPOINTS") or "{}")
         except (ValueError, RecursionError):
             raise ValueError("Invalid MCP endpoint configuration") from None
+        try:
+            resources = os.getenv("SOC_DELEGATION_RESOURCES") or "{}"
+            if len(resources) > 262144:
+                raise ValueError
+            delegation_resources = json.loads(resources)
+        except (ValueError, RecursionError):
+            raise ValueError("Invalid delegated resource registry") from None
         return cls(
             db_path=Path(os.getenv("SOC_DB_PATH", "data/soc.sqlite3")),
             admin_key=os.getenv("SOC_ADMIN_KEY", ""),
@@ -161,4 +171,5 @@ class Settings:
             policy_operator_subjects=subjects,
             mcp_endpoints=mcp_endpoints,
             data_key_id=os.getenv("SOC_DATA_KEY_ID", INITIAL_LOCAL_KEY),
+            delegation_resources=delegation_resources,
         )

@@ -4,6 +4,7 @@ import hmac
 from .actions import match_policy_rule, tool_destination
 from .policy_validation import ToolRateWindow
 from .errors import SocError
+from .delegation import execution_authority
 from .governance import _base, manifest_from_row, require_shadow_binding, require_supported, shadow_candidate_view
 from .identity import require_capability
 from .provenance import external_egress, labels, policy_restriction
@@ -52,9 +53,13 @@ def stop_candidate(core, operator, agent_id, change_id):
             details={"candidate_version": change_id})
 
 
-def _candidate_result(core, repository, manifest, session, action, mask, history, decision, prior_rate):
+def _candidate_result(core, repository, manifest, session, action, mask, history, decision, prior_rate, delegation):
     rule = match_policy_rule(manifest, session["approved_task"], kind=action.kind, name=action.name, target=action.target)
     if rule is None:
+        return "would_deny"
+    try:
+        authority = execution_authority(core, session, action, rule, delegation)
+    except (SocError, ValueError):
         return "would_deny"
     restriction = policy_restriction(rule, mask, outbound=external_egress(action.kind, action.name, action.target))
     if restriction is not None and restriction.decision == "DENY":
@@ -76,12 +81,12 @@ def _candidate_result(core, repository, manifest, session, action, mask, history
                 count = window.historical_count(limit, excluding=decision["decision_id"])
             if count >= limit.max_calls:
                 return "would_deny"
-    if sequence is not None or restriction is not None or rule.require_approval:
+    if sequence is not None or restriction is not None or rule.require_approval or (authority is not None and authority.requires_approval):
         return "would_require_approval"
     return "would_allow"
 
 
-def record_evaluation(core, repository, session, action, decision, *, history=None, prior_rate=None):
+def record_evaluation(core, repository, session, action, decision, *, history=None, prior_rate=None, delegation=None):
     """Observe an eligible first decision. The return path has no authority."""
     candidate = repository.run(
         Statement.ACTIVE_POLICY_SHADOW, (decision["agent_id"], session["policy_version"])
@@ -98,10 +103,11 @@ def record_evaluation(core, repository, session, action, decision, *, history=No
         result = "unavailable"
     else:
         result = _candidate_result(core, repository, manifest, session, action, mask,
-                                   history or SequenceHistory(repository, session), decision, prior_rate)
+                                   history or SequenceHistory(repository, session), decision, prior_rate, delegation)
     core.events.append(repository, event_type="policy.shadow_evaluated", source="policy_shadow",
         actor_type="service", agent_id=decision["agent_id"], decision_id=decision["decision_id"],
         policy_version=session["policy_version"], dedup_key=f"shadow:{decision['decision_id']}",
         details={"kind": action.kind, "action": action.name, "effective_version": session["policy_version"],
                  "effective_result": decision["decision"], "effective_reason_code": decision["reason_code"],
-                 "candidate_version": candidate["change_id"], "would_be_decision": result, "taint": labels(mask)})
+                 "candidate_version": candidate["change_id"], "would_be_decision": result, "taint": labels(mask),
+                 **({"delegated": True} if delegation is not None else {})})

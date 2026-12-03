@@ -2,7 +2,7 @@
 import sqlite3
 import time
 
-from . import v0001, v0002, v0003, v0004, v0005, v0006, v0007, v0008, v0009, v0010, v0011
+from . import v0001, v0002, v0003, v0004, v0005, v0006, v0007, v0008, v0009, v0010, v0011, v0012
 
 
 MIGRATIONS = (
@@ -17,6 +17,7 @@ MIGRATIONS = (
     ("0009", "parameter_policy", v0009.apply),
     ("0010", "mcp_registry", v0010.apply),
     ("0011", "encryption_at_rest", v0011.apply),
+    ("0012", "on_behalf_of_identity", v0012.apply),
 )
 
 

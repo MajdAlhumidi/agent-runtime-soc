@@ -1,6 +1,7 @@
 from typing import Annotated, Literal
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, model_validator
 from .security import canonical_json
+from .delegation import DelegatedGrant, DelegationRequest, Scope, TOOL_SCOPES
 from .guardrails import validate_identifier
 from .sequence_policy import SequencePolicy
 from .policy_validation import MAX_POLICY_BYTES, ParameterPolicy
@@ -49,10 +50,15 @@ class PolicyRule(Contract):
     sequence_policy: SequencePolicy | None = Field(default=None, exclude_if=lambda value: value is None)
     parameter_policy: ParameterPolicy | None = Field(default=None, exclude_if=lambda value: value is None)
 
+    delegated_scopes: tuple[Scope, ...] = Field(default=(), max_length=2, exclude_if=lambda value: not value)
+
     @model_validator(mode="after")
     def tool_parameter_policy(self):
         if self.parameter_policy is not None and self.kind != "tool":
             raise ValueError("Parameter policies require a tool rule")
+        if self.delegated_scopes and (self.kind != "tool" or self.name not in TOOL_SCOPES
+                or len(set(self.delegated_scopes)) != len(self.delegated_scopes)):
+            raise ValueError("Invalid delegated tool scopes")
         return self
 
 
@@ -228,6 +234,7 @@ class SessionCreate(Contract):
     ttl_seconds: Annotated[int, Field(strict=True, ge=60, le=604800)] = 86400
     external_conversation_id: Annotated[str, Field(strict=True, min_length=1, max_length=256)] | None = None
     reuse_active: Annotated[bool, Field(strict=True)] = False
+    delegation: DelegationRequest | None = Field(default=None, repr=False, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def validate_conversation(self):
@@ -251,6 +258,8 @@ class AgentSecurityContext(Contract):
     budget_used: int
     integrations: list[str]
     taint: list[TaintLabel] = Field(default_factory=list)
+    delegation: DelegatedGrant | None = Field(default=None, exclude=True, repr=False)
+    delegation_active: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ActionRequest(Contract):

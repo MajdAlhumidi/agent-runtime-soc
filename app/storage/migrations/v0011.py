@@ -2,6 +2,8 @@
 import hashlib
 import sqlite3
 
+from ..sensitive_columns import SENSITIVE_COLUMNS_V0011
+
 from ...crypto import FIELD_OVERHEAD, KeyCache
 from ...key_provider import INITIAL_LOCAL_KEY
 from ..sqlite import (SQLiteEncryption, configured_provider, encrypt_existing_fields, lookup_expression,
@@ -94,8 +96,8 @@ def apply(connection, *, provider=None, initial_key_id=INITIAL_LOCAL_KEY, upgrad
         ("tool_rate_counters", "tool_rate_token", ("tenant_id", "agent_id", "@scope_key", "tool_name")),
     ):
         _index(connection, table, name, fields, unique=True)
-    register_live_views(connection)
-    register_ciphertext_guards(connection)
+    register_live_views(connection, SENSITIVE_COLUMNS_V0011)
+    register_ciphertext_guards(connection, SENSITIVE_COLUMNS_V0011)
     for operation in ("INSERT", "UPDATE OF provider,locator"):
         name = "storage_legacy_locator_" + operation.split()[0].lower()
         connection.execute(f"""CREATE TRIGGER {name} BEFORE {operation} ON credential_references

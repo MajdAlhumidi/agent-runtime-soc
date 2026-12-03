@@ -11,6 +11,8 @@ from .db import Database
 from .dlp import action_for
 from .dlp_policy import DLPPolicy, policy_from_session
 from .errors import SocError
+from .delegation import (DelegatedAuthority, TOOL_SCOPES, attach_delegation, delegation_record, execution_authority,
+                         is_delegated, live_delegation, prepare_delegation, protected_resource, revoke_delegation)
 from .events import EventCollector
 from .guardrails import inspect_dlp, inspect_for_core
 from .identity import authenticate_operator, require_capability, require_session_scope, credential_status
@@ -41,6 +43,7 @@ class Authorization:
     dispatch: bool = False
     action: ActionRequest | None = None
     dlp_policy: DLPPolicy | None = None
+    delegation: DelegatedAuthority | None = None
 
 
 def session_status(row, captured):
@@ -119,13 +122,22 @@ class SecurityCore:
     def _session(c, agent_id, session_id):
         return c.run(Statement.SESSION_POLICY_CONTEXT, (session_id, agent_id)).fetchone()
 
-    @staticmethod
-    def _context(row):
+    def _context(self, c, row):
+        delegation = None
+        delegated_active = None
+        if is_delegated(row):
+            try:
+                current = live_delegation(self, c, row, now())
+                delegation = current.record.grant
+                delegated_active = session_status(row, now()) == "active"
+            except SocError:
+                delegated_active = False
         return AgentSecurityContext(agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"],
                                     approved_task=row["approved_task"], policy_version=row["policy_version"],
                                     policy_digest=row["digest"], status=session_status(row, now()), budget_limit=row["budget_limit"],
                                     budget_used=row["budget_used"], integrations=json.loads(row["integrations"]),
-                                    taint=labels(session_mask(row)))
+                                    taint=labels(session_mask(row)), delegation=delegation,
+                                    delegation_active=delegated_active)
 
     def _issue_credential(self, c, agent_id, ttl, operator):
         key_id, token, digest = issue_key()
@@ -224,6 +236,10 @@ class SecurityCore:
     def create_session(self, data: SessionCreate, operator):
         if inspect_for_core(self, data.model_dump(mode="json")):
             raise SocError("SENSITIVE_METADATA_BLOCKED", 422)
+        if (data.delegation is not None and inspect_for_core(self, [
+                data.agent_id, data.approved_task, data.external_conversation_id, data.delegation.parent_session_id],
+                extra_secrets=(data.delegation.end_user_id,))):
+            raise SocError("SENSITIVE_METADATA_BLOCKED", 422)
         conversation = data.external_conversation_id
         digest = fingerprint({"agent_id": data.agent_id, "external_conversation_id": conversation}) if conversation is not None else None
         with self.db.write_store() as c:
@@ -233,33 +249,49 @@ class SecurityCore:
             if not agent or agent["status"] != "active":
                 raise SocError("AGENT_NOT_FOUND", 404)
             captured = now()
-            if digest is not None:
-                previous = c.run(Statement.LATEST_CONVERSATION_SESSION, (data.agent_id, digest)).fetchone()
-                if previous and previous["status"] == "frozen":
-                    raise SocError("SESSION_FROZEN", 409)
-                if previous and previous["status"] == "active":
-                    if previous["expires_at"] > captured and data.reuse_active:
-                        if previous["approved_task"] != data.approved_task:
-                            raise SocError("SESSION_TASK_MISMATCH", 409)
-                        return {key: previous[key] for key in (
-                            "session_id", "task_id", "agent_id", "status", "budget_limit", "budget_used", "expires_at"
-                        )} | {"reused": True}
-                    c.run(Statement.CLOSE_SESSION, (previous["session_id"],))
-                    self.events.append(c, event_type="session.state_changed", source="registry", actor_type="operator",
-                        actor_id=operator.operator_id, agent_id=data.agent_id, session_id=previous["session_id"],
-                        task_id=previous["task_id"], reason_code="SESSION_ROTATED", details={"state": "closed"})
+            previous = c.run(Statement.LATEST_CONVERSATION_SESSION, (data.agent_id, digest)).fetchone() if digest is not None else None
+            if previous and previous["status"] == "frozen":
+                raise SocError("SESSION_FROZEN", 409)
+            grant, root_id, reusable = prepare_delegation(self, c, data, operator, previous, captured)
+            if previous and previous["status"] == "active":
+                if previous["expires_at"] > captured and data.reuse_active and reusable:
+                    if previous["approved_task"] != data.approved_task:
+                        raise SocError("SESSION_TASK_MISMATCH", 409)
+                    return {key: previous[key] for key in (
+                        "session_id", "task_id", "agent_id", "status", "budget_limit", "budget_used", "expires_at"
+                    )} | {"reused": True} | ({"delegated": True} if grant is not None else {})
+                c.run(Statement.CLOSE_SESSION, (previous["session_id"],))
+                self.events.append(c, event_type="session.state_changed", source="registry", actor_type="operator",
+                    actor_id=operator.operator_id, agent_id=data.agent_id, session_id=previous["session_id"],
+                    task_id=previous["task_id"], reason_code="SESSION_ROTATED", details={"state": "closed"})
             session_id, task_id = new_id(), new_id()
             expires_at = captured + data.ttl_seconds
             c.run(Statement.INSERT_SESSION,
                       (session_id, data.agent_id, task_id, data.approved_task, "active", data.budget_limit, captured, expires_at, digest))
             c.run(Statement.ENSURE_TAINT_SCOPE, (data.agent_id, *scope_key(session_id, digest)))
+            if grant is not None:
+                attach_delegation(c, session_id, grant, root_id)
             self.events.append(c, event_type="session.created", source="registry", actor_type="operator",
                                actor_id=operator.operator_id, agent_id=data.agent_id, session_id=session_id, task_id=task_id,
-                               details={"budget_limit": data.budget_limit})
+                               details={"budget_limit": data.budget_limit, **({"delegated": True} if grant is not None else {})})
         result = {"session_id": session_id, "task_id": task_id, "agent_id": data.agent_id, "status": "active"}
         if digest is not None:
             result.update(reused=False, budget_limit=data.budget_limit, budget_used=0, expires_at=expires_at)
+        if grant is not None:
+            result.update(delegated=True, delegation_expires_at=grant.expires_at)
         return result
+
+    def revoke_session_delegation(self, session_id, operator):
+        with self.db.write_store() as c:
+            require_capability(c, operator, "respond")
+            session = c.run(Statement.SESSION_BY_ID, (session_id,)).fetchone()
+            if not is_delegated(session):
+                raise SocError("DELEGATION_NOT_FOUND", 404)
+            if revoke_delegation(c, session, now()):
+                self.events.append(c, event_type="session.delegation_revoked", source="registry",
+                    actor_type="operator", actor_id=operator.operator_id, agent_id=session["agent_id"],
+                    session_id=session_id, task_id=session["task_id"], reason_code="DELEGATION_REVOKED")
+        return {"session_id": session_id, "revoked": True}
 
     def change_session(self, session_id, state, operator):
         with self.db.write_store() as c:
@@ -298,6 +330,8 @@ class SecurityCore:
         stamp = mcp_pin.stamp() if mcp_pin is not None else None
         if action.kind == "tool" and is_mcp_tool(action.name):
             fields["details"] = {"kind": "tool", "action": action.name, "mcp": stamp}
+        if is_delegated(session):
+            fields.setdefault("details", {})["delegated"] = True
         self.events.append(c, event_type="policy.decision", source="security_core",
                            actor_type="agent" if principal else "unauthenticated", request_id=action.request_id,
                            decision="DENY", reason_code=reason, **fields)
@@ -314,17 +348,19 @@ class SecurityCore:
             mcp=mcp_pin.stamp() if mcp_pin is not None else None)
 
     def _decision_event(self, c, row, principal, session, *, shadow_action=None, history=None, intake=None,
-                        prior_rate=None, mcp_pin=None):
+                        prior_rate=None, mcp_pin=None, delegation=None):
         if shadow_action is not None:
             # A candidate-only rule can load history here. It sees the same
             # pre-decision steps as the effective rule even for this first claim.
-            record_evaluation(self, c, session, shadow_action, row, history=history, prior_rate=prior_rate)
+            record_evaluation(self, c, session, shadow_action, row, history=history,
+                              prior_rate=prior_rate, delegation=delegation)
         event_id = self.events.append(c, event_type="policy.decision", source="security_core", actor_type="agent", actor_id=principal.key_id,
             agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"], request_id=row["request_id"],
             decision_id=row["decision_id"], policy_version=row["policy_version"], decision=row["decision"], reason_code=row["reason_code"],
             sequence_session=session, sequence_steps=self.events.decision_steps(row),
             details={"kind": row["kind"], "action": row["name"], "target": row["target"], "state": row["state"],
                      "approval_id": row["approval_id"], "cost_units": row["cost_units"],
+                     **({"delegated": True} if is_delegated(session) else {}),
                      **({"mcp": mcp_pin.stamp()} if mcp_pin is not None else {}),
                      **self.events.provenance_details(row["taint_mask"], intake)})
         if intake is not None:
@@ -332,7 +368,8 @@ class SecurityCore:
         return event_id
 
     def _create_decision(self, c, principal, session, action, digest, *, decision, reason, state,
-                         permitted=False, intake=None, relevance=ALL_TAINT, sequence_binding=None, mcp_pin=None):
+                         permitted=False, intake=None, relevance=ALL_TAINT, sequence_binding=None, mcp_pin=None,
+                         authority=None):
         decision_id = new_id()
         taint = session_mask(session)
         c.run(Statement.INSERT_DECISION,
@@ -340,6 +377,9 @@ class SecurityCore:
              session["policy_version"], action.kind, action.name, action.target if permitted else "unapproved",
              canonical_json(review_details(action) if permitted else {}), decision, reason, state, now(), now(),
              session["dlp_version"], intake.context_mask(taint) if intake is not None else taint, relevance, sequence_binding))
+        if authority is not None:
+            if c.run(Statement.BIND_DELEGATED_DECISION, (decision_id, authority.binding)).rowcount != 1:
+                raise SocError("DELEGATION_CONTEXT_CHANGED", 503)
         if mcp_pin is not None:
             c.run(Statement.MCP_BIND_DECISION, (decision_id, mcp_pin.alias, mcp_pin.version, mcp_pin.digest))
         return c.run(Statement.DECISION_BY_ID, (decision_id,)).fetchone()
@@ -359,7 +399,7 @@ class SecurityCore:
                      **({"decision_event_id": decision_event_id} if decision_event_id else {})})
 
     def _deny(self, c, principal, session, action, digest, existing, reason, *, inspection=None, shadow_action=None,
-              history=None, intake=None, mcp_pin=None):
+              history=None, intake=None, mcp_pin=None, delegation=None):
         if existing is None:
             row = self._create_decision(c, principal, session, action, digest, decision="DENY", reason=reason,
                                         state="denied", intake=intake, mcp_pin=mcp_pin)
@@ -370,7 +410,7 @@ class SecurityCore:
                       (reason, now(), existing["decision_id"]))
             row = c.run(Statement.DECISION_BY_ID, (existing["decision_id"],)).fetchone()
         event_id = self._decision_event(c, row, principal, session, shadow_action=shadow_action, history=history,
-                                        intake=intake, mcp_pin=mcp_pin)
+                                        intake=intake, mcp_pin=mcp_pin, delegation=delegation)
         if inspection is not None:
             self.record_dlp(c, row, inspection, "block", direction="input", reason=reason, decision_event_id=event_id)
         if reason == "BUDGET_EXHAUSTED":
@@ -414,6 +454,24 @@ class SecurityCore:
             session = self._session(c, principal.agent_id, action.session_id)
             if session is None:
                 return self._unbound_denial(c, action, "SESSION_NOT_AVAILABLE", principal)
+            live = None
+            private = ()
+            if is_delegated(session):
+                try:
+                    record = delegation_record(c, session)
+                    private = (record.grant.end_user_id,)
+                    if inspect_for_core(self, [action.request_id, action.session_id, action.name, action.target],
+                                        extra_secrets=private):
+                        self.events.append(c, event_type="request.rejected", source="content_guard", actor_type="agent",
+                                           actor_id=principal.key_id, agent_id=principal.agent_id,
+                                           reason_code="SENSITIVE_METADATA_BLOCKED")
+                        return Authorization(PolicyDecision(request_id="redacted", decision="DENY", state="denied",
+                                                            reason_code="SENSITIVE_METADATA_BLOCKED"))
+                    live = live_delegation(self, c, session, now(), record=record)
+                    if action.kind != "tool" or action.name not in TOOL_SCOPES:
+                        raise SocError("DELEGATED_ACTION_UNSUPPORTED", 403)
+                except SocError as exc:
+                    return self._unbound_denial(c, action, exc.code, principal, session)
             mcp_pin = None
             if action.kind == "tool" and is_mcp_tool(action.name):
                 mcp_pin, denial = self._mcp_gate(c, session, action, mcp_observation)
@@ -426,7 +484,7 @@ class SecurityCore:
             except (ValueError, ValidationError, TypeError, RecursionError):
                 return self._unbound_denial(c, action, "INVALID_OR_UNSUPPORTED_ACTION", principal, session, mcp_pin=mcp_pin)
             dlp_policy = policy_from_session(session)
-            inspection = inspect_dlp(self, action.arguments)
+            inspection = inspect_dlp(self, action.arguments, extra_secrets=private)
             dlp_operation = action_for(inspection, dlp_policy.actions)
             safe_arguments = inspection.value
             if dlp_operation in {"mask", "require_approval"}:
@@ -444,6 +502,15 @@ class SecurityCore:
             active_lease = session["status"] == "active" and session["expires_at"] > now()
             intake = request_evidence(action, sensitive=bool(inspection.counts)) if existing is None and active_lease else None
             effective_taint = intake.context_mask(taint) if intake is not None else taint
+            rule = authority = delegation_denial = None
+            if live is not None or protected_resource(self, action.kind, action.name, action.target):
+                try:
+                    rule = self._rule(session, action)
+                    authority = execution_authority(self, session, action, rule, live)
+                except SocError as exc:
+                    delegation_denial = exc.code
+                except (ValidationError, ValueError):
+                    delegation_denial = "INVALID_POLICY"
             # Terminal retries compare their original binding. Pending and reserved
             # decisions must also match the live taint below. A clean snapshot keeps
             # its Phase 2.1 digest so migrated decisions still replay.
@@ -452,9 +519,19 @@ class SecurityCore:
                                   "kind": action.kind, "name": action.name, "target": action.target,
                                   "arguments": safe_arguments, "dlp_version": dlp_policy.version, "dlp_counts": inspection.counts,
                                   **({"taint_mask": bound_taint} if bound_taint else {}),
-                                  **({"mcp": mcp_pin.stamp()} if mcp_pin is not None else {})})
+                                  **({"mcp": mcp_pin.stamp()} if mcp_pin is not None else {}),
+                                  **({"delegation": authority.binding} if authority is not None else {})})
             if existing is None and session["conversation_digest"] is not None and c.run(Statement.CONVERSATION_REQUEST_EXISTS, (principal.agent_id, session["conversation_digest"], action.request_id)).fetchone():
                 return self._unbound_denial(c, action, "REQUEST_BOUND_TO_PREVIOUS_SESSION", principal, session, mcp_pin=mcp_pin)
+            if delegation_denial is not None:
+                if existing is not None:
+                    return self._unbound_denial(c, action, delegation_denial, principal, session)
+                return self._deny(c, principal, session, action, digest, existing, delegation_denial, intake=intake,
+                                  shadow_action=action if existing is None else None, delegation=live)
+            if authority is not None and existing and existing["state"] != "denied":
+                stamp = existing["delegation_binding"]
+                if not isinstance(stamp, str) or not hmac.compare_digest(stamp, authority.binding):
+                    return self._unbound_denial(c, action, "DELEGATION_CONTEXT_CHANGED", principal, session)
             if existing and existing["dlp_version"] != dlp_policy.version:
                 if existing["state"] in {"pending", "reserved"}:
                     return self._deny(c, principal, session, action, digest, existing, "DLP_POLICY_CHANGED", mcp_pin=mcp_pin)
@@ -470,7 +547,8 @@ class SecurityCore:
                     self._manifest(session)
                 except (ValidationError, ValueError):
                     return self._unbound_denial(c, action, "INVALID_POLICY", principal, session, mcp_pin=mcp_pin)
-                return Authorization(self._response(c, existing, replayed=True, mcp_pin=mcp_pin), dlp_policy=dlp_policy)
+                return Authorization(self._response(c, existing, replayed=True, mcp_pin=mcp_pin),
+                                     dlp_policy=dlp_policy, delegation=authority)
             if existing and existing["state"] == "denied":
                 return Authorization(self._response(c, existing, replayed=True, mcp_pin=mcp_pin))
             if not active_lease:
@@ -482,15 +560,18 @@ class SecurityCore:
             if dlp_operation == "block":
                 return self._deny(c, principal, session, action, digest, existing, "SENSITIVE_CONTENT_BLOCKED",
                                   inspection=inspection, intake=intake, mcp_pin=mcp_pin)
-            try:
-                rule = self._rule(session, action)
-            except (ValidationError, ValueError):
-                return self._deny(c, principal, session, action, digest, existing, "INVALID_POLICY", intake=intake, mcp_pin=mcp_pin)
+            if live is None:
+                try:
+                    rule = self._rule(session, action)
+                except (ValidationError, ValueError):
+                    return self._deny(c, principal, session, action, digest, existing, "INVALID_POLICY", intake=intake, mcp_pin=mcp_pin)
             history = SequenceHistory(c, session)
             decision_evidence = {"shadow_action": action if existing is None else None, "history": history, "intake": intake,
-                                 "mcp_pin": mcp_pin}
+                                 "mcp_pin": mcp_pin, "delegation": live}
             if rule is None:
                 return self._deny(c, principal, session, action, digest, existing, "ACTION_NOT_PERMITTED", **decision_evidence)
+            if live is None and rule.delegated_scopes:
+                return self._deny(c, principal, session, action, digest, existing, "DELEGATION_REQUIRED", **decision_evidence)
             if action.kind == "llm" and action.target != FIXTURE_MODEL and not (
                     self.settings.enable_external_llm and action.target == self.settings.upstream_model):
                 return self._deny(c, principal, session, action, digest, existing, "MODEL_NOT_CONFIGURED", **decision_evidence)
@@ -525,6 +606,7 @@ class SecurityCore:
             cost = action_cost(action, rule.cost_units)
             first_decision = existing is None
             approval_required = (sequence is not None or restriction is not None or rule.require_approval
+                                 or (authority is not None and authority.requires_approval)
                                  or dlp_operation == "require_approval")
             pending_reason = "DLP_APPROVAL_REQUIRED" if dlp_operation == "require_approval" else "APPROVAL_REQUIRED"
             if restriction is not None:
@@ -534,7 +616,8 @@ class SecurityCore:
             if existing is None:
                 existing = self._create_decision(c, principal, session, action, digest, decision="REQUIRE_APPROVAL",
                     reason=pending_reason, state="pending", permitted=True, intake=intake,
-                    relevance=taint_relevance(rule, outbound=outbound), sequence_binding=sequence_binding, mcp_pin=mcp_pin)
+                    relevance=taint_relevance(rule, outbound=outbound), sequence_binding=sequence_binding,
+                    mcp_pin=mcp_pin, authority=authority)
             approval = None
             if approval_required:
                 approval = c.run(Statement.AVAILABLE_BOUND_APPROVAL,
@@ -579,7 +662,26 @@ class SecurityCore:
             event_id = self._decision_event(c, row, principal, session, prior_rate=prior_rate, **decision_evidence)
             if first_decision and dlp_operation == "mask":
                 self.record_dlp(c, row, inspection, "mask", direction="input", reason="DLP_MASKED", decision_event_id=event_id)
-            return Authorization(self._response(c, row, mcp_pin=mcp_pin), dispatch=claim, action=action, dlp_policy=dlp_policy)
+            return Authorization(self._response(c, row, mcp_pin=mcp_pin), dispatch=claim, action=action,
+                                 dlp_policy=dlp_policy, delegation=authority)
+
+    def _decision_delegation(self, c, session, row, *, rule=None):
+        if not is_delegated(session):
+            if (rule is not None and rule.delegated_scopes) or protected_resource(self, row["kind"], row["name"], row["target"]):
+                raise SocError("DELEGATION_REQUIRED", 403)
+            return None
+        live = live_delegation(self, c, session, now())
+        try:
+            action = ActionRequest(session_id=row["session_id"], request_id=row["request_id"],
+                                   kind=row["kind"], name=row["name"], target=row["target"],
+                                   arguments=json.loads(row["review_json"]))
+            authority = execution_authority(self, session, action, rule or self._rule(session, action), live)
+        except (TypeError, ValueError):
+            raise SocError("DELEGATION_CONTEXT_CHANGED", 403) from None
+        stamp = row["delegation_binding"]
+        if not isinstance(stamp, str) or not hmac.compare_digest(stamp, authority.binding):
+            raise SocError("DELEGATION_CONTEXT_CHANGED", 403)
+        return authority
 
     def approve(self, decision_id: str, expected_fingerprint: str, operator):
         with self.db.write_store() as c:
@@ -601,6 +703,10 @@ class SecurityCore:
             rule = match_policy_rule(manifest, session["approved_task"], kind=row["kind"], name=row["name"], target=row["target"])
             if rule is None:
                 raise SocError("APPROVAL_CONTEXT_CHANGED", 409)
+            try:
+                authority = self._decision_delegation(c, session, row, rule=rule)
+            except SocError:
+                raise SocError("APPROVAL_CONTEXT_CHANGED", 409) from None
             sequence = SequenceHistory(c, session).evaluate(rule.sequence_policy)
             if sequence is not None and sequence.decision == "DENY":
                 raise SocError("APPROVAL_CONTEXT_CHANGED", 409)
@@ -614,6 +720,8 @@ class SecurityCore:
             if previous:
                 return {"approval_id": previous["approval_id"], "decision_id": decision_id, "expires_at": previous["expires_at"], "replayed": True}
             approval_id, expires = new_id(), now() + self.settings.approval_ttl
+            if authority is not None:
+                expires = min(expires, authority.expires_at)
             c.run(Statement.INSERT_APPROVAL,
                       (approval_id, decision_id, row["fingerprint"], row["policy_version"], operator.operator_id, now(), expires))
             self.events.append(c, event_type="approval.granted", source="response", actor_type="operator", agent_id=row["agent_id"],
@@ -645,12 +753,14 @@ class SecurityCore:
             try:
                 manifest = self._manifest(session)
                 active = row["dlp_version"] == policy_from_session(session).version
+                if active:
+                    self._decision_delegation(c, session, row)
                 current_taint = session_mask(session)
                 if active and taint_context_changed(row, current_taint):
                     rule = match_policy_rule(manifest, session["approved_task"], kind=row["kind"], name=row["name"], target=row["target"])
                     active = (not row["approval_id"] and rule is not None and policy_restriction(rule, current_taint,
                         outbound=external_egress(row["kind"], row["name"], row["target"])) is None)
-            except (ValidationError, ValueError):
+            except (SocError, ValidationError, ValueError):
                 active = False
         if active and row["kind"] == "tool" and is_mcp_tool(row["name"]):
             active = c.run(Statement.MCP_ACTIVE_DECISION_PIN, (decision_id,)).fetchone() is not None
@@ -694,7 +804,21 @@ class SecurityCore:
             row = c.run(Statement.ACTIVE_AGENT_OUTCOME,
                     (principal.agent_id, decision_id, now())).fetchone()
             if row:
-                result = inspect_dlp(self, json.loads(row["safe_result"])).value if row["safe_result"] else None
+                session = c.run(Statement.SESSION_BY_ID, (row["session_id"],)).fetchone()
+                private = ()
+                if is_delegated(session):
+                    binding_session = self._session(c, principal.agent_id, row["session_id"])
+                    stored = c.run(Statement.DECISION_BY_ID, (decision_id,)).fetchone()
+                    if binding_session is None or stored is None:
+                        return None, None
+                    try:
+                        authority = self._decision_delegation(c, binding_session, stored)
+                    except SocError:
+                        return None, None
+                    private = (authority.subject,)
+                elif protected_resource(self, row["action_kind"], row["action_name"], row["action_target"]):
+                    return None, None
+                result = inspect_dlp(self, json.loads(row["safe_result"]), extra_secrets=private).value if row["safe_result"] else None
                 return json.loads(row["payload"]), result
         return None, None
 
@@ -705,18 +829,32 @@ class SecurityCore:
                 return []
             try:
                 manifest = self._manifest(session)
-            except (ValueError, ValidationError):
+                live = live_delegation(self, c, session, now())
+            except (SocError, ValueError, ValidationError):
                 return []
             return [{**tool_definition(rule.name, mcp=True), "requires_approval": rule.require_approval}
                     for rule in manifest.rules if rule.kind == "tool" and rule.name in TOOL_MODELS
                     and session["approved_task"] in rule.tasks
+                    and self._has_visible_resource(rule, live)
                     and (rule.name != STORE_CATALOG_LOOKUP or self.settings.catalogue_url)]
+
+    def _has_visible_resource(self, rule, live):
+        if live is None:
+            return not rule.delegated_scopes and any(not protected_resource(self, rule.kind, rule.name, target)
+                                                     for target in rule.targets)
+        grant = live.record.grant
+        needed = TOOL_SCOPES[rule.name]
+        return (needed in grant.scopes and needed in rule.delegated_scopes
+                and any(resource is not None and resource.end_user_id == grant.end_user_id and needed in resource.scopes
+                        for resource in (self.settings.delegation_resources.get(f"{rule.name}:{target}")
+                                         for target in rule.targets)))
 
     def mcp_tools_for_lease(self, principal, session_id, name=None):
         with self.db.read_store() as c:
             c.begin_snapshot()
             session = self._session(c, principal.agent_id, session_id)
-            if not self._principal_active(c, principal) or not session or session["status"] != "active" or session["expires_at"] <= now():
+            if (not self._principal_active(c, principal) or not session or session["status"] != "active"
+                    or session["expires_at"] <= now() or is_delegated(session)):
                 return None, []
             try:
                 manifest = self._manifest(session)
@@ -741,7 +879,9 @@ class SecurityCore:
             session = self._session(c, principal.agent_id, data.session_id)
             if not self._principal_active(c, principal) or not session or session["status"] != "active" or session["expires_at"] <= now():
                 raise SocError("SESSION_NOT_AVAILABLE", 403)
-            if inspect_for_core(self, data.observation_id):
+            live = live_delegation(self, c, session, now())
+            private = (live.record.grant.end_user_id,) if live is not None else ()
+            if inspect_for_core(self, data.observation_id, extra_secrets=private):
                 raise SocError("SENSITIVE_METADATA_BLOCKED", 422)
             event_id = self.events.append(c, event_type="runtime.observation", source="runtime_sdk", actor_type="agent",
                 actor_id=principal.key_id, agent_id=principal.agent_id, session_id=session["session_id"], task_id=session["task_id"], policy_version=session["policy_version"],
@@ -756,7 +896,9 @@ class SecurityCore:
             session = self._session(c, principal.agent_id, data.session_id)
             if not self._principal_active(c, principal) or not session or session["status"] != "active" or session["expires_at"] <= now():
                 raise SocError("SESSION_NOT_AVAILABLE", 403)
-            inspection = inspect_dlp(self, data.content)
+            live = live_delegation(self, c, session, now())
+            private = (live.record.grant.end_user_id,) if live is not None else ()
+            inspection = inspect_dlp(self, data.content, extra_secrets=private)
             record = evidence(Source.SDK_INPUT, sensitive=bool(inspection.counts))
             taint = record.context_mask(session_mask(session))
             event_id = self.events.append(c, event_type="data.context_ingested", source="runtime_sdk", actor_type="service",

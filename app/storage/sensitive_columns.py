@@ -4,7 +4,7 @@ Migration 0011 and key maintenance use this registry to encrypt every non-null
 value. The repository exposes the original logical value for audit hashing.
 """
 
-SENSITIVE_COLUMNS = {
+SENSITIVE_COLUMNS_V0011 = {
     "agents": frozenset({"name", "integrations"}),
     "policies": frozenset({"manifest"}),
     "credentials": frozenset({"secret_digest"}),
@@ -26,3 +26,13 @@ SENSITIVE_COLUMNS = {
     "incidents": frozenset({"group_key"}),
     "incident_evidence": frozenset({"explanation"}),
 }
+
+
+SENSITIVE_COLUMNS_V0012 = {
+    **SENSITIVE_COLUMNS_V0011,
+    "decisions": SENSITIVE_COLUMNS_V0011["decisions"] | {"delegation_binding"},
+    "session_delegations": frozenset({"grant"}),
+}
+
+
+SENSITIVE_COLUMNS = SENSITIVE_COLUMNS_V0012

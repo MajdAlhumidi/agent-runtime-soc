@@ -9,6 +9,7 @@ import yaml
 from .actions import match_policy_rule, normalize_action
 from .audit import journal_tail_matches
 from .errors import SocError
+from .delegation import protected_resource
 from .governance import current_policy, inspect_manifest, manifest_from_row, rule_diff
 from .guardrails import inspect_for_core
 from .identity import require_capability
@@ -107,7 +108,7 @@ def _replay_result(core, repository, manifest, row, agent_id):
                 or event["event_type"] != "policy.decision" or event["agent_id"] != agent_id
                 or event["decision_id"] != row["decision_id"] or event["session_id"] != row["session_id"]
                 or event["policy_version"] != row["policy_version"] or details["action"] != row["name"]
-                or details["target"] != row["target"] or "audit_redaction" in details):
+                or details["target"] != row["target"] or "audit_redaction" in details or details.get("delegated") is True):
             return "unavailable"
         action = _replay_arguments(core, row, agent_id)
     except (ValueError, ValidationError, KeyError, TypeError, RecursionError):
@@ -115,7 +116,7 @@ def _replay_result(core, repository, manifest, row, agent_id):
     if action is None:
         return "unavailable"
     rule = match_policy_rule(manifest, row["approved_task"], kind=action.kind, name=action.name, target=action.target)
-    if rule is None:
+    if rule is None or rule.delegated_scopes or protected_resource(core, action.kind, action.name, action.target):
         return "would_deny"
     restriction = policy_restriction(rule, row["taint_mask"],
                                      outbound=external_egress(action.kind, action.name, action.target))
