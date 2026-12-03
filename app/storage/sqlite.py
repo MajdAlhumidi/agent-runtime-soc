@@ -2,6 +2,7 @@
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import sqlite3
+from threading import Lock
 
 from ..crypto import FIELD_OVERHEAD, FIELD_V1, TOKEN_BYTES, TOKEN_START, DataKeys, KeyCache, WrappedKeys
 from ..key_provider import INITIAL_LOCAL_KEY, KeyUnavailable, LocalKeyProvider, validate_key_id
@@ -82,6 +83,9 @@ class SQLiteEncryption:
             self._keys[tenant] = keys
         return keys
 
+    def clear_snapshot(self):
+        self._keys.clear()
+
     def seal(self, tenant, table, column, value):
         if value is None:
             return None
@@ -105,6 +109,47 @@ class SQLiteEncryption:
             self.keys(row[0])
 
 
+class SQLiteConnections:
+    """Keep a bounded set of idle connections for the running worker.
+
+    Each lease uses one connection exclusively and ends its snapshot before reuse.
+    Reader and writer connections have independent pools.
+    """
+
+    def __init__(self, open_connection):
+        self._open = open_connection
+        self.driver = sqlite3.connect
+        self._lock = Lock()
+        self._idle = {True: [], False: []}
+
+    @contextmanager
+    def lease(self, *, reader):
+        with self._lock:
+            available = self._idle[reader] if self._idle is not None else []
+            entry = available.pop() if available else None
+        connection, encryption = entry if entry is not None else self._open(shared=True)
+        reusable = False
+        try:
+            yield connection
+            if connection.in_transaction:
+                connection.rollback()
+            encryption.clear_snapshot()
+            with self._lock:
+                if self._idle is not None and len(self._idle[reader]) < 4:
+                    self._idle[reader].append((connection, encryption))
+                    reusable = True
+        finally:
+            if not reusable:
+                connection.close()
+
+    def close(self):
+        with self._lock:
+            idle, self._idle = self._idle, None
+        for bucket in idle.values():
+            for connection, _ in bucket:
+                connection.close()
+
+
 def register_live_views(connection):
     """Project the original SQL row shape with authenticated plaintext fields."""
     for table, protected in SENSITIVE_COLUMNS.items():
@@ -126,8 +171,8 @@ def register_ciphertext_guards(connection):
             f"OR length(NEW.{column})<{FIELD_OVERHEAD} OR substr(NEW.{column},1,{len(FIELD_V1)})!=X'{FIELD_V1.hex()}'))"
             for column in sorted(protected)
         )
-        for operation in ("INSERT", "UPDATE"):
-            connection.execute(f"""CREATE TRIGGER storage_{table}_sealed_{operation.lower()} BEFORE {operation}
+        for event, operation in (("insert", "INSERT"), ("update", "UPDATE OF " + ",".join(sorted(protected)))):
+            connection.execute(f"""CREATE TRIGGER storage_{table}_sealed_{event} BEFORE {operation}
                 ON {table} WHEN {invalid} BEGIN SELECT RAISE(ABORT,'FIELD_ENVELOPE_REQUIRED'); END""")
 
 

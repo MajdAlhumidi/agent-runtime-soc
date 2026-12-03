@@ -156,13 +156,14 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
                     await asyncio.wait_for(stop.wait(), timeout=0.5)
                 except TimeoutError:
                     pass
-        task = asyncio.create_task(detector_loop())
-        try:
-            yield
-        finally:
-            stop.set()
-            await task
-            app.state.tool_gateway.close()
+        with app.state.core.db.runtime_connections():
+            task = asyncio.create_task(detector_loop())
+            try:
+                yield
+            finally:
+                stop.set()
+                await task
+                app.state.tool_gateway.close()
     app = FastAPI(title="Agent Runtime SOC", version="0.2.0", lifespan=lifespan)
     app.state.core = SecurityCore(settings, broker=broker, key_provider=key_provider)
     app.state.settings = settings
