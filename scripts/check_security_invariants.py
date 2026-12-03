@@ -135,6 +135,20 @@ def check_broker_boundary(modules):
             raise ValueError(f"Credential dispatch moved ahead of the authorization check in {path}:{function}")
 
 
+def check_offline_evaluation(root, modules):
+    for path, module in modules.items():
+        for item in ast.walk(module):
+            imports = (item.module or "",) if isinstance(item, ast.ImportFrom) else (
+                tuple(name.name for name in item.names) if isinstance(item, ast.Import) else ()
+            )
+            if any(name == "eval" or name.startswith("eval.") for name in imports):
+                raise ValueError(f"Offline harness imported by the live runtime at {path}:{item.lineno}")
+    runner_path = "eval/runner.py"
+    runner = ast.parse((root / runner_path).read_text(encoding="utf-8"))
+    check_call({runner_path: runner}, runner_path, "run_cases", "_network_disabled", None)
+    check_call({runner_path: runner}, runner_path, "step", "_side_effect_delta", None)
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     modules = {path.relative_to(root).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
@@ -154,6 +168,7 @@ def main() -> int:
         check_statement_scope(modules["app/storage/statements.py"])
         check_shadow_evidence(modules["app/shadow.py"])
         check_broker_boundary(modules)
+        check_offline_evaluation(root, modules)
     except ValueError as exc:
         print(exc)
         return 1

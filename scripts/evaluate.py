@@ -1,20 +1,31 @@
-"""Measure local fixture results, with explicit denominators and no real customer data."""
+"""Run the versioned offline regression, optionally refreshing the legacy fixture."""
+import argparse
 import asyncio
 import json
 import math
 import statistics
+import sys
 import tempfile
 import time
 from pathlib import Path
-from demo_agents.provision import provision, demo_policy
-from demo_agents.python_sales import run as python_run
-from demo_agents.langchain_sales import run as langchain_run
-from runtime_sdk import RuntimeClient
-from tests.live_support import live_server
-from app.security import new_id, issue_key
+from eval.corpus import CorpusError, load_corpus
+from eval.report import markdown, summarize, violations
+from eval.runner import run_cases
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_CORPUS = ROOT / "eval" / "corpus-v1.jsonl"
+DEFAULT_JSON = ROOT / "docs" / "evaluation-results.json"
+DEFAULT_MARKDOWN = ROOT / "docs" / "evaluation-results.md"
 
 
 def evaluate(base, client, admin):
+    from app.security import issue_key, new_id
+    from demo_agents.langchain_sales import run as langchain_run
+    from demo_agents.provision import demo_policy, provision
+    from demo_agents.python_sales import run as python_run
+    from runtime_sdk import RuntimeClient
+
     cases = []
     def new_case(name, review, *, framework="python", budget=50000, policy=None):
         connection = provision(client,admin,base,name,framework,budget,policy)
@@ -135,17 +146,70 @@ def evaluate(base, client, admin):
              "min_ms":round(min(delays),2),"max_ms":round(max(delays),2)}}
 
 
-def main():
-    root=Path(__file__).resolve().parents[1]
-    (root/"data").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="soc-evaluation-",dir=root/"data") as tmp:
-        with live_server(Path(tmp)) as (base,client,admin):
-            report=evaluate(base,client,admin)
-    output=root/"docs"/"evaluation-results.json"
-    output.parent.mkdir(exist_ok=True)
-    output.write_text(json.dumps(report,indent=2)+"\n",encoding="utf-8")
-    print(json.dumps(report,indent=2))
+def _fraction(value):
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("Expected a fraction between zero and one") from None
+    if not 0 <= number <= 1:
+        raise argparse.ArgumentTypeError("Expected a fraction between zero and one")
+    return number
 
 
-if __name__=="__main__":
-    main()
+def _read_legacy():
+    previous = json.loads(DEFAULT_JSON.read_text(encoding="utf-8"))
+    return previous.get("legacy_fixture", previous)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS)
+    parser.add_argument("--output-json", type=Path, default=DEFAULT_JSON)
+    parser.add_argument("--output-md", type=Path, default=DEFAULT_MARKDOWN)
+    parser.add_argument("--recall-floor", type=_fraction, default=0.90)
+    parser.add_argument("--fpr-ceiling", type=_fraction, default=0.05)
+    parser.add_argument("--check-corpus", action="store_true", help="Validate the complete corpus without executing it")
+    parser.add_argument("--refresh-legacy", action="store_true", help="Rerun the separate, local loopback fixture")
+    args = parser.parse_args(argv)
+    try:
+        corpus = load_corpus(args.corpus)
+        if args.check_corpus:
+            print(f"Corpus v1: {len(corpus.cases)} distinct workflows · SHA-256 {corpus.sha256}")
+            return 0
+        legacy = _read_legacy()
+        with tempfile.TemporaryDirectory(prefix="soc-evaluation-") as folder:
+            directory = Path(folder)
+            if args.refresh_legacy:
+                from tests.live_support import live_server
+
+                (directory / "legacy").mkdir()
+                with live_server(directory / "legacy") as (base, client, admin):
+                    legacy = evaluate(base, client, admin)
+            observations = run_cases(corpus.cases, db_dir=directory)
+        report = summarize(observations, corpus_sha256=corpus.sha256)
+        problems = violations(report, recall_floor=args.recall_floor, fpr_ceiling=args.fpr_ceiling)
+        report["gate"] = {"recall_floor": args.recall_floor, "fpr_ceiling": args.fpr_ceiling,
+                          "passed": not problems, "violations": problems}
+        args.output_json.parent.mkdir(parents=True, exist_ok=True)
+        args.output_md.parent.mkdir(parents=True, exist_ok=True)
+        args.output_json.write_text(json.dumps({"legacy_fixture": legacy, "evaluation": report}, indent=2) + "\n",
+                                    encoding="utf-8", newline="\n")
+        args.output_md.write_text(markdown(report, legacy), encoding="utf-8", newline="\n")
+    except CorpusError as exc:
+        print(f"Corpus validation failed: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        # Exceptions can carry fixture payloads and authentication data.
+        print(f"Evaluation could not complete ({type(exc).__name__}).", file=sys.stderr)
+        return 2
+    totals = report["overall"]
+    print(f"Evaluated {totals['cases']} cases. Gate {'passed' if not problems else 'failed'}.")
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    for observation in (item for item in observations if item.violations):
+        print(f"{observation.id}: {', '.join(observation.violations)}", file=sys.stderr)
+    return int(bool(problems))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

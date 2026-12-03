@@ -202,7 +202,7 @@ Pop-Location
 .\.venv\Scripts\python.exe .\scripts\backup_sqlite.py --verify-only
 ```
 
-The UI smoke command uses locally installed Chrome by default, an isolated database and synthetic credentials. GitHub Actions runs the browser suite with Node 22 and Playwright Chromium, then exercises Docker readiness, the synthetic approval demo and WAL backup permissions on Ubuntu. The backup verification command checks the V2 database selected by `SOC_DB_PATH`. Its default path is `data/soc.sqlite3`. Evaluation writes `docs/evaluation-results.json` with fixture case counts, linked decisions and outcomes, and local HTTP latency. [Security review](docs/SECURITY_REVIEW.md) · [V2 architecture](docs/V2_ARCHITECTURE.md)
+The UI smoke command uses locally installed Chrome by default, an isolated database and synthetic credentials. GitHub Actions runs the browser suite with Node 22 and Playwright Chromium, then exercises Docker readiness, the synthetic approval demo and WAL backup permissions on Ubuntu. The backup verification command checks the V2 database selected by `SOC_DB_PATH`. Its default path is `data/soc.sqlite3`. Evaluation runs the published synthetic regression corpus and writes JSON and Markdown with per-category counts, Wilson intervals and offline gateway latency. The previous eight review fixtures are retained as a separate series. See the [evaluation results and limits](docs/evaluation-results.md). [Security review](docs/SECURITY_REVIEW.md) · [V2 architecture](docs/V2_ARCHITECTURE.md)
 
 ## Optional external model and analyst
 

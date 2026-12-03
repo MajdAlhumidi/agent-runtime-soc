@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Phase 1.3 offline control evaluation
+
+- Added a hand-structured, versioned corpus for policy enforcement, data protection, authorization, replay and hard-benign workflows.
+- Run through isolated FastAPI fixtures with network calls blocked, separate advisory detector signals and side-effect assertions for denied and held operations.
+- Added per-category confusion matrices, Wilson intervals, latency evidence and the CI recall and false-positive rate gate. The prior review fixture remains a separate series.
+
 ### Phase 1.2 credential brokering and egress isolation
 
 - Added tenant-scoped reference storage in migration `0004`, environment and file lease providers, and a Vault adapter boundary.
