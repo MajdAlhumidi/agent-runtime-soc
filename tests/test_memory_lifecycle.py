@@ -17,7 +17,7 @@ from app.crypto import is_envelope
 from app.gateways import memory
 from app.main import create_app
 from app import memory_provenance
-from app.schemas import MEMORY_TTL_DEFAULT
+from app.schemas import MEMORY_TTL_DEFAULT, SessionCreate
 from app.security import canonical_json
 from app.storage import migrations
 from app.storage.sensitive_columns import SENSITIVE_COLUMNS
@@ -173,6 +173,31 @@ def test_production_requires_memory_proof_for_existing_sessions(environment, mon
     protected = client.post("/admin/sessions", headers=admin, json=request).raise_for_status().json()
     assert protected["reused"] and protected["session_id"] == sid
     assert operate(client, with_lease(auth, protected), sid, "production-proof")["result"]["value"] == PRIVATE
+
+
+def test_memory_rechecks_lease_binding_after_claim(environment, monkeypatch):
+    client, admin, core = environment
+    actor = core.authenticate_admin(admin["Authorization"])
+    agent, auth = register(client, admin, agent_policy=memory_policy())
+    request = {"agent_id": agent["agent_id"], "approved_task": "sales", "budget_limit": 100,
+               "external_conversation_id": "memory-bind-race", "reuse_active": True}
+    original = core.create_session(SessionCreate.model_validate(request), actor)
+    sid = original["session_id"]
+    assert operate(client, auth, sid, "race-bind-seed", "write", value=PRIVATE)["result"]
+    authorize = core.authorize
+    issued = []
+
+    def bind_after_claim(principal, action, **kwargs):
+        decision = authorize(principal, action, **kwargs)
+        if action.request_id == "race-bind-read" and decision.dispatch:
+            issued.append(core.create_session(SessionCreate.model_validate({**request, "bind_memory": True}), actor))
+        return decision
+
+    monkeypatch.setattr(core, "authorize", bind_after_claim)
+    raced = operate(client, auth, sid, "race-bind-read")
+    assert raced["outcome"]["reason_code"] == "EXECUTION_CONTEXT_CHANGED" and raced["result"] is None
+    assert issued[0]["session_id"] == sid
+    assert operate(client, with_lease(auth, issued[0]), sid, "race-bind-valid")["result"]["value"] == PRIVATE
 
 
 def test_obo_namespace_and_scope_are_issuer_bound(environment):

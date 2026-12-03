@@ -571,7 +571,8 @@ def check_memory_boundaries(modules):
     read_evidence = find_call(modules[gate], "_read", "evidence", None)
     if read_evidence is None or ast.unparse(read_evidence.args[0]) != "Source.MEMORY_READ":
         raise ValueError("Released memory must use the server's memory-read taint source")
-    check_call(modules, "app/core.py", "authorize", "memory_lease_matches", None)
+    for method in ("authorize", "_claimed_row", "read_outcome"):
+        check_call(modules, "app/core.py", method, "memory_lease_matches", None)
     check_call(modules, gate, "_write", "write_attribution", None)
     check_call(modules, "app/memory_provenance.py", "memory_lease_matches", "hmac.compare_digest", None)
     catalog = next(node for node in modules["app/storage/statements.py"].body
