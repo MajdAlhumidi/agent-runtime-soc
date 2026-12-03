@@ -53,6 +53,15 @@ candidate policy attached, run `python scripts/benchmark_gateway.py --strict --s
 The mock completions must still dispatch through the effective policy. The
 report must also record one hypothetical denial for each completion.
 
+Run `python scripts/benchmark_gateway.py --strict --sequence` and
+`python scripts/benchmark_gateway.py --strict --sequence --shadow` for the
+maximum bounded sequence workload. Each timed completion sees 64 prior
+gateway claims over the full 900-second window and evaluates four predicates
+per configured policy. A controlled clock advances the history window so the
+number of rows stays constant. The candidate denies hypothetically and the
+effective policy dispatches to the mock. These modes use the same 65 ms
+p95 ceiling and conservation checks as the stateless modes.
+
 [Repository CI](../.github/workflows/ci.yml) compares separate checkouts at
 the PR base and head, or the parent and head on a push to `main`, using one
 `ubuntu-24.04` runner and one Python environment. The JSON report is the
@@ -61,6 +70,6 @@ the PR base and head, or the parent and head on a push to `main`, using one
 `v*` tags. Run it against the release candidate ref before publishing, or
 call it from a release workflow as a required predecessor to publishing.
 It measures inside the candidate Docker image as the image's non-root user,
-with an isolated named volume and networking disabled. It measures both an
-effective-only run and a run with shadowing enabled. The
+with an isolated named volume and networking disabled. It measures stateless
+and full-window sequence workloads, each with and without Shadow. The
 `gateway-strict` artifact records the report and image ID.

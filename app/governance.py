@@ -23,6 +23,7 @@ def manifest_from_row(row, manifest_field="manifest", digest_field="digest"):
 def inspect_manifest(core, manifest):
     """Report supported adapter coverage without attempting any operation."""
     invalid, warnings = set(), set()
+    sequence_predicates = 0
     supported_models = {"soc-fixture-sales"}
     if core.settings.enable_external_llm:
         supported_models.add(core.settings.upstream_model)
@@ -39,8 +40,11 @@ def inspect_manifest(core, manifest):
             invalid.add("APPROVAL_MODE_UNSUPPORTED")
         if rule.kind == "tool" and rule.name == "discount_apply" and not rule.require_approval:
             warnings.add("DISCOUNT_WITHOUT_HUMAN_APPROVAL")
+        if rule.sequence_policy is not None:
+            sequence_predicates += len(rule.sequence_policy.predicates)
     return {"supported": not invalid, "errors": sorted(invalid), "warnings": sorted(warnings),
-            "rule_count": len(manifest.rules)}
+            "rule_count": len(manifest.rules),
+            **({"sequence_predicates": sequence_predicates} if sequence_predicates else {})}
 
 
 def current_policy(c, agent_id):

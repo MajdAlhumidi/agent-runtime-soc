@@ -64,6 +64,10 @@ versions. Event cursors and verification fields retain their historical values.
    event order, payload bytes, chain fields and head are preserved.
    The next append respects the legacy SQLite sequence high-water mark.
 
+For migration `0008`, see [sequence history upgrade and recovery](sequence-policy.md#migration-and-recovery).
+It populates a covering index from retained gateway events and preserves the
+original audit bytes.
+
 For a V1 database without an audit checkpoint, keep a protected copy with
 SQLite's online backup API. Before relying on a journal-verified backup,
 start the last compatible V2 release on a separate copy to establish the

@@ -34,6 +34,7 @@ The categories are spoofing (S), tampering (T), repudiation (R), information dis
 
 ## Pilot acceptance and residual risk
 
+- A sequence threshold uses committed gateway evidence scoped to the tenant, agent and conversation or lease. Test rollover and concurrent claims. Monitor high-volume scopes for fail-closed history overflow. See [sequence policy limits](sequence-policy.md#limits).
 - Document the owned agent network and confirm the exact allowlisted read-only path with a mock destination. Start with one private instance per company.
 - Review the approved task, role mappings, key rotation, operator separation and deployment-approved data classes. Preserve stable operation identities during lease rollover.
 - Verify denied, approval-required, expired and frozen states against an independent record of permitted fixture calls. Confirm audit failure cannot release an unaudited `ALLOW`.

@@ -330,6 +330,45 @@ def check_provenance_boundaries(modules):
     print("Provenance is server-attributed and audit-linked, and effective and shadow policies share the taint evaluator")
 
 
+def check_sequence_boundaries(modules):
+    registrations = migration_registrations(modules)
+    if len(registrations) < 8 or (ast.literal_eval(registrations[7].elts[0]),
+                                 ast.unparse(registrations[7].elts[2])) != ("0008", "v0008.apply"):
+        raise ValueError("Sequence history must follow the versioned provenance migration")
+
+    core_path = "app/core.py"
+    core = modules[core_path]
+    authorizer = next(node for node in ast.walk(core)
+                      if isinstance(node, ast.FunctionDef) and node.name == "authorize")
+    transaction = next((node for node in authorizer.body if isinstance(node, ast.With)
+                        and ast.unparse(node.items[0].context_expr) == "self.db.write_store()"), None)
+    evaluation = find_call(core, "authorize", "history.evaluate", None)
+    binding = find_call(core, "authorize", "binding_matches", None)
+    if transaction is None or evaluation is None or binding is None or not {evaluation, binding} <= set(ast.walk(transaction)):
+        raise ValueError("Sequence evaluation and binding must run inside the claim transaction")
+    if not evaluation.lineno < binding.lineno < min(statement_line(authorizer, statement) for statement in (
+            "AVAILABLE_BOUND_APPROVAL", "CHARGE_ACTIVE_SESSION", "CONSUME_APPROVAL", "ALLOW_DECISION")):
+        raise ValueError("Sequence must restrict actions before approvals, budget charges and claims")
+
+    check_call(modules, core_path, "approve", "binding_matches", None)
+    check_call(modules, "app/shadow.py", "_candidate_result", "history.evaluate", None)
+    for function, classifier in (("_decision_event", "decision_steps"), ("finish", "outcome_steps")):
+        append = find_call(core, function, "self.events.append", None)
+        if append is None or not any(keyword.arg == "sequence_steps" and isinstance(keyword.value, ast.Call)
+                                     and ast.unparse(keyword.value.func) == f"self.events.{classifier}" for keyword in append.keywords):
+            raise ValueError("Only authoritative decision and outcome classifiers may project gateway history")
+    events = modules["app/events.py"]
+    append = next(node for node in ast.walk(events) if isinstance(node, ast.FunctionDef) and node.name == "append")
+    if statement_line(append, "INSERT_SEQUENCE_EVENT") >= check_call(modules, "app/events.py", "append", "append_integrity", None):
+        raise ValueError("Sequence history must be projected on the event committed by the journal")
+
+    history = modules["app/sequence_policy.py"]
+    read = find_call(history, "evaluate", "self._repository.run", None)
+    if read is None or ast.unparse(read.args[0]) != "Statement.SEQUENCE_HISTORY" or ast.unparse(read.args[1].elts[-1]) != "MAX_HISTORY_EVENTS + 1":
+        raise ValueError("Sequence history must use the bounded tenant repository lookup")
+    print("Sequence history is bounded, audit-linked and checked before live claims and approval consumption")
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     modules = {path.relative_to(root).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
@@ -353,6 +392,7 @@ def main() -> int:
         check_versioned_audit(root, modules)
         check_dlp_boundaries(modules)
         check_provenance_boundaries(modules)
+        check_sequence_boundaries(modules)
     except ValueError as exc:
         print(exc)
         return 1

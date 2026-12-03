@@ -7,6 +7,7 @@ from .governance import _base, manifest_from_row, require_shadow_binding, requir
 from .identity import require_capability
 from .provenance import external_egress, labels, policy_restriction
 from .security import now
+from .sequence_policy import SequenceHistory
 from .storage.statements import Statement
 
 
@@ -50,19 +51,22 @@ def stop_candidate(core, operator, agent_id, change_id):
             details={"candidate_version": change_id})
 
 
-def _candidate_result(manifest, approved_task, action, mask):
+def _candidate_result(manifest, approved_task, action, mask, history):
     rule = match_policy_rule(manifest, approved_task, kind=action.kind, name=action.name, target=action.target)
     if rule is None:
         return "would_deny"
     restriction = policy_restriction(rule, mask, outbound=external_egress(action.kind, action.name, action.target))
     if restriction is not None and restriction.decision == "DENY":
         return "would_deny"
-    if restriction is not None or rule.require_approval:
+    sequence = history.evaluate(rule.sequence_policy)
+    if sequence is not None and sequence.decision == "DENY":
+        return "would_deny"
+    if sequence is not None or restriction is not None or rule.require_approval:
         return "would_require_approval"
     return "would_allow"
 
 
-def record_evaluation(core, repository, session, action, decision):
+def record_evaluation(core, repository, session, action, decision, *, history=None):
     """Observe an eligible first decision. The return path has no authority."""
     candidate = repository.run(
         Statement.ACTIVE_POLICY_SHADOW, (decision["agent_id"], session["policy_version"])
@@ -78,7 +82,7 @@ def record_evaluation(core, repository, session, action, decision):
     except (SocError, TypeError):
         result = "unavailable"
     else:
-        result = _candidate_result(manifest, session["approved_task"], action, mask)
+        result = _candidate_result(manifest, session["approved_task"], action, mask, history or SequenceHistory(repository, session))
     core.events.append(repository, event_type="policy.shadow_evaluated", source="policy_shadow",
         actor_type="service", agent_id=decision["agent_id"], decision_id=decision["decision_id"],
         policy_version=session["policy_version"], dedup_key=f"shadow:{decision['decision_id']}",

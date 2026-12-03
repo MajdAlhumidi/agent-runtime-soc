@@ -18,8 +18,12 @@ type ResponseRecord={response_id:string;agent_id:string;session_id:string;decisi
 type Posture={generated_at:number;summary:{registered_agents:number;agents_with_gateway_evidence:number;active_agent_credentials:number;expiring_agent_credentials:number;content_blocks:number;executed_responses:number;active_operator_credentials:number;enabled_response_policies:number};controls:Control[];agents:PostureAgent[];journal:{status:string;event_count:number;baseline_seq:number;last_seq:number;scope:string;writes_blocked:boolean};responses:ResponseRecord[];risks:{id:string;exposure:string;disposition:string;control:string}[];limitations:string[]};
 type JournalVerification={status:string;checked_events:number;last_seq:number;baseline_seq:number;head_digest:string;first_inconsistent_seq:number|null;reason_code:string;verified_at:number;writes_blocked:boolean};
 type TaintEffect='deny'|'require_approval';
+type SequencePredicate={window_seconds:number;steps:string[];effect:TaintEffect}&(
+  {predicate:'ordered'}|{predicate:'count';at_least:number}
+);
 type PolicyRule={kind:string;name:string;targets:string[];tasks:string[];cost_units:number;require_approval:boolean;schema_version:number;
-  taint_conditions?:{when_all:TaintLabel[];effect:TaintEffect}[];lethal_trifecta?:TaintEffect};
+  taint_conditions?:{when_all:TaintLabel[];effect:TaintEffect}[];lethal_trifecta?:TaintEffect;
+  sequence_policy?:{schema_version:1;predicates:SequencePredicate[]}};
 type PolicyManifest={schema_version:number;rules:PolicyRule[]};
 type RuleChange={kind:string;name:string;change:string;before:PolicyRule|null;after:PolicyRule|null};
 type PolicyVersion={version:number;digest:string;created_at:number;policy:PolicyManifest|null;validation:PolicyValidation};
@@ -145,6 +149,10 @@ export function PostureView(props:SharedProps & {onOpenEvent:(id:string)=>void})
 function RuleFacts({rule}:{rule:PolicyRule|null}){
   if(!rule)return <span className="muted-text">Not in policy</span>;
   return <div className="rule-facts"><span>Targets: {rule.targets.join(', ')}</span><span>Tasks: {rule.tasks.join(', ')}</span><span>Cost: {rule.cost_units} credits</span><span>Approval: {rule.require_approval?'required':'not required'}</span>
+    {rule.sequence_policy?.predicates.map((predicate,index)=><span key={index}>
+      {predicate.predicate==='ordered'?predicate.steps.map(label).join(' → '):`At least ${predicate.at_least} of ${predicate.steps.map(label).join(' or ')}`}
+      {' within '}{predicate.window_seconds}{' s → '}{label(predicate.effect)}
+    </span>)}
     {rule.taint_conditions?.map((condition,index)=><span key={index}>{condition.when_all.map(label).join(' + ')} → {label(condition.effect)}</span>)}
     {rule.lethal_trifecta&&<span>Outbound trifecta → {label(rule.lethal_trifecta)}</span>}
   </div>;

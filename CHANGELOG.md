@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Phase 2.3 sequence policies
+
+- Add versioned ordered and count predicates with bounded history, transactional enforcement, and continuity across conversation leases.
+- Bind approvals to matching evidence and evaluate candidate sequences against the same snapshot. Show predicates in governance diffs.
+- Add covering history index migration `0008`, a verified WAL restore test, and full-window strict benchmarks in both live and Shadow modes. See the [sequence policy guide](docs/sequence-policy.md).
+
 ### Phase 2.2 provenance and taint
 
 - Record server-derived provenance for protected input, output, memory, and SDK ingestion. Preserve conversation taint across lease renewal in migration `0007`.

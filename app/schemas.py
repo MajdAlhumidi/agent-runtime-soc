@@ -2,6 +2,7 @@ from typing import Annotated, Literal
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, model_validator
 from .security import canonical_json
 from .guardrails import validate_identifier
+from .sequence_policy import SequencePolicy
 
 
 Identifier = Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$"), AfterValidator(validate_identifier)]
@@ -44,6 +45,7 @@ class PolicyRule(Contract):
     # Omitted values preserve existing manifest and candidate digests.
     taint_conditions: list[TaintCondition] = Field(default_factory=list, max_length=3, exclude_if=lambda value: not value)
     lethal_trifecta: TaintEffect | None = Field(default=None, exclude_if=lambda value: value is None)
+    sequence_policy: SequencePolicy | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PolicyManifest(Contract):

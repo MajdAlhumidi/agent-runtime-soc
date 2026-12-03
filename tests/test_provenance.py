@@ -384,8 +384,10 @@ def test_populated_0007_upgrade_and_wal_restore_preserve_audit_and_conversation(
                               agent_id="legacy-agent", session_id="legacy-session", details={"direction": "input"})
     rollback = tmp_path / "rollback.sqlite3"
     before = journal_identity(backup_database(path, rollback))
-    database.initialize()
-    database.initialize()
+    with monkeypatch.context() as phase_22:
+        phase_22.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[:7])
+        database.initialize()
+        database.initialize()
     assert journal_identity(verify_audit_cli(path)) == before
     with database.read() as connection:
         assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0007"

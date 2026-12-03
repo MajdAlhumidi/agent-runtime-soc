@@ -169,12 +169,14 @@ try {
   const memoryRule=candidate.rules.find(rule=>rule.name==='memory_write');
   memoryRule.tasks=['support'];
   memoryRule.taint_conditions=[{when_all:['sensitive'],effect:'deny'}];
+  memoryRule.sequence_policy={schema_version:1,predicates:[{predicate:'ordered',steps:['memory_read'],window_seconds:120,effect:'deny'}]};
   await page.getByTestId('policy-editor').fill(JSON.stringify(candidate,null,2));
   await page.getByTestId('create-policy-draft').click();
   const change=page.getByTestId('policy-change');
   await change.getByText('Awaiting a different operator credential.').waitFor();
   await change.getByText('Rule changes (1)',{exact:true}).waitFor();
   assert.match(await change.innerText(),/memory write/i);
+  await change.getByText(/memory read within 120 s.*deny/i).waitFor();
   await change.getByText('sensitive → deny',{exact:true}).waitFor();
   await change.getByRole('button',{name:'Evaluate in shadow'}).click();
   const selectedCandidate=page.getByTestId('selected-shadow-candidate');

@@ -43,6 +43,13 @@ class Statement(Enum):
     INSERT_EVENT = """INSERT INTO events(tenant_id,seq,event_id,dedup_key,occurred_at,event_type,agent_id,session_id,decision_id,payload)
         SELECT ?1,MAX(last_seq,sequence_floor)+1,?2,?3,?4,?5,?6,?7,?8,?9 FROM audit_checkpoint
         WHERE tenant_id=?1 AND singleton=1"""
+    INSERT_SEQUENCE_EVENT = """INSERT INTO events(tenant_id,seq,event_id,dedup_key,occurred_at,event_type,
+        agent_id,session_id,decision_id,payload,sequence_scope,sequence_steps)
+        SELECT ?1,MAX(last_seq,sequence_floor)+1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11 FROM audit_checkpoint
+        WHERE tenant_id=?1 AND singleton=1"""
+    SEQUENCE_HISTORY = """SELECT seq,occurred_at,sequence_steps FROM events
+        WHERE tenant_id=?1 AND agent_id=?2 AND sequence_scope=?3 AND sequence_steps>0
+        AND occurred_at BETWEEN ?4 AND ?5 ORDER BY occurred_at DESC,seq DESC LIMIT ?6"""
     EVENT_BY_ID = "SELECT seq,payload FROM events WHERE tenant_id=?1 AND event_id=?2"
     EVENTS_DESC = "SELECT seq,payload FROM events WHERE tenant_id=?1 AND seq>?2 ORDER BY seq DESC LIMIT ?3"
 
@@ -85,8 +92,8 @@ class Statement(Enum):
     SESSION_BY_ID = "SELECT * FROM sessions WHERE tenant_id=?1 AND session_id=?2"
     SET_SESSION_STATUS = "UPDATE sessions SET status=?2 WHERE tenant_id=?1 AND session_id=?3"
     SESSION_BUDGET = "SELECT budget_limit,budget_used FROM sessions WHERE tenant_id=?1 AND session_id=?2"
-    INSERT_DECISION = """INSERT INTO decisions(tenant_id,decision_id,agent_id,session_id,task_id,request_id,fingerprint,policy_version, kind,name,target,review_json,decision,reason_code,state,created_at,updated_at,dlp_version,taint_mask,taint_relevance)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)"""
+    INSERT_DECISION = """INSERT INTO decisions(tenant_id,decision_id,agent_id,session_id,task_id,request_id,fingerprint,policy_version, kind,name,target,review_json,decision,reason_code,state,created_at,updated_at,dlp_version,taint_mask,taint_relevance,sequence_binding)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)"""
     REFUND_SESSION_BUDGET = "UPDATE sessions SET budget_used=budget_used-?2 WHERE tenant_id=?1 AND session_id=?3"
     DENY_UNCLAIMED_DECISION = """UPDATE decisions SET decision='DENY',reason_code=?2,state='denied',cost_units=0,updated_at=?3
         WHERE tenant_id=?1

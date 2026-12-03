@@ -59,10 +59,10 @@ class ToolGateway:
             # A timeout is not evidence of a successful or failed external action.
             # The local synthetic transaction was rolled back; no automatic redispatch occurs.
             with self.core.db.write_store() as c:
-                row, _, _ = self.core._claimed_row(c, principal, decision.decision_id)
+                row, _, session = self.core._claimed_row(c, principal, decision.decision_id)
                 outcome = ToolOutcome(decision_id=row["decision_id"], request_id=row["request_id"], status="UNKNOWN",
                     reason_code="TOOL_TIMEOUT", duration_ms=int((time.monotonic()-start)*1000))
-                response["outcome"] = self.core.finish(c, row, outcome)
+                response["outcome"] = self.core.finish(c, row, outcome, session=session)
             response["decision"]["state"] = "unknown"
             return response
 

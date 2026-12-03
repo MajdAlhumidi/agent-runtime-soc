@@ -32,9 +32,10 @@ jobs:
           docker image inspect --format '{{.Id}}' "$image" > "$RUNNER_TEMP/gateway-image-id.txt"
           volume="$(docker volume create)"
           trap 'docker volume rm "$volume" >/dev/null' EXIT
-          for mode in effective shadow; do
+          for mode in effective shadow sequence sequence-shadow; do
             flags=()
-            if [ "$mode" = shadow ]; then flags+=(--shadow); fi
+            if [[ "$mode" == *sequence* ]]; then flags+=(--sequence); fi
+            if [[ "$mode" == *shadow* ]]; then flags+=(--shadow); fi
             docker run --rm --network none \
               --volume "$volume:/app/data" \
               --mount "type=bind,src=$GITHUB_WORKSPACE/scripts/benchmark_gateway.py,dst=/app/scripts/benchmark_gateway.py,readonly" \

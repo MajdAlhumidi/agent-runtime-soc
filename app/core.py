@@ -22,6 +22,7 @@ from .schemas import (ActionRequest, AgentCreate, AgentSecurityContext, PolicyDe
                       PolicyManifest, SessionCreate, ToolOutcome, RuntimeObservation)
 from .security import (bearer, canonical_json, fingerprint, issue_key,
                        new_id, now, secret_digest, split_key)
+from .sequence_policy import SequenceHistory, binding_matches
 from .storage.statements import Statement
 
 
@@ -294,28 +295,31 @@ class SecurityCore:
             action_fingerprint=row["fingerprint"], approval_id=row["approval_id"], cost_units=row["cost_units"],
             budget_remaining=session["budget_limit"] - session["budget_used"], replayed=replayed)
 
-    def _decision_event(self, c, row, principal, session, *, shadow_action=None, intake=None):
+    def _decision_event(self, c, row, principal, session, *, shadow_action=None, history=None, intake=None):
+        if shadow_action is not None:
+            # A candidate-only rule can load history here. It sees the same
+            # pre-decision steps as the effective rule even for this first claim.
+            record_evaluation(self, c, session, shadow_action, row, history=history)
         event_id = self.events.append(c, event_type="policy.decision", source="security_core", actor_type="agent", actor_id=principal.key_id,
             agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"], request_id=row["request_id"],
             decision_id=row["decision_id"], policy_version=row["policy_version"], decision=row["decision"], reason_code=row["reason_code"],
+            sequence_session=session, sequence_steps=self.events.decision_steps(row),
             details={"kind": row["kind"], "action": row["name"], "target": row["target"], "state": row["state"],
                      "approval_id": row["approval_id"], "cost_units": row["cost_units"],
                      **self.events.provenance_details(row["taint_mask"], intake)})
         if intake is not None:
             store_evidence(c, session, intake, event_id)
-        if shadow_action is not None:
-            record_evaluation(self, c, session, shadow_action, row)
         return event_id
 
     def _create_decision(self, c, principal, session, action, digest, *, decision, reason, state,
-                         permitted=False, intake=None, relevance=ALL_TAINT):
+                         permitted=False, intake=None, relevance=ALL_TAINT, sequence_binding=None):
         decision_id = new_id()
         taint = session_mask(session)
         c.run(Statement.INSERT_DECISION,
             (decision_id, principal.agent_id, session["session_id"], session["task_id"], action.request_id, digest,
              session["policy_version"], action.kind, action.name, action.target if permitted else "unapproved",
              canonical_json(review_details(action) if permitted else {}), decision, reason, state, now(), now(),
-             session["dlp_version"], intake.context_mask(taint) if intake is not None else taint, relevance))
+             session["dlp_version"], intake.context_mask(taint) if intake is not None else taint, relevance, sequence_binding))
         return c.run(Statement.DECISION_BY_ID, (decision_id,)).fetchone()
 
     def record_dlp(self, c, row, inspection, operation, *, direction, reason, decision_event_id=None):
@@ -332,7 +336,8 @@ class SecurityCore:
                      "release_status": release_status,
                      **({"decision_event_id": decision_event_id} if decision_event_id else {})})
 
-    def _deny(self, c, principal, session, action, digest, existing, reason, *, inspection=None, shadow_action=None, intake=None):
+    def _deny(self, c, principal, session, action, digest, existing, reason, *, inspection=None, shadow_action=None,
+              history=None, intake=None):
         if existing is None:
             row = self._create_decision(c, principal, session, action, digest, decision="DENY", reason=reason, state="denied", intake=intake)
         else:
@@ -341,7 +346,7 @@ class SecurityCore:
             c.run(Statement.DENY_UNCLAIMED_DECISION,
                       (reason, now(), existing["decision_id"]))
             row = c.run(Statement.DECISION_BY_ID, (existing["decision_id"],)).fetchone()
-        event_id = self._decision_event(c, row, principal, session, shadow_action=shadow_action, intake=intake)
+        event_id = self._decision_event(c, row, principal, session, shadow_action=shadow_action, history=history, intake=intake)
         if inspection is not None:
             self.record_dlp(c, row, inspection, "block", direction="input", reason=reason, decision_event_id=event_id)
         if reason == "BUDGET_EXHAUSTED":
@@ -422,7 +427,8 @@ class SecurityCore:
                 rule = self._rule(session, action)
             except (ValidationError, ValueError):
                 return self._deny(c, principal, session, action, digest, existing, "INVALID_POLICY", intake=intake)
-            decision_evidence = {"shadow_action": action if existing is None else None, "intake": intake}
+            history = SequenceHistory(c, session)
+            decision_evidence = {"shadow_action": action if existing is None else None, "history": history, "intake": intake}
             if rule is None:
                 return self._deny(c, principal, session, action, digest, existing, "ACTION_NOT_PERMITTED", **decision_evidence)
             if action.kind == "llm" and action.target != FIXTURE_MODEL and not (
@@ -437,16 +443,25 @@ class SecurityCore:
             restriction = policy_restriction(rule, effective_taint, outbound=outbound)
             if restriction is not None and restriction.decision == "DENY":
                 return self._deny(c, principal, session, action, digest, existing, restriction.reason, **decision_evidence)
+            sequence = history.evaluate(rule.sequence_policy)
+            if sequence is not None and sequence.decision == "DENY":
+                return self._deny(c, principal, session, action, digest, existing, sequence.reason, **decision_evidence)
+            sequence_binding = sequence.binding if sequence is not None else None
+            if existing is not None and not binding_matches(existing["sequence_binding"], sequence_binding):
+                return self._deny(c, principal, session, action, digest, existing, "SEQUENCE_CONTEXT_CHANGED", **decision_evidence)
             cost = action_cost(action, rule.cost_units)
             first_decision = existing is None
-            approval_required = restriction is not None or rule.require_approval or dlp_operation == "require_approval"
+            approval_required = (sequence is not None or restriction is not None or rule.require_approval
+                                 or dlp_operation == "require_approval")
             pending_reason = "DLP_APPROVAL_REQUIRED" if dlp_operation == "require_approval" else "APPROVAL_REQUIRED"
             if restriction is not None:
                 pending_reason = restriction.reason
+            if sequence is not None:
+                pending_reason = sequence.reason
             if existing is None:
                 existing = self._create_decision(c, principal, session, action, digest, decision="REQUIRE_APPROVAL",
                     reason=pending_reason, state="pending", permitted=True, intake=intake,
-                    relevance=taint_relevance(rule, outbound=outbound))
+                    relevance=taint_relevance(rule, outbound=outbound), sequence_binding=sequence_binding)
             approval = None
             if approval_required:
                 approval = c.run(Statement.AVAILABLE_BOUND_APPROVAL,
@@ -501,9 +516,17 @@ class SecurityCore:
                     or not hmac.compare_digest(row["fingerprint"], expected_fingerprint)):
                 raise SocError("APPROVAL_CONTEXT_CHANGED", 409)
             try:
-                self._manifest(session)
+                manifest = self._manifest(session)
             except (ValidationError, ValueError):
                 raise SocError("INVALID_POLICY", 409) from None
+            rule = match_policy_rule(manifest, session["approved_task"], kind=row["kind"], name=row["name"], target=row["target"])
+            if rule is None:
+                raise SocError("APPROVAL_CONTEXT_CHANGED", 409)
+            sequence = SequenceHistory(c, session).evaluate(rule.sequence_policy)
+            if sequence is not None and sequence.decision == "DENY":
+                raise SocError("APPROVAL_CONTEXT_CHANGED", 409)
+            if not binding_matches(row["sequence_binding"], sequence.binding if sequence is not None else None):
+                raise SocError("APPROVAL_CONTEXT_CHANGED", 409)
             previous = c.run(Statement.PENDING_DECISION_APPROVAL,
                                  (decision_id, now())).fetchone()
             if previous:
@@ -553,7 +576,7 @@ class SecurityCore:
             active = bool(approval)
         return row, active, session
 
-    def finish(self, c, row, outcome: ToolOutcome, *, safe_result=None, provenance=None, record=None, session=None):
+    def finish(self, c, row, outcome: ToolOutcome, *, session, safe_result=None, provenance=None, record=None):
         if outcome.decision_id != row["decision_id"] or outcome.request_id != row["request_id"] or row["state"] != "claimed":
             raise SocError("OUTCOME_CONTEXT_INVALID", 409)
         payload = outcome.model_dump(mode="json")
@@ -570,7 +593,8 @@ class SecurityCore:
         event_id = self.events.append(c, event_type={"tool": "tool.outcome", "llm": "llm.outcome", "memory": "memory.outcome"}[row["kind"]],
             source="execution_gateway", actor_type="service", agent_id=row["agent_id"], session_id=row["session_id"],
             task_id=row["task_id"], request_id=row["request_id"], decision_id=row["decision_id"], policy_version=row["policy_version"],
-            reason_code=outcome.reason_code, details=details)
+            reason_code=outcome.reason_code, details=details,
+            sequence_session=session, sequence_steps=self.events.outcome_steps(row["name"], outcome))
         if record is not None:
             store_evidence(c, session, record, event_id)
         return payload

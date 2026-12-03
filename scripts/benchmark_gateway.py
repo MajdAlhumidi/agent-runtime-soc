@@ -1,5 +1,6 @@
 """Measure durable gateway overhead with a mock upstream and fresh WAL databases."""
 import argparse
+from contextlib import ExitStack
 import hmac
 from importlib.metadata import version
 import json
@@ -12,7 +13,7 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from time import perf_counter_ns
+from time import perf_counter_ns, time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -38,7 +39,7 @@ def percentiles(samples):
             for p in (50, 95, 99)}
 
 
-def provision(client, admin, *, shadow):
+def provision(client, admin, *, shadow, sequence, sequence_history_rows):
     rules = [
         {"kind": "tool", "name": "catalog_lookup", "targets": ["SKU-100"], "tasks": ["sales"], "cost_units": 1},
         {"kind": "tool", "name": "discount_apply", "targets": ["SKU-100"], "tasks": ["sales"], "cost_units": 3,
@@ -47,6 +48,8 @@ def provision(client, admin, *, shadow):
         {"kind": "memory", "name": "memory_read", "targets": ["demo_memory"], "tasks": ["sales"]},
         {"kind": "memory", "name": "memory_write", "targets": ["demo_memory"], "tasks": ["sales"]},
     ]
+    if sequence is not None:
+        rules[2]["sequence_policy"] = sequence
     response = client.post("/admin/agents", headers=admin, json={
         "name": "Fixture sales agent", "framework": "python",
         "integrations": ["mcp_stdio", "llm_proxy", "runtime_sdk"], "policy": {"rules": rules},
@@ -56,6 +59,11 @@ def provision(client, admin, *, shadow):
     if shadow:
         agent_path = f"/admin/agents/{agent['agent_id']}"
         candidate_rules = [rule for rule in rules if rule["kind"] != "llm"]
+        if sequence is not None:
+            predicates = [*sequence["predicates"][:-1], {"predicate": "count", "steps": ["claimed"],
+                "window_seconds": sequence["predicates"][0]["window_seconds"], "at_least": sequence_history_rows,
+                "effect": "deny"}]
+            candidate_rules.append({**rules[2], "sequence_policy": {"predicates": predicates}})
         draft = client.post(f"{agent_path}/policy-drafts", headers=admin, json={
             "expected_version": 1, "policy": {"rules": candidate_rules},
         })
@@ -72,7 +80,7 @@ def provision(client, admin, *, shadow):
     return {"Authorization": f"Bearer {agent['agent_token']}", "X-SOC-Session": response.json()["session_id"]}
 
 
-def measure(db_path, *, shadow):
+def measure(db_path, *, shadow, sequence):
     import httpx
     from fastapi.testclient import TestClient
     from app.config import Settings
@@ -108,9 +116,33 @@ def measure(db_path, *, shadow):
     provider_http = SimpleNamespace(Client=mock_client, RequestError=httpx.RequestError,
                                     TimeoutException=httpx.TimeoutException, HTTPStatusError=httpx.HTTPStatusError)
     app = create_app(settings)
-    with patch.object(llm, "httpx", provider_http), TestClient(app) as client:
-        headers = provision(client, admin, shadow=shadow)
-        for index in range(WARMUP + SAMPLES):
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(llm, "httpx", provider_http))
+        client = stack.enter_context(TestClient(app))
+        seed_count, sequence_rules = 0, None
+        if sequence:
+            from app import events, sequence_policy
+
+            seed_count = sequence_policy.MAX_HISTORY_EVENTS
+            window = sequence_policy.MAX_WINDOW_SECONDS
+            seconds_per_call = window / seed_count
+            first_sample = time() - (WARMUP + SAMPLES) * seconds_per_call
+            clock = [first_sample]
+            stack.enter_context(patch.object(events, "now", lambda: clock[0]))
+            stack.enter_context(patch.object(sequence_policy, "now", lambda: clock[0]))
+            predicates = [{"predicate": "ordered", "steps": [missing, "claimed", "claimed"],
+                           "window_seconds": window, "effect": "deny"}
+                          for missing in ("failed", "memory_read", "catalogue_read", "denied")]
+            require(len(predicates) == sequence_policy.MAX_PREDICATES, "Expected the maximum number of sequence predicates")
+            sequence_rules = {"predicates": predicates}
+
+        headers = provision(client, admin, shadow=shadow, sequence=sequence_rules,
+                            sequence_history_rows=seed_count)
+        for index in range(-seed_count, WARMUP + SAMPLES):
+            if sequence:
+                # One old claim expires per new call. The full window and maximum
+                # row count stay constant throughout the timed requests.
+                clock[0] = first_sample + index * seconds_per_call
             headers["X-SOC-Request-ID"] = f"phase0-perf-{index:04d}"
             start = perf_counter_ns()
             response = client.post("/v1/chat/completions", headers=headers, json=body)
@@ -119,7 +151,7 @@ def measure(db_path, *, shadow):
             decision_id = response.headers.get("X-SOC-Decision-ID")
             require(decision_id and decision_id not in decision_ids, "Missing or duplicate decision ID")
             decision_ids.add(decision_id)
-            require(len(provider_times) == index + 1, "Expected exactly one mock execution per completion")
+            require(len(provider_times) == seed_count + index + 1, "Expected exactly one mock execution per completion")
             if index >= WARMUP:
                 totals.append(elapsed)
                 overheads.append(elapsed - provider_times[-1])
@@ -129,7 +161,8 @@ def measure(db_path, *, shadow):
             report = client.get("/admin/shadow/report?group_by=tool", headers=admin)
             require(report.status_code == 200, "Shadow report unavailable")
             (row,) = report.json()["rows"]
-            require(row["would_deny"] == row["effective_allow"] == WARMUP + SAMPLES,
+            require(row["would_allow"] == seed_count and row["would_deny"] == WARMUP + SAMPLES
+                    and row["effective_allow"] == seed_count + WARMUP + SAMPLES,
                     "Shadow report did not record one hypothetical denial per effective ALLOW")
         with app.state.core.db.read() as connection:
             require(connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal", "SQLite WAL unavailable")
@@ -138,15 +171,21 @@ def measure(db_path, *, shadow):
             ).fetchone()
             outcomes = connection.execute("SELECT COUNT(*) FROM outcomes WHERE status='SUCCEEDED'").fetchone()[0]
             charged = connection.execute("SELECT budget_used FROM sessions").fetchone()[0]
-            require(decisions == outcomes == WARMUP + SAMPLES, "Durable decisions and outcomes are incomplete")
+            require(decisions == outcomes == seed_count + WARMUP + SAMPLES, "Durable decisions and outcomes are incomplete")
             require(charged == charge and charged > 0, "Session charge does not balance")
+            if sequence:
+                marks, first, last = connection.execute("SELECT COUNT(*),MIN(occurred_at),MAX(occurred_at) FROM events WHERE sequence_steps=1").fetchone()
+                require(marks == decisions and last - first == (marks - 1) * seconds_per_call,
+                        "Expected a uniformly spaced history of gateway claims")
     return {"samples": len(overheads), "warmup": WARMUP, "errors": 0,
             "overhead": percentiles(overheads), "end_to_end": percentiles(totals),
-            "mock_callback": percentiles(provider_times[WARMUP:]), "journal": "verified",
-            "decisions_and_outcomes": decisions, "shadow_enabled": shadow}
+            "mock_callback": percentiles(provider_times[seed_count + WARMUP:]), "journal": "verified",
+            "decisions_and_outcomes": decisions, "shadow_enabled": shadow,
+            **({"sequence_window_seconds": window, "sequence_history_rows": seed_count,
+                "sequence_predicates_per_policy": len(predicates)} if sequence else {})}
 
 
-def suite(repo, db_dir, revision, *, shadow=False):
+def suite(repo, db_dir, revision, *, shadow=False, sequence=False):
     if revision is None:
         revision = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     # Choose the checked-out implementation before importing the app.
@@ -154,7 +193,7 @@ def suite(repo, db_dir, revision, *, shadow=False):
     runs = []
     for _ in range(RUNS):
         with TemporaryDirectory(prefix="soc-gateway-perf-", dir=db_dir) as temporary:
-            runs.append(measure(Path(temporary) / "soc.sqlite3", shadow=shadow))
+            runs.append(measure(Path(temporary) / "soc.sqlite3", shadow=shadow, sequence=sequence))
     return {
         "revision": revision,
         "environment": {
@@ -174,9 +213,12 @@ def main():
     mode.add_argument("--baseline", type=Path, help="Clean reference checkout on the same runner")
     mode.add_argument("--strict", action="store_true", help="Require the nightly and pre-release budget")
     parser.add_argument("--shadow", action="store_true", help="Measure the candidate with policy shadowing enabled")
+    parser.add_argument("--sequence", action="store_true", help="Exercise full sequence windows and all predicates")
     parser.add_argument("--db-dir", type=Path, help="Parent of isolated, temporary SQLite directories")
     parser.add_argument("--revision", help="Image's source revision when running outside a Git worktree")
     args = parser.parse_args()
+    if args.sequence and args.baseline:
+        parser.error("--sequence compares with the strict budget only, without a legacy baseline")
 
     repo = args.repo.resolve(strict=True)
     baseline = None
@@ -187,7 +229,7 @@ def main():
             command.extend(("--db-dir", str(args.db_dir.resolve(strict=True))))
         baseline = json.loads(subprocess.check_output(command, cwd=base, text=True))
 
-    candidate = suite(repo, args.db_dir, args.revision, shadow=args.shadow)
+    candidate = suite(repo, args.db_dir, args.revision, shadow=args.shadow, sequence=args.sequence)
     if baseline is not None:
         require(baseline["environment"] == candidate["environment"], "Runner or dependency environment changed")
         relative_delta = 100 * (candidate["p95_ms"] / baseline["p95_ms"] - 1)

@@ -137,7 +137,7 @@ def test_populated_wal_upgrade_preserves_historical_rows_and_restores(tmp_path):
             ("0001", "baseline"), ("0002", "tenant_keys"), ("0003", "policy_shadowing"),
             ("0004", "credential_brokering"), ("0005", "audit_canonical_versioning"),
             ("0006", "dlp_policies"),
-            ("0007", "taint_provenance"),
+            ("0007", "taint_provenance"), ("0008", "sequence_history"),
         ]
 
     raw.initialize()
@@ -204,7 +204,7 @@ def test_additive_shadow_migration_preserves_populated_tenant_store(tmp_path, mo
         latest = projected_rows(connection, domain)
         ledger = latest.pop("schema_migrations")
         assert ledger[:2] == rows.pop("schema_migrations")
-        assert [row[1] for row in ledger[2:]] == ["0003", "0004", "0005", "0006", "0007"]
+        assert [row[1] for row in ledger[2:]] == ["0003", "0004", "0005", "0006", "0007", "0008"]
         assert latest == rows
         assert connection.execute("SELECT COUNT(*) FROM policy_shadow_candidates").fetchone()[0] == 0
     assert journal_identity(verify_database(before)) == initial_journal
