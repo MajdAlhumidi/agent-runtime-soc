@@ -519,7 +519,8 @@ def check_encryption_at_rest(root, modules):
     check_call(modules, "app/crypto.py", "open", "self._cipher.decrypt", None)
     probe = subprocess.run([sys.executable, "-m", "pytest", "-q",
                             "tests/test_encryption_at_rest.py::test_all_registered_fields_are_ciphertext",
-                            "tests/test_delegated_identity.py::test_migration_0012_encrypts_new_fields_and_restores_wal"],
+                            "tests/test_delegated_identity.py::test_migration_0012_encrypts_new_fields_and_restores_wal",
+                            "tests/test_memory_lifecycle.py::test_migration_0013_encrypts_new_provenance_and_restores_wal"],
                            cwd=root, timeout=90, check=False)
     if probe.returncode != 0:
         raise ValueError("Raw SQLite encryption coverage failed for the sensitive column registry")
@@ -552,6 +553,40 @@ def check_delegated_identity(modules):
     print("Delegation uses issuer grants and exact intersected resource authority at claim, approval and dispatch")
 
 
+def check_memory_boundaries(modules):
+    migrations = migration_registrations(modules)
+    if len(migrations) < 13 or (ast.literal_eval(migrations[12].elts[0]),
+                                ast.unparse(migrations[12].elts[2])) != ("0013", "v0013.apply"):
+        raise ValueError("Memory lifecycle requires migration 0013")
+    check_call(modules, "app/storage/migrations/v0013.py", "apply", "register_ciphertext_guards", None)
+    gate = "app/gateways/memory.py"
+    ordered = [check_call(modules, gate, "access", call, None) for call in (
+        "self.core.authorize", "self.core.db.write_store", "self.core._claimed_row",
+        "MemoryAddress.for_claim", "self.core.finish",
+    )]
+    if ordered != sorted(ordered):
+        raise ValueError("Memory access must revalidate a committed claim before deriving the namespace and recording its outcome")
+    for operation in ("_read", "_write"):
+        check_call(modules, gate, operation, "record_memory_signal", None)
+    read_evidence = find_call(modules[gate], "_read", "evidence", None)
+    if read_evidence is None or ast.unparse(read_evidence.args[0]) != "Source.MEMORY_READ":
+        raise ValueError("Released memory must use the server's memory-read taint source")
+    check_call(modules, "app/core.py", "authorize", "memory_lease_matches", None)
+    check_call(modules, gate, "_write", "write_attribution", None)
+    check_call(modules, "app/memory_provenance.py", "memory_lease_matches", "hmac.compare_digest", None)
+    catalog = next(node for node in modules["app/storage/statements.py"].body
+                   if isinstance(node, ast.ClassDef) and node.name == "Statement")
+    sql = {node.targets[0].id: ast.literal_eval(node.value) for node in catalog.body if isinstance(node, ast.Assign)}
+    for name in ("PUT_MEMORY", "LIVE_MEMORY", "DELETE_CURRENT_MEMORY"):
+        for required in ("tenant_id=?1", "agent_id=?2", "session_id=?3", "'memory_entries','namespace',?4",
+                         "'memory_entries','item_key',?5", "updated_at+"):
+            if required not in sql[name]:
+                raise ValueError(f"{name} must enforce the tenant, lease, namespace, key and TTL")
+    if "provenance_id=?11" not in sql["PUT_MEMORY"] or "provenance_id=?7" not in sql["DELETE_CURRENT_MEMORY"]:
+        raise ValueError("Memory refresh and delete must use revision checks")
+    print("Memory access uses a committed lease-bound claim, indexed expiry, revision checks and audit-linked taint")
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     modules = {path.relative_to(root).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
@@ -579,6 +614,7 @@ def main() -> int:
         check_parameter_policy_boundaries(modules)
         check_mcp_boundaries(modules)
         check_delegated_identity(modules)
+        check_memory_boundaries(modules)
         check_encryption_at_rest(root, modules)
     except (ValueError, subprocess.TimeoutExpired) as exc:
         print(exc)

@@ -3,6 +3,7 @@ import re
 from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from .schemas import ActionRequest, CatalogueArgs, DiscountArgs, MemoryArgs, Identifier, PolicyManifest, PolicyRule
+from .delegation import MEMORY_SCOPES, MEMORY_TARGET
 from .security import canonical_json
 
 
@@ -140,11 +141,16 @@ def normalize_action(action: ActionRequest, *, mcp_validator=None) -> ActionRequ
         if args["sku"] != action.target:
             raise ValueError("Target must match the validated SKU")
     elif action.kind == "memory":
-        if action.name not in {"memory_read", "memory_write"} or action.target != "demo_memory":
+        if action.name not in MEMORY_SCOPES or action.target != MEMORY_TARGET:
             raise ValueError("Unsupported memory operation")
         args = MemoryArgs.model_validate(action.arguments).model_dump(exclude_none=True)
-        if (action.name == "memory_write") != ("value" in args):
-            raise ValueError("Memory write requires a value; read accepts only a key")
+        action_keys = set(args) - {"key"}
+        if (action.name == "memory_write" and "value" not in action_keys
+                or action.name == "memory_read" and action_keys
+                or action.name == "memory_delete" and action_keys != {"if_revision"}):
+            raise ValueError("Invalid memory operation arguments")
+        if "value" in args:
+            args["value"].encode("utf-8")
     elif action.kind == "llm":
         if action.name != "chat_completions" or set(action.arguments) != {"body"}:
             raise ValueError("Unsupported completion operation")

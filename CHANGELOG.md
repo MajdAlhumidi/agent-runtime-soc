@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Phase 2.7b memory security
+
+- Bind memory to the tenant and session lease and require a lease proof for delegated access. Derive write provenance at the gateway and commit read taint before releasing values.
+- Add bounded read-time expiry, revision-checked refresh and delete, and attributable poisoning signals for triage. Extend the Runtime SDK to use the same endpoints.
+- Encrypt memory attribution in migration `0013` and verify key rotation, encrypted WAL recovery, and the canonical v1 audit chain. Add a strict delegated-memory benchmark. [Memory security](docs/memory-security.md)
+
 ### Phase 2.7a on-behalf-of identity
 
 - Bind end-user grants to trusted issuers and conversation leases. Apply the intersection of agent, user, and resource scopes before claims, with subject binding on single-use approvals and attenuated handoffs.

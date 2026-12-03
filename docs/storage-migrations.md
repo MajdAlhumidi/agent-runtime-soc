@@ -74,6 +74,8 @@ For migration `0011`, follow the [encrypted backfill and key recovery runbook](e
 
 For migration `0012`, follow the [delegated lease and restore runbook](on-behalf-of-identity.md#migration-and-recovery).
 
+For migration `0013`, follow the [memory upgrade and recovery procedure](memory-security.md#upgrade-and-recovery).
+
 For a V1 database without an audit checkpoint, keep a protected copy with
 SQLite's online backup API. Before relying on a journal-verified backup,
 start the last compatible V2 release on a separate copy to establish the

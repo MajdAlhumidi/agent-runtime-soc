@@ -422,6 +422,30 @@ class Statement(Enum):
         FROM memory_entries m LEFT JOIN provenance_records p ON p.tenant_id=m.tenant_id
           AND p.session_id=m.session_id AND p.provenance_id=m.provenance_id AND p.source='memory_write'
         WHERE m.tenant_id=?1 AND m.agent_id=?2 AND m.session_id=?3 AND substr(m.namespace,22,32)=soc_token(?1,'memory_entries','namespace','demo_memory') AND substr(m.item_key,22,32)=soc_token(?1,'memory_entries','item_key',?4)"""
+    BIND_SESSION_MEMORY = """UPDATE sessions SET bind_memory=1 WHERE tenant_id=?1 AND session_id=?2"""
+    PUT_MEMORY = """INSERT INTO memory_entries
+        (tenant_id,agent_id,session_id,namespace,item_key,value,classification,provenance_id,updated_at,ttl_seconds,write_provenance)
+        SELECT ?1,?2,?3,soc_seal(?1,'memory_entries','namespace',?4),soc_seal(?1,'memory_entries','item_key',?5),
+               soc_seal(?1,'memory_entries','value',?6),'demo_unverified',?7,?8,?9,soc_seal(?1,'memory_entries','write_provenance',?10)
+        WHERE ?11 IS NULL OR EXISTS (SELECT 1 FROM memory_entries WHERE tenant_id=?1 AND agent_id=?2 AND session_id=?3
+            AND substr(namespace,22,32)=soc_token(?1,'memory_entries','namespace',?4)
+            AND substr(item_key,22,32)=soc_token(?1,'memory_entries','item_key',?5) AND provenance_id=?11 AND updated_at+ttl_seconds>?8)
+        ON CONFLICT(tenant_id,agent_id,session_id,substr(namespace,22,32),substr(item_key,22,32))
+        DO UPDATE SET value=excluded.value,classification=excluded.classification,provenance_id=excluded.provenance_id,
+                      updated_at=excluded.updated_at,ttl_seconds=excluded.ttl_seconds,write_provenance=excluded.write_provenance"""
+    LIVE_MEMORY = """SELECT soc_open(m.tenant_id,'memory_entries','value',m.value) AS value,m.classification,m.provenance_id,
+               soc_open(m.tenant_id,'memory_entries','write_provenance',m.write_provenance) AS write_provenance,
+               m.updated_at+m.ttl_seconds AS expires_at,p.provenance_id AS parent_provenance_id
+        FROM memory_entries m LEFT JOIN provenance_records p ON p.tenant_id=m.tenant_id
+          AND p.session_id=m.session_id AND p.provenance_id=m.provenance_id AND p.source='memory_write'
+        WHERE m.tenant_id=?1 AND m.agent_id=?2 AND m.session_id=?3 AND substr(m.namespace,22,32)=soc_token(?1,'memory_entries','namespace',?4)
+          AND substr(m.item_key,22,32)=soc_token(?1,'memory_entries','item_key',?5) AND m.updated_at+m.ttl_seconds>?6"""
+    DELETE_CURRENT_MEMORY = """DELETE FROM memory_entries
+        WHERE tenant_id=?1 AND agent_id=?2 AND session_id=?3 AND substr(namespace,22,32)=soc_token(?1,'memory_entries','namespace',?4)
+          AND substr(item_key,22,32)=soc_token(?1,'memory_entries','item_key',?5) AND updated_at+ttl_seconds>?6 AND provenance_id=?7"""
+    PRUNE_EXPIRED_MEMORY = """DELETE FROM memory_entries WHERE tenant_id=?1 AND rowid IN (
+        SELECT rowid FROM memory_entries WHERE tenant_id=?1 AND agent_id=?2 AND session_id=?3
+          AND substr(namespace,22,32)=soc_token(?1,'memory_entries','namespace',?4) AND updated_at+ttl_seconds<=?5 LIMIT 32)"""
     CATALOG_ITEM = "SELECT * FROM mock_catalog WHERE tenant_id=?1 AND sku=?2"
     SET_CATALOG_DISCOUNT = "UPDATE mock_catalog SET discount_percentage=?2 WHERE tenant_id=?1 AND sku=?3"
     INSERT_TOOL_RUN = "INSERT INTO mock_tool_runs(tenant_id,decision_id,name,completed_at) VALUES(?1,?2,?3,?4)"

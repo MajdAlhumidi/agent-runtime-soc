@@ -61,7 +61,7 @@ def install_mcp_pin(client, admin):
     return draft["descriptor_digest"]
 
 
-def provision(client, admin, *, shadow, sequence, sequence_history_rows, parameters, mcp):
+def provision(client, admin, *, shadow, sequence, sequence_history_rows, parameters, mcp, memory=False):
     rules = [
         {"kind": "tool", "name": "catalog_lookup", "targets": ["SKU-100"], "tasks": ["sales"], "cost_units": 1},
         {"kind": "tool", "name": "discount_apply", "targets": ["SKU-100"], "tasks": ["sales"], "cost_units": 3,
@@ -83,6 +83,10 @@ def provision(client, admin, *, shadow, sequence, sequence_history_rows, paramet
                       "parameter_policy": parameter_policy})
     if mcp:
         rules.append({"kind": "tool", "name": MCP_TOOL, "targets": ["catalog"], "tasks": ["sales"]})
+    if memory:
+        for rule in rules:
+            if rule["kind"] == "memory":
+                rule["delegated_scopes"] = [rule["name"].replace("memory_", "memory.")]
     response = client.post("/admin/agents", headers=admin, json={
         "name": "Fixture sales agent", "framework": "python",
         "integrations": ["mcp_stdio", "llm_proxy", "runtime_sdk"], "policy": {"rules": rules},
@@ -92,6 +96,8 @@ def provision(client, admin, *, shadow, sequence, sequence_history_rows, paramet
     if shadow:
         agent_path = f"/admin/agents/{agent['agent_id']}"
         candidate_rules = [rule for rule in rules if rule["kind"] != "llm" and rule["name"] != MCP_TOOL]
+        if memory:
+            candidate_rules = [rule for rule in candidate_rules if rule["name"] != "memory_write"]
         if sequence is not None:
             predicates = [*sequence["predicates"][:-1], {"predicate": "count", "steps": ["claimed"],
                 "window_seconds": sequence["predicates"][0]["window_seconds"], "at_least": sequence_history_rows,
@@ -110,11 +116,19 @@ def provision(client, admin, *, shadow, sequence, sequence_history_rows, paramet
             "change_id": change["change_id"], "candidate_digest": change["candidate_digest"],
         })
         require(selected.status_code == 200, f"Shadow selection returned HTTP {selected.status_code}")
-    response = client.post("/admin/sessions", headers=admin, json={
+    session = {
         "agent_id": agent["agent_id"], "approved_task": "sales", "budget_limit": 200_000,
-    })
+    }
+    if memory:
+        session["delegation"] = {"end_user_id": "fixture-memory-benchmark-user",
+                                 "scopes": ["memory.read", "memory.write"], "expires_at": time() + 3600}
+    response = client.post("/admin/sessions", headers=admin, json=session)
     require(response.status_code == 201, f"Session setup returned HTTP {response.status_code}")
-    return {"Authorization": f"Bearer {agent['agent_token']}", "X-SOC-Session": response.json()["session_id"]}
+    lease = response.json()
+    headers = {"Authorization": f"Bearer {agent['agent_token']}", "X-SOC-Session": lease["session_id"]}
+    if memory:
+        headers["X-SOC-Memory-Lease"] = lease["memory_lease_token"]
+    return headers
 
 
 def measure(db_path, *, shadow, sequence, parameters, mcp):
@@ -292,7 +306,55 @@ def measure(db_path, *, shadow, sequence, parameters, mcp):
                 "sequence_predicates_per_policy": len(predicates)} if sequence else {})}
 
 
-def suite(repo, db_dir, revision, *, shadow=False, sequence=False, parameters=False, mcp=False):
+def measure_memory(db_path, *, shadow):
+    from fastapi.testclient import TestClient
+    from app.config import Settings
+    from app.main import create_app
+
+    settings = Settings(db_path=db_path, admin_key=secrets.token_urlsafe(32))
+    admin = {"Authorization": f"Bearer {settings.admin_key}"}
+    value = "A synthetic memory performance fixture. " * 32
+    timings = {"write": [], "read": []}
+    decisions = set()
+    with TestClient(create_app(settings)) as client:
+        headers = provision(client, admin, shadow=shadow, sequence=None, sequence_history_rows=0,
+                            parameters=False, mcp=False, memory=True)
+        base = {"session_id": headers["X-SOC-Session"], "key": "benchmark-note"}
+        for index in range(WARMUP + SAMPLES):
+            for operation in timings:
+                request_id = f"memory-{operation}-{index:04d}"
+                payload = {**base, "request_id": request_id}
+                if operation == "write":
+                    payload.update(value=value, ttl_seconds=3600)
+                start = perf_counter_ns()
+                response = client.post(f"/v1/memory/{operation}", headers=headers, json=payload)
+                elapsed = perf_counter_ns() - start
+                require(response.status_code == 200, f"Memory {operation} returned HTTP {response.status_code}")
+                receipt = response.json()
+                require(receipt["outcome"]["status"] == "SUCCEEDED", f"Memory {operation} failed")
+                decision_id = receipt["decision"]["decision_id"]
+                require(decision_id and decision_id not in decisions, "Missing or duplicate memory decision ID")
+                decisions.add(decision_id)
+                if operation == "write":
+                    revision = receipt["result"]["revision"]
+                else:
+                    require(receipt["result"]["value"] == value and receipt["result"]["revision"] == revision,
+                            "Memory content or revision differs")
+                if index >= WARMUP:
+                    timings[operation].append(elapsed)
+        audit = client.get("/admin/audit/verify", headers=admin)
+        require(audit.status_code == 200 and audit.json()["status"] == "verified", "Memory audit verification failed")
+        if shadow:
+            report = client.get("/admin/shadow/report?group_by=tool", headers=admin).raise_for_status().json()["rows"]
+            require(sum(row["would_deny"] for row in report) == WARMUP + SAMPLES, "Unexpected memory Shadow denials")
+            require(sum(row["effective_allow"] for row in report) == len(decisions), "Unexpected effective memory results")
+    operations = {operation: percentiles(samples) for operation, samples in timings.items()}
+    return {"samples": 2 * SAMPLES, "warmup": WARMUP, "errors": 0, "journal": "verified",
+            "overhead": {field: max(values[field] for values in operations.values()) for field in operations["read"]},
+            "operations": operations, "decisions_and_outcomes": len(decisions), "shadow_enabled": shadow}
+
+
+def suite(repo, db_dir, revision, *, shadow=False, sequence=False, parameters=False, mcp=False, memory=False):
     if revision is None:
         revision = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     # Choose the checked-out implementation before importing the app.
@@ -300,7 +362,11 @@ def suite(repo, db_dir, revision, *, shadow=False, sequence=False, parameters=Fa
     runs = []
     for _ in range(RUNS):
         with TemporaryDirectory(prefix="soc-gateway-perf-", dir=db_dir) as temporary:
-            runs.append(measure(Path(temporary) / "soc.sqlite3", shadow=shadow, sequence=sequence, parameters=parameters, mcp=mcp))
+            path = Path(temporary) / "soc.sqlite3"
+            if memory:
+                runs.append(measure_memory(path, shadow=shadow))
+            else:
+                runs.append(measure(path, shadow=shadow, sequence=sequence, parameters=parameters, mcp=mcp))
     return {
         "revision": revision,
         "environment": {
@@ -324,10 +390,11 @@ def main():
     workload.add_argument("--sequence", action="store_true", help="Exercise full sequence windows and all predicates")
     workload.add_argument("--parameters", action="store_true", help="Exercise canonical schemas, URL/regex checks and durable tool rate limits")
     workload.add_argument("--mcp", action="store_true", help="Exercise verified MCP metadata, tool pins and dispatch")
+    workload.add_argument("--memory", action="store_true", help="Exercise encrypted delegated memory writes and reads")
     parser.add_argument("--db-dir", type=Path, help="Parent of isolated, temporary SQLite directories")
     parser.add_argument("--revision", help="Image's source revision when running outside a Git worktree")
     args = parser.parse_args()
-    if (args.sequence or args.parameters or args.mcp) and args.baseline:
+    if (args.sequence or args.parameters or args.mcp or args.memory) and args.baseline:
         parser.error("The selected workload compares against the strict budget only")
 
     repo = args.repo.resolve(strict=True)
@@ -340,7 +407,7 @@ def main():
         baseline = json.loads(subprocess.check_output(command, cwd=base, text=True))
 
     candidate = suite(repo, args.db_dir, args.revision, shadow=args.shadow, sequence=args.sequence,
-                      parameters=args.parameters, mcp=args.mcp)
+                      parameters=args.parameters, mcp=args.mcp, memory=args.memory)
     if baseline is not None:
         require(baseline["environment"] == candidate["environment"], "Runner or dependency environment changed")
         relative_delta = 100 * (candidate["p95_ms"] / baseline["p95_ms"] - 1)

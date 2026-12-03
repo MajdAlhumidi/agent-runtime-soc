@@ -12,17 +12,23 @@ from .security import canonical_json, fingerprint, new_id
 from .storage.statements import Statement
 
 
-Scope = Literal["catalogue.read", "catalogue.discount"]
+Scope = Literal["catalogue.read", "catalogue.discount", "memory.read", "memory.write"]
 Subject = Annotated[str, Field(strict=True, min_length=8, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")]
 SessionID = Annotated[str, Field(strict=True, min_length=1, max_length=80, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")]
 Expiry = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
-Scopes = Annotated[tuple[Scope, ...], Field(min_length=1, max_length=2)]
+Scopes = Annotated[tuple[Scope, ...], Field(min_length=1, max_length=4)]
 MAX_DELEGATION_SECONDS = 604800
 MAX_DELEGATION_DEPTH = 4
 TOOL_SCOPES = MappingProxyType({
     "catalog_lookup": "catalogue.read",
     "store_catalog_lookup": "catalogue.read",
     "discount_apply": "catalogue.discount",
+})
+MEMORY_TARGET = "demo_memory"
+MEMORY_SCOPES = MappingProxyType({
+    "memory_read": "memory.read",
+    "memory_write": "memory.write",
+    "memory_delete": "memory.write",
 })
 
 
@@ -98,6 +104,7 @@ class LiveDelegation:
 @dataclass(frozen=True, slots=True)
 class DelegatedAuthority:
     subject: str = field(repr=False)
+    issuer_id: str = field(repr=False)
     scopes: frozenset[str] = field(repr=False)
     tool: str
     target: str
@@ -210,7 +217,7 @@ def prepare_delegation(core, c, data, operator, previous, captured):
             except ValueError:
                 raise SocError("DELEGATION_HANDOFF_DENIED", 403) from None
             for scope in grant.scopes:
-                if not any(rule.kind == "tool" and TOOL_SCOPES.get(rule.name) == scope
+                if not any(scope_for_action(rule.kind, rule.name) == scope
                            and scope in rule.delegated_scopes and ancestor["approved_task"] in rule.tasks
                            for rule in policy.rules):
                     raise SocError("DELEGATION_HANDOFF_DENIED", 403)
@@ -239,20 +246,35 @@ def protected_resource(core, kind, tool, target):
     return kind == "tool" and f"{tool}:{target}" in core.settings.delegation_resources
 
 
+def scope_for_action(kind, name):
+    if kind == "tool":
+        return TOOL_SCOPES.get(name)
+    if kind == "memory":
+        return MEMORY_SCOPES.get(name)
+    return None
+
+
 def execution_authority(core, session, action, rule, live):
-    """Compute authority for one exact tool and resource with the caller's DB snapshot."""
+    """Compute authority for the exact action and resource in the caller's snapshot."""
     if live is None:
         if (rule is not None and rule.delegated_scopes) or protected_resource(core, action.kind, action.name, action.target):
             raise SocError("DELEGATION_REQUIRED", 403)
         return None
     grant = live.record.grant
-    if action.kind != "tool" or action.name not in TOOL_SCOPES:
+    required = scope_for_action(action.kind, action.name)
+    if required is None:
         raise SocError("DELEGATED_ACTION_UNSUPPORTED", 403)
-    required = TOOL_SCOPES[action.name]
-    resource = core.settings.delegation_resources.get(f"{action.name}:{action.target}")
-    if resource is None or resource.end_user_id != grant.end_user_id:
-        raise SocError("DELEGATED_RESOURCE_DENIED", 403)
-    scopes = intersect_scopes(rule.delegated_scopes if rule is not None else (), grant.scopes, resource.scopes)
+    if action.kind == "memory":
+        if action.target != MEMORY_TARGET:
+            raise SocError("DELEGATED_RESOURCE_DENIED", 403)
+        # This resource is the current lease's own subject-bound namespace.
+        resource_scopes = (required,)
+    else:
+        resource = core.settings.delegation_resources.get(f"{action.name}:{action.target}")
+        if resource is None or resource.end_user_id != grant.end_user_id:
+            raise SocError("DELEGATED_RESOURCE_DENIED", 403)
+        resource_scopes = resource.scopes
+    scopes = intersect_scopes(rule.delegated_scopes if rule is not None else (), grant.scopes, resource_scopes)
     if required not in scopes:
         raise SocError("DELEGATED_SCOPE_DENIED", 403)
 
@@ -282,4 +304,4 @@ def execution_authority(core, session, action, rule, live):
     binding = fingerprint({"nonce": grant.nonce, "subject": grant.end_user_id, "issuer": grant.issuer_id,
                            "tool": action.name, "target": action.target, "scopes": sorted(scopes),
                            "parents": upstream, "requires_approval": approval})
-    return DelegatedAuthority(grant.end_user_id, scopes, action.name, action.target, expires, binding, approval)
+    return DelegatedAuthority(grant.end_user_id, grant.issuer_id, scopes, action.name, action.target, expires, binding, approval)

@@ -20,7 +20,7 @@ _MAX_MATCHES = 4_096
 _MAX_CANDIDATES = 2_048
 _MAX_TOKEN = 4_096
 
-_SOC = re.compile(r"(?:agk|opk)_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}")
+_SOC = re.compile(r"(?:agk|opk|mlk)_[0-9a-f]{32}\.[A-Za-z0-9_-]{43}")
 _PEM = re.compile(r"-----BEGIN ((?:[A-Z0-9]{1,16} ){0,3}PRIVATE KEY(?: BLOCK)?)-----")
 _API_PREFIX = re.compile(r"(?<![A-Za-z0-9_])(?:sk-|(?:sk|rk)_(?:live|test)_|AIza|api[-_]key[-_])")
 _SERVICE_PREFIX = re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_|github_pat_|xox[aboprs]-|svc[_-](?:token[_-])?)")

@@ -8,6 +8,9 @@ def test_memory_provenance_isolation_and_metadata_only_events(environment):
     write = client.post("/v1/memory/write", headers=auth, json={"session_id":sid,"request_id":"memory-write","key":"demo-note","value":"synthetic note for fixture"}).json()
     assert write["outcome"]["status"] == "SUCCEEDED"
     provenance = write["result"]["provenance_id"]
+    assert write["result"]["revision"] == provenance
+    assert write["result"]["source_ref"] == write["decision"]["decision_id"]
+    assert write["result"]["trust_labels"] == ["untrusted_external"]
     read = client.post("/v1/memory/read", headers=auth, json={"session_id":sid,"request_id":"memory-read","key":"demo-note"}).json()
     assert read["result"]["value"] == "synthetic note for fixture" and read["result"]["provenance_id"] == provenance
     another = client.post("/admin/sessions", headers=admin, json={"agent_id":a["agent_id"],"approved_task":"sales","budget_limit":10}).json()["session_id"]
@@ -17,6 +20,10 @@ def test_memory_provenance_isolation_and_metadata_only_events(environment):
     assert "synthetic note for fixture" not in str(events)
     memory_events = [e for e in events if e["event_type"] == "memory.outcome" and e["details"].get("provenance")]
     assert len(memory_events) == 2 and all(e["details"]["provenance"]["session_id"] == sid for e in memory_events)
+    denied = client.post("/v1/memory/delete", headers=auth, json={
+        "session_id": sid, "request_id": "memory-delete-denied", "key": "demo-note", "if_revision": provenance,
+    }).raise_for_status().json()
+    assert denied["decision"]["decision"] == "DENY" and denied["result"] is None
 
 
 def test_memory_write_requires_explicit_permission(environment):

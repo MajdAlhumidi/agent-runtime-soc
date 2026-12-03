@@ -21,7 +21,8 @@ from .provenance import labels, session_mask
 from .schemas import (ActionRequest, AgentCreate, ApprovalRequest, AuditVerification, CredentialCreate, PolicyManifest,
                       DLPPolicyUpdate, DLPPolicyView,
                       SessionCreate, SessionStateRequest, ToolCall, Identifier, IncidentStatusRequest,
-                      MemoryReadRequest, MemoryWriteRequest, RuntimeObservation, RuntimeIngest, ProvenanceReceipt, AnalystRequest, OperatorCreate,
+                      MemoryDeleteRequest, MemoryReadRequest, MemoryWriteRequest, RuntimeObservation, RuntimeIngest,
+                      ProvenanceReceipt, AnalystRequest, OperatorCreate,
                       PolicyDraftRequest, PolicyFileDraft, PolicyFilePreview, PolicyFilePreviewResult, PolicyRollbackRequest, PolicyReviewRequest, PolicyActivateRequest, ResponsePolicyRequest,
                       ShadowCandidateRequest, ShadowCandidateView)
 from .actions import ChatRequest
@@ -416,6 +417,8 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
         session = core_for(request).create_session(data, operator)
         if session.get("reused"):
             response.status_code = 200
+        if "memory_lease_token" in session:
+            response.headers["Cache-Control"] = "no-store"
         return session
 
     @app.get("/admin/sessions")
@@ -515,13 +518,19 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
     def call_tool(data: ToolCall, request: Request, principal: Agent):
         return request.app.state.tool_gateway.call(principal, data)
 
+    MemoryLease = Annotated[str | None, Header(alias="X-SOC-Memory-Lease", max_length=80)]
+
     @app.post("/v1/memory/read")
-    def memory_read(data: MemoryReadRequest, request: Request, principal: Agent):
-        return request.app.state.memory_gateway.access(principal, data)
+    def memory_read(data: MemoryReadRequest, request: Request, principal: Agent, memory_lease: MemoryLease = None):
+        return request.app.state.memory_gateway.access(principal, data, memory_lease=memory_lease)
 
     @app.post("/v1/memory/write")
-    def memory_write(data: MemoryWriteRequest, request: Request, principal: Agent):
-        return request.app.state.memory_gateway.access(principal, data, write=True)
+    def memory_write(data: MemoryWriteRequest, request: Request, principal: Agent, memory_lease: MemoryLease = None):
+        return request.app.state.memory_gateway.access(principal, data, operation="write", memory_lease=memory_lease)
+
+    @app.post("/v1/memory/delete")
+    def memory_delete(data: MemoryDeleteRequest, request: Request, principal: Agent, memory_lease: MemoryLease = None):
+        return request.app.state.memory_gateway.access(principal, data, operation="delete", memory_lease=memory_lease)
 
     @app.post("/v1/runtime/observe")
     def runtime_observe(data: RuntimeObservation, request: Request, principal: Agent):
