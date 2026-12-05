@@ -134,4 +134,4 @@ def record_evaluation(core, repository, session, action, decision, *, history=No
                  "candidate_version": candidate["change_id"], "would_be_decision": result, "taint": labels(mask),
                  **({"delegated": True} if delegation is not None else {}),
                  **({"circuit_breaker": candidate_trip.evidence()} if candidate_trip is not None else {})})
-    return tracks
+    return True if tracks and breaker_window is not None else None
