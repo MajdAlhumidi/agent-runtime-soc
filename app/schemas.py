@@ -88,9 +88,22 @@ class CircuitBreakerRule(Contract):
         return self
 
 
+RiskTier = Literal["low", "medium", "high", "critical"]
+InventoryLifecycle = Literal["active", "suspended", "retired"]
+
+
+class RiskControls(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    minimum_tier: RiskTier = "low"
+    review_from: Literal["medium", "high", "critical"] | None = None
+    budget_ceiling: Budget | None = None
+
+
 class PolicyManifest(Contract):
     rules: list[PolicyRule] = Field(max_length=64)
     circuit_breakers: tuple[CircuitBreakerRule, ...] = Field(default=(), max_length=6, exclude_if=lambda value: not value)
+    risk_controls: RiskControls | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def unique_breakers(self):
@@ -140,11 +153,38 @@ class DLPPolicyView(BaseModel):
     actions: DLPPolicyActions
 
 
+class InventoryMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    owner_ref: Identifier | None = None
+    team_ref: Identifier | None = None
+    environment: Literal["unknown", "development", "staging", "production"] = "unknown"
+    data_sensitivity: Literal["public", "internal", "confidential", "restricted"] = "internal"
+
+
+class InventoryUpdate(Contract):
+    expected_revision: Budget
+    metadata: InventoryMetadata | None = None
+    lifecycle: InventoryLifecycle | None = None
+
+    @model_validator(mode="after")
+    def require_update(self):
+        if self.metadata is None and self.lifecycle is None:
+            raise ValueError("Supply inventory metadata or lifecycle")
+        return self
+
+
+class InventorySignalIntake(Contract):
+    observation_ref: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+    signal: Literal["unmanaged_llm_egress", "profile_mismatch"]
+
+
 class AgentCreate(Contract):
     name: Annotated[str, Field(min_length=1, max_length=80)]
     framework: Identifier
     integrations: list[Literal["llm_proxy", "mcp_stdio", "runtime_sdk"]] = Field(default_factory=list, max_length=3)
     policy: PolicyManifest
+    inventory: InventoryMetadata | None = Field(default=None, exclude_if=lambda value: value is None)
     credential_ttl_seconds: Annotated[int, Field(strict=True, ge=60, le=31_536_000)] = 86400
 
 

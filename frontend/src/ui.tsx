@@ -6,8 +6,8 @@ import type {IconName} from './icons';
 
 export function Badge({value}: {value: string}) {
   const tone = ['ALLOW','active','SUCCEEDED','succeeded','ready','resolved','observed','verified','consistent','checkpoint_consistent','reviewed','activated','supported','controlled_in_scope','current','permitted','approved'].includes(value) ? 'good'
-    : ['DENY','frozen','FAILED','failed','disabled','revoked','invalid','rejected','withheld','blocked','BLOCKED'].includes(value) ? 'bad'
-    : ['REQUIRE_APPROVAL','pending','UNKNOWN','unknown','open','claimed','REVIEW_REQUIRED','needs_attention','attention','partial','needs_reauthorization','stale','expired','POLICY_CONTAINMENT_RECORDED'].includes(value) ? 'warn' : 'muted';
+    : ['DENY','frozen','FAILED','failed','disabled','revoked','invalid','rejected','withheld','blocked','BLOCKED','critical','retired'].includes(value) ? 'bad'
+    : ['REQUIRE_APPROVAL','pending','UNKNOWN','unknown','open','claimed','REVIEW_REQUIRED','needs_attention','attention','partial','needs_reauthorization','stale','expired','POLICY_CONTAINMENT_RECORDED','high','medium','suspended'].includes(value) ? 'warn' : 'muted';
   return <span className={`badge ${tone}`}><span className="badge-dot" aria-hidden="true"/>{label(value)}</span>;
 }
 

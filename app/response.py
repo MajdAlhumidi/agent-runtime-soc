@@ -132,7 +132,8 @@ def _release_breaker(core, repository, row, operator, justification, captured):
         session = repository.run(Statement.SESSION_BY_ID, (row["session_id"],)).fetchone()
         if session is None or session["status"] != "frozen":
             raise SocError("CIRCUIT_SESSION_CHANGED", 409)
-        status = "closed" if session["expires_at"] <= captured else "active"
+        available = core._inventory_identity(repository, session["agent_id"]) is None
+        status = "active" if available and session["expires_at"] > captured else "closed"
         _transition_session(core, repository, session, status, operator, justification)
     repository.run(Statement.BREAKER_RELEASE, (captured, row["breaker_id"]))
     core.events.append(repository, event_type="circuit_breaker.released", source="response", actor_type="operator",
@@ -186,6 +187,8 @@ def set_session_state(core, session_id, state, operator, justification=None):
             if not (unfreezing and row["conversation_digest"] is not None):
                 raise SocError("SESSION_CLOSED", 409)
             # Clear the conversation freeze without reactivating an expired lease.
+            state = "closed"
+        elif unfreezing and core._inventory_identity(repository, row["agent_id"]) is not None:
             state = "closed"
         if row["status"] != state:
             if justification is not None:

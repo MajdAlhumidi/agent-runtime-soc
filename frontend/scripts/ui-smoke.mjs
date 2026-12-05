@@ -435,7 +435,7 @@ try {
   await mobile.getByTestId('activity-chart').waitFor();
   async function fits(){assert.ok(await mobile.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1),'Mobile page overflow');}
   await fits();await captureScreenshot(mobile, {path:`${output}/mobile-redesign.png`});
-  for(const tab of ['events','incidents','decisions','agents','security-posture','approvals','governance','identity','shadow-report','overview']) {
+  for(const tab of ['events','incidents','decisions','agents','inventory','security-posture','approvals','governance','identity','shadow-report','overview']) {
     await mobile.getByRole('button',{name:'Open navigation',exact:true}).click();await mobile.getByTestId(`nav-${tab}`).click();
     if(tab==='security-posture')await mobile.getByTestId('posture-view').waitFor();
     if(tab==='governance')await mobile.getByTestId('governance-view').waitFor();
@@ -456,6 +456,9 @@ try {
   assert.equal(await viewerPage.getByRole('button',{name:'Freeze session',exact:true}).first().isDisabled(),true);
   await viewerPage.getByTestId('nav-shadow-report').click();
   await viewerPage.getByTestId('shadow-report-view').getByRole('table').waitFor();
+  await viewerPage.getByTestId('nav-inventory').click();
+  await viewerPage.getByTestId('inventory-agent-row').first().waitFor();
+  assert.equal(await viewerPage.getByRole('button',{name:'Edit inventory'}).count(),0);
   await viewerPage.close();
 
   const circuitAgent=await send('/admin/agents',{name:'Circuit fixture',framework:'python',policy:{
@@ -468,6 +471,17 @@ try {
     name:'catalog_lookup',arguments:{sku:'SKU-100'}},circuitHeaders);
   assert.equal((await circuitCall('browser-circuit-1')).outcome.status,'SUCCEEDED');
   assert.equal((await circuitCall('browser-circuit-2')).decision.reason_code,'CIRCUIT_BREAKER_FROZEN');
+  await send('/admin/agent-inventory/signals',{signal:'unmanaged_llm_egress',observation_ref:'e'.repeat(32)},adminHeaders,202);
+  await page.getByTestId('nav-inventory').click();
+  const inventoryRow=page.getByTestId('inventory-agent-row').filter({hasText:'Circuit fixture'});
+  await inventoryRow.getByText('Active circuit breaker',{exact:true}).waitFor();
+  await inventoryRow.getByRole('button',{name:'Edit inventory'}).click();
+  await page.getByRole('textbox',{name:'Owner reference'}).fill('fixture-review-team');
+  await page.getByRole('combobox',{name:'Data sensitivity'}).selectOption('restricted');
+  await page.getByRole('button',{name:'Save inventory'}).click();
+  await inventoryRow.getByText('fixture-review-team',{exact:true}).waitFor();
+  await inventoryRow.getByText('high',{exact:true}).waitFor();
+  await page.getByTestId('inventory-signal-row').filter({hasText:'UNMANAGED LLM EGRESS'}).waitFor();
   await page.getByTestId('nav-agents').click();
   const circuit=page.getByTestId('circuit-breaker-row').filter({hasText:'Circuit fixture'});
   await circuit.waitFor();
@@ -480,5 +494,5 @@ try {
   await circuit.waitFor({state:'detached'});
   assert.equal((await circuitCall('browser-circuit-3')).outcome.status,'SUCCEEDED');
   assert.equal(pageErrors.length,0);
-  console.log(`${useChromium ? 'Chromium' : 'Chrome'} smoke passed: issuer login isolation, responder unfreeze, decision parity, bootstrap guidance, approvals, taint context, governance, DLP policy access and publication, shadow reporting, journal NDJSON/CSV, keyboard drawer, and ten mobile views.`);
+  console.log(`${useChromium ? 'Chromium' : 'Chrome'} smoke passed: issuer login isolation, responder unfreeze, decision parity, bootstrap guidance, approvals, taint context, governance, DLP policy access and publication, shadow reporting, inventory ownership and risk, journal NDJSON/CSV, keyboard drawer, and eleven mobile views.`);
 } finally { await browser.close(); }

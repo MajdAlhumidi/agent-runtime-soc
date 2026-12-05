@@ -1,5 +1,11 @@
 # Changelog
 
+## Phase 2.8 — Agent inventory and risk tiering
+
+- Add authoritative tenant inventory, encrypted ownership metadata, lifecycle gates, and unmanaged-agent triage in migration `0015`.
+- Score capabilities and observations deterministically, enforce versioned tier controls and production review, and expose candidate risk in Shadow Mode.
+- Add the Inventory console view and verification for registration drift, reviewed activation, lease rollover, and encrypted WAL restore. [Agent inventory guide](docs/agent-inventory.md)
+
 ## Unreleased
 
 ### Phase 2.7c circuit breakers

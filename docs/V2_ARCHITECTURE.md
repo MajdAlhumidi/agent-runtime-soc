@@ -82,6 +82,10 @@ An owner selects an exact draft for one agent. For the first eligible durable de
 
 Promotion of a candidate digest with shadow history requires the normal independent review and an audited reason. Selection history binds that requirement to the digest across pause and redrafting. See the [shadow operator guide](shadow-policy.md) for reporting semantics, limits, and migration recovery.
 
+## Inventory and risk tiers
+
+Migration `0015` links the tenant inventory to the active immutable policy and encrypts ownership, environment, and classification. The core checks lifecycle, version agreement, and server-derived risk in the lease and claim transactions. The score combines the effective policy with bounded containment evidence and server-recorded observations. Production activation of elevated agents requires ownership and independent review. Unmanaged activity is recorded for triage, and candidate tier controls produce evidence through the existing Shadow Mode event. [Inventory contracts and limits](agent-inventory.md)
+
 ## MCP tool trust
 
 The registry binds a reviewed upstream identity and endpoint to immutable tool descriptors. The gateway probes live metadata before discovery and invocation, then rechecks the active pin in the claim transaction. Descriptor and policy versions both bind approvals. Quarantine records durable evidence and invalidates pending decisions. Released tool results enter the taint tracker as untrusted external output. [MCP registry workflow and limits](mcp-registry.md)

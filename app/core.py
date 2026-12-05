@@ -2,6 +2,7 @@ import hmac
 import json
 from dataclasses import dataclass
 from pydantic import ValidationError
+from . import inventory
 from .actions import (FIXTURE_MODEL, STORE_CATALOG_LOOKUP, TOOL_MODELS, action_cost, match_policy_rule,
                       is_mcp_tool, mcp_route, normalize_action, review_details, tool_definition, tool_destination)
 from .config import Settings
@@ -23,7 +24,7 @@ from .circuit_breakers import CircuitWindow, containment_reason, record_failure
 from .response import apply_budget_containment, apply_circuit_containment, set_session_state
 from .governance import inspect_manifest, shadowed_digest, verified_manifest
 from .shadow import candidate_tracks_breakers, record_evaluation
-from .provenance import (ALL_TAINT, Source, evidence, external_egress, labels, policy_restriction,
+from .provenance import (ALL_TAINT, SENSITIVE, Source, evidence, external_egress, labels, policy_restriction,
                          request_evidence, scope_key, session_mask, store_evidence, taint_context_changed, taint_relevance)
 from .schemas import (ActionRequest, AgentCreate, AgentSecurityContext, PolicyDecision,
                       PolicyManifest, SessionCreate, ToolOutcome, RuntimeObservation)
@@ -31,6 +32,7 @@ from .security import (bearer, canonical_json, fingerprint, issue_key,
                        new_id, now, secret_digest, split_key)
 from .sequence_policy import SequenceHistory, binding_matches
 from .policy_validation import ToolRateWindow, rate_scope
+from .risk_tiering import requires_review as tier_review_required
 from .storage.statements import Statement
 
 
@@ -107,15 +109,53 @@ class SecurityCore:
 
     def authenticate_agent(self, header: str | None) -> Principal:
         parts = split_key(bearer(header))
+        reason, agent_id = "AUTH_REQUIRED", None
+        signal = None
         if parts:
             key_id, secret = parts
             with self.db.read_store() as c:
                 row = c.run(Statement.AGENT_CREDENTIAL_WITH_STATUS, (key_id,)).fetchone()
                 if (row and hmac.compare_digest(row["secret_digest"], secret_digest(secret))
                         and row["revoked_at"] is None and row["expires_at"] > now() and row["status"] == "active"):
-                    return Principal(row["agent_id"], key_id)
-        self.audit_unauthenticated("AGENT_AUTH_REQUIRED")
-        raise SocError("AUTH_REQUIRED", 401)
+                    agent_id = row["agent_id"]
+                    reason = self._inventory_identity(c, agent_id)
+                    if reason is None:
+                        return Principal(agent_id, key_id)
+                    if reason in inventory.DRIFT_REASONS:
+                        signal = reason
+                elif row is None:
+                    signal = "UNKNOWN_AGENT_CREDENTIAL"
+        elif bearer(header).startswith("agk_"):
+            signal = "UNKNOWN_AGENT_CREDENTIAL"
+        with self.db.write_store() as c:
+            if signal is not None and self.db.agent_inventory:
+                inventory.record_signal(self, c, signal, "gateway_authentication", agent_id=agent_id)
+            self.events.append(c, event_type="auth.rejected", source="security_core", actor_type="unauthenticated",
+                               reason_code="AGENT_AUTH_REQUIRED" if reason == "AUTH_REQUIRED" else reason)
+        raise SocError(reason, 401 if reason == "AUTH_REQUIRED" else 403)
+
+    def _inventory_identity(self, c, agent_id):
+        if self.db.agent_inventory:
+            row = c.run(Statement.INVENTORY_IDENTITY, (agent_id,)).fetchone()
+            return inventory.identity_denial(row)
+        return "INVENTORY_STORE_REQUIRED" if self.settings.production else None
+
+    def _session_inventory(self, c, session):
+        if not self.db.agent_inventory:
+            if self.settings.production:
+                raise SocError("INVENTORY_STORE_REQUIRED", 503)
+            return None, None
+        context = inventory.context_for(c, session["agent_id"], now())
+        try:
+            manifest = self._manifest(session)
+        except (ValidationError, TypeError, ValueError):
+            raise SocError("INVALID_POLICY", 403) from None
+        risk = context.assess(manifest, budget=session["budget_limit"],
+                              delegated=is_delegated(session), sensitive=bool(session_mask(session) & SENSITIVE))
+        denial = context.denial(risk, production=self.settings.production, budget=session["budget_limit"])
+        if denial is not None:
+            raise SocError(denial, 403)
+        return context, risk
 
     @staticmethod
     def _principal_active(c, principal: Principal):
@@ -167,6 +207,7 @@ class SecurityCore:
             c.run(Statement.INSERT_AGENT, (agent_id, data.name, data.framework,
                       canonical_json(sorted(set(data.integrations))), "active", 1, now()))
             c.run(Statement.INSERT_POLICY, (agent_id, 1, canonical_json(manifest), fingerprint(manifest), now()))
+            inventory.enroll(self, c, agent_id, data.inventory, data.policy)
             self.events.append(c, event_type="agent.registered", source="registry", actor_type="operator", actor_id=operator.operator_id, agent_id=agent_id, policy_version=1)
             credential = self._issue_credential(c, agent_id, data.credential_ttl_seconds, operator)
         return {"agent_id": agent_id, "name": data.name, "policy_version": 1, **credential}
@@ -230,11 +271,13 @@ class SecurityCore:
                 raise SocError("SHADOW_REVIEW_REQUIRED", 409)
             version = row["policy_version"] + 1
             c.run(Statement.INSERT_POLICY, (agent_id, version, canonical_json(manifest), digest, now()))
+            risk = inventory.link_policy(self, c, agent_id, row["policy_version"], version, policy, reviewed=False)
             c.run(Statement.SET_POLICY_VERSION, (version, agent_id))
             c.run(Statement.STOP_SHADOW_FOR_AGENT, (now(), agent_id))
             self.events.append(c, event_type="policy.updated", source="registry", actor_type="operator", actor_id=operator.operator_id,
                                agent_id=agent_id, policy_version=version, reason_code="OWNER_DIRECT_UPDATE",
-                               details={"deployment_mode": self.settings.deployment_mode})
+                               details={"deployment_mode": self.settings.deployment_mode,
+                                        **({"risk": risk.evidence()} if risk is not None else {})})
         return {"agent_id": agent_id, "policy_version": version}
 
     def create_session(self, data: SessionCreate, operator):
@@ -257,6 +300,23 @@ class SecurityCore:
             if previous and previous["status"] == "frozen":
                 raise SocError("SESSION_FROZEN", 409)
             grant, root_id, reusable = prepare_delegation(self, c, data, operator, previous, captured)
+            if self.db.agent_inventory:
+                context = inventory.context_for(c, data.agent_id, captured)
+                policy = c.run(Statement.EFFECTIVE_POLICY, (data.agent_id,)).fetchone()
+                try:
+                    manifest = verified_manifest(policy["manifest"], policy["digest"])
+                except (ValidationError, TypeError, ValueError):
+                    raise SocError("AGENT_PROFILE_DRIFT", 403) from None
+                lease_budget = data.budget_limit
+                if previous and previous["status"] == "active" and previous["expires_at"] > captured and data.reuse_active and reusable:
+                    lease_budget = previous["budget_limit"]
+                risk = context.assess(manifest, budget=lease_budget, delegated=grant is not None)
+                denial = context.denial(risk, production=self.settings.production, budget=lease_budget)
+                if denial is not None:
+                    raise SocError(denial, 403)
+                c.run(Statement.INVENTORY_OBSERVE_LEASE, (data.agent_id, lease_budget, int(grant is not None)))
+            elif self.settings.production:
+                raise SocError("INVENTORY_STORE_REQUIRED", 503)
             has_memory_scope = grant is not None and any(scope in MEMORY_SCOPES.values() for scope in grant.scopes)
             bind_memory = (self.settings.production or data.bind_memory or has_memory_scope
                            or (previous is not None and requires_memory_lease(previous)))
@@ -355,14 +415,15 @@ class SecurityCore:
 
     def _decision_event(self, c, row, principal, session, *, shadow_action=None, history=None, intake=None,
                         prior_rate=None, mcp_pin=None, delegation=None, breaker_window=None,
-                        breaker_rules=(), breaker_trip=None):
+                        breaker_rules=(), breaker_trip=None, inventory_context=None, risk=None):
         shadow_tracks = False
         if shadow_action is not None:
             # A candidate-only rule can load history here. It sees the same
             # pre-decision steps as the effective rule even for this first claim.
             shadow_tracks = record_evaluation(self, c, session, shadow_action, row, history=history,
                                               prior_rate=prior_rate, delegation=delegation,
-                                              breaker_window=breaker_window)
+                                              breaker_window=breaker_window, inventory_context=inventory_context,
+                                              effective_risk=risk)
         event_id = self.events.append(c, event_type="policy.decision", source="security_core", actor_type="agent", actor_id=principal.key_id,
             agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"], request_id=row["request_id"],
             decision_id=row["decision_id"], policy_version=row["policy_version"], decision=row["decision"], reason_code=row["reason_code"],
@@ -371,6 +432,7 @@ class SecurityCore:
                      "approval_id": row["approval_id"], "cost_units": row["cost_units"],
                      **({"delegated": True} if is_delegated(session) else {}),
                      **({"mcp": mcp_pin.stamp()} if mcp_pin is not None else {}),
+                     **({"risk": risk.evidence()} if risk is not None else {}),
                      **self.events.provenance_details(row["taint_mask"], intake)})
         if intake is not None:
             store_evidence(c, session, intake, event_id)
@@ -417,7 +479,7 @@ class SecurityCore:
 
     def _deny(self, c, principal, session, action, digest, existing, reason, *, inspection=None, shadow_action=None,
               history=None, intake=None, mcp_pin=None, delegation=None, breaker_window=None,
-              breaker_rules=(), breaker_trip=None):
+              breaker_rules=(), breaker_trip=None, inventory_context=None, risk=None):
         if existing is None:
             row = self._create_decision(c, principal, session, action, digest, decision="DENY", reason=reason,
                                         state="denied", intake=intake, mcp_pin=mcp_pin)
@@ -429,7 +491,8 @@ class SecurityCore:
             row = c.run(Statement.DECISION_BY_ID, (existing["decision_id"],)).fetchone()
         event_id = self._decision_event(c, row, principal, session, shadow_action=shadow_action, history=history,
                                         intake=intake, mcp_pin=mcp_pin, delegation=delegation,
-                                        breaker_window=breaker_window, breaker_rules=breaker_rules, breaker_trip=breaker_trip)
+                                        breaker_window=breaker_window, breaker_rules=breaker_rules, breaker_trip=breaker_trip,
+                                        inventory_context=inventory_context, risk=risk)
         if inspection is not None:
             self.record_dlp(c, row, inspection, "block", direction="input", reason=reason, decision_event_id=event_id)
         if reason == "BUDGET_EXHAUSTED":
@@ -473,6 +536,9 @@ class SecurityCore:
                 return self._unbound_denial(c, action, "AUTH_REQUIRED")
             session = self._session(c, principal.agent_id, action.session_id)
             if session is None:
+                reason = self._inventory_identity(c, principal.agent_id)
+                if reason in inventory.DRIFT_REASONS:
+                    inventory.record_signal(self, c, reason, "gateway_claim", agent_id=principal.agent_id)
                 return self._unbound_denial(c, action, "SESSION_NOT_AVAILABLE", principal)
             live = None
             private = ()
@@ -493,6 +559,13 @@ class SecurityCore:
             if action.kind == "memory" and not memory_lease_matches(
                     self._memory_lease_key, session, memory_lease, require=self.settings.production):
                 return self._unbound_denial(c, action, "MEMORY_LEASE_REQUIRED", principal, session)
+            try:
+                inventory_context, risk = self._session_inventory(c, session)
+            except SocError as exc:
+                if exc.code in inventory.DRIFT_REASONS or exc.code == "INVALID_POLICY":
+                    inventory.record_signal(self, c, "AGENT_PROFILE_DRIFT" if exc.code == "INVALID_POLICY" else exc.code,
+                                            "gateway_claim", agent_id=principal.agent_id)
+                return self._unbound_denial(c, action, exc.code, principal, session)
             if self.db.circuit_breakers:
                 contained = containment_reason(c, session, action.kind, action.name, now())
                 if contained is not None:
@@ -532,6 +605,16 @@ class SecurityCore:
             ).fetchone():
                 return self._unbound_denial(c, action, "MCP_PIN_INVALIDATED", principal, session, mcp_pin=mcp_pin)
             active_lease = session["status"] == "active" and session["expires_at"] > now()
+            if inventory_context is not None and active_lease and inspection.counts and not inventory_context.row["observed_sensitive"]:
+                c.run(Statement.INVENTORY_OBSERVE_SENSITIVE, (principal.agent_id,))
+                inventory_context = inventory.context_for(c, principal.agent_id, now())
+                risk = inventory_context.assess(self._manifest(session), budget=session["budget_limit"],
+                                                delegated=is_delegated(session), sensitive=True)
+                denial = inventory_context.denial(risk, production=self.settings.production, budget=session["budget_limit"])
+                if denial is not None:
+                    return self._unbound_denial(c, action, denial, principal, session, mcp_pin=mcp_pin)
+            tier_review = risk is not None and tier_review_required(risk, production=self.settings.production,
+                kind=action.kind, name=action.name, target=action.target)
             intake = request_evidence(action, sensitive=bool(inspection.counts)) if existing is None and active_lease else None
             effective_taint = intake.context_mask(taint) if intake is not None else taint
             rule = authority = delegation_denial = None
@@ -575,6 +658,8 @@ class SecurityCore:
                     return self._unbound_denial(c, action, "SESSION_NOT_ACTIVE", principal, session, mcp_pin=mcp_pin)
                 if existing["policy_version"] != session["policy_version"]:
                     return self._unbound_denial(c, action, "POLICY_CHANGED", principal, session, mcp_pin=mcp_pin)
+                if tier_review and not existing["approval_id"]:
+                    return self._unbound_denial(c, action, "RISK_CONTEXT_CHANGED", principal, session, mcp_pin=mcp_pin)
                 try:
                     self._manifest(session)
                 except (ValidationError, ValueError):
@@ -606,7 +691,8 @@ class SecurityCore:
             history = SequenceHistory(c, session)
             decision_evidence = {"shadow_action": action if existing is None else None, "history": history, "intake": intake,
                                  "mcp_pin": mcp_pin, "delegation": live,
-                                 "breaker_window": breaker_window, "breaker_rules": breaker_rules}
+                                 "breaker_window": breaker_window, "breaker_rules": breaker_rules,
+                                 "inventory_context": inventory_context, "risk": risk}
             if rule is None:
                 return self._deny(c, principal, session, action, digest, existing, "ACTION_NOT_PERMITTED", **decision_evidence)
             if live is None and rule.delegated_scopes:
@@ -644,10 +730,15 @@ class SecurityCore:
                     return self._deny(c, principal, session, action, digest, existing, "TOOL_RATE_LIMITED", **decision_evidence)
             cost = action_cost(action, rule.cost_units)
             first_decision = existing is None
-            approval_required = (sequence is not None or restriction is not None or rule.require_approval
+            if tier_review and existing is not None and existing["state"] == "reserved" and not existing["approval_id"]:
+                return self._deny(c, principal, session, action, digest, existing, "RISK_CONTEXT_CHANGED", **decision_evidence)
+            approval_required = (tier_review or sequence is not None or restriction is not None or rule.require_approval
                                  or (authority is not None and authority.requires_approval)
-                                 or dlp_operation == "require_approval")
+                                 or dlp_operation == "require_approval"
+                                 or (existing is not None and existing["reason_code"] == "RISK_TIER_APPROVAL_REQUIRED"))
             pending_reason = "DLP_APPROVAL_REQUIRED" if dlp_operation == "require_approval" else "APPROVAL_REQUIRED"
+            if tier_review and pending_reason == "APPROVAL_REQUIRED":
+                pending_reason = "RISK_TIER_APPROVAL_REQUIRED"
             if restriction is not None:
                 pending_reason = restriction.reason
             if sequence is not None:
@@ -743,9 +834,10 @@ class SecurityCore:
                     or not hmac.compare_digest(row["fingerprint"], expected_fingerprint)):
                 raise SocError("APPROVAL_CONTEXT_CHANGED", 409)
             try:
+                self._session_inventory(c, session)
                 manifest = self._manifest(session)
-            except (ValidationError, ValueError):
-                raise SocError("INVALID_POLICY", 409) from None
+            except (SocError, ValidationError, ValueError):
+                raise SocError("APPROVAL_CONTEXT_CHANGED", 409) from None
             rule = match_policy_rule(manifest, session["approved_task"], kind=row["kind"], name=row["name"], target=row["target"])
             if rule is None:
                 raise SocError("APPROVAL_CONTEXT_CHANGED", 409)
@@ -801,8 +893,12 @@ class SecurityCore:
             active = memory_lease_matches(self._memory_lease_key, session, memory_lease, require=self.settings.production)
         if active:
             try:
+                _, risk = self._session_inventory(c, session)
                 manifest = self._manifest(session)
                 active = row["dlp_version"] == policy_from_session(session).version
+                if active and risk is not None and not row["approval_id"]:
+                    active = not tier_review_required(risk, production=self.settings.production,
+                        kind=row["kind"], name=row["name"], target=row["target"])
                 if active:
                     self._decision_delegation(c, session, row)
                 current_taint = session_mask(session)
@@ -843,6 +939,8 @@ class SecurityCore:
             sequence_session=session, sequence_steps=self.events.outcome_steps(row["name"], outcome))
         if record is not None:
             store_evidence(c, session, record, event_id)
+            if self.db.agent_inventory and record.mask & SENSITIVE:
+                c.run(Statement.INVENTORY_OBSERVE_SENSITIVE, (row["agent_id"],))
         return payload
 
     def read_outcome(self, principal, decision_id, *, mcp=False, memory_lease=None):
@@ -857,6 +955,20 @@ class SecurityCore:
                     (principal.agent_id, decision_id, now())).fetchone()
             if row:
                 session = c.run(Statement.SESSION_BY_ID, (row["session_id"],)).fetchone()
+                binding_session = self._session(c, principal.agent_id, row["session_id"]) if self.db.agent_inventory else None
+                stored = None
+                if binding_session is not None:
+                    try:
+                        _, risk = self._session_inventory(c, binding_session)
+                    except (SocError, ValidationError, ValueError):
+                        return None, None
+                    if risk is not None and tier_review_required(risk, production=self.settings.production,
+                            kind=row["action_kind"], name=row["action_name"], target=row["action_target"]):
+                        stored = c.run(Statement.DECISION_BY_ID, (decision_id,)).fetchone()
+                        if not stored or not stored["approval_id"]:
+                            return None, None
+                elif self.db.agent_inventory or self.settings.production:
+                    return None, None
                 if self.db.circuit_breakers and containment_reason(
                         c, session, row["action_kind"], row["action_name"], now()) is not None:
                     return None, None
@@ -865,8 +977,8 @@ class SecurityCore:
                     return None, None
                 private = ()
                 if is_delegated(session):
-                    binding_session = self._session(c, principal.agent_id, row["session_id"])
-                    stored = c.run(Statement.DECISION_BY_ID, (decision_id,)).fetchone()
+                    binding_session = binding_session or self._session(c, principal.agent_id, row["session_id"])
+                    stored = stored or c.run(Statement.DECISION_BY_ID, (decision_id,)).fetchone()
                     if binding_session is None or stored is None:
                         return None, None
                     try:
@@ -886,11 +998,14 @@ class SecurityCore:
             if not self._principal_active(c, principal) or not session or session["status"] != "active" or session["expires_at"] <= now():
                 return []
             try:
+                _, risk = self._session_inventory(c, session)
                 manifest = self._manifest(session)
                 live = live_delegation(self, c, session, now())
             except (SocError, ValueError, ValidationError):
                 return []
-            return [{**tool_definition(rule.name, mcp=True), "requires_approval": rule.require_approval}
+            return [{**tool_definition(rule.name, mcp=True), "requires_approval": rule.require_approval or (
+                        risk is not None and tier_review_required(risk, production=self.settings.production,
+                        kind=rule.kind, name=rule.name, target=rule.targets[0]))}
                     for rule in manifest.rules if rule.kind == "tool" and rule.name in TOOL_MODELS
                     and session["approved_task"] in rule.tasks
                     and self._has_visible_resource(rule, live)
@@ -916,8 +1031,9 @@ class SecurityCore:
                     or session["expires_at"] <= now() or is_delegated(session)):
                 return None, []
             try:
+                _, risk = self._session_inventory(c, session)
                 manifest = self._manifest(session)
-            except (ValueError, ValidationError):
+            except (SocError, ValueError, ValidationError):
                 return None, []
             tools = []
             for rule in manifest.rules:
@@ -932,7 +1048,9 @@ class SecurityCore:
                 except SocError:
                     continue
                 if pin is not None and pin.status == "active" and configured_endpoint(self.settings, pin) is not None:
-                    tools.append((pin, rule.require_approval))
+                    review = risk is not None and tier_review_required(risk, production=self.settings.production,
+                        kind="tool", name=rule.name, target=route[0])
+                    tools.append((pin, rule.require_approval or review))
             return session, tools
 
     def observe(self, principal, data: RuntimeObservation):
@@ -940,6 +1058,7 @@ class SecurityCore:
             session = self._session(c, principal.agent_id, data.session_id)
             if not self._principal_active(c, principal) or not session or session["status"] != "active" or session["expires_at"] <= now():
                 raise SocError("SESSION_NOT_AVAILABLE", 403)
+            self._session_inventory(c, session)
             live = live_delegation(self, c, session, now())
             private = (live.record.grant.end_user_id,) if live is not None else ()
             if inspect_for_core(self, data.observation_id, extra_secrets=private):
@@ -957,6 +1076,7 @@ class SecurityCore:
             session = self._session(c, principal.agent_id, data.session_id)
             if not self._principal_active(c, principal) or not session or session["status"] != "active" or session["expires_at"] <= now():
                 raise SocError("SESSION_NOT_AVAILABLE", 403)
+            self._session_inventory(c, session)
             live = live_delegation(self, c, session, now())
             private = (live.record.grant.end_user_id,) if live is not None else ()
             inspection = inspect_dlp(self, data.content, extra_secrets=private)
@@ -967,5 +1087,7 @@ class SecurityCore:
                 policy_version=session["policy_version"], details={**self.events.provenance_details(taint, record),
                     "reported_origin": data.content_origin, "categories": inspection.categories})
             store_evidence(c, session, record, event_id)
+            if self.db.agent_inventory and record.mask & SENSITIVE:
+                c.run(Statement.INVENTORY_OBSERVE_SENSITIVE, (principal.agent_id,))
             return {"provenance_id": record.provenance_id, "source": record.source.value,
                     "labels": record.trust_labels, "taint": labels(taint)}
