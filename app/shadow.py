@@ -86,7 +86,25 @@ def _candidate_result(core, repository, manifest, session, action, mask, history
     return "would_allow"
 
 
-def record_evaluation(core, repository, session, action, decision, *, history=None, prior_rate=None, delegation=None):
+def _verified_candidate(candidate, session):
+    if (not hmac.compare_digest(candidate["base_digest"], session["digest"])
+            or not hmac.compare_digest(candidate["selected_digest"], candidate["candidate_digest"])):
+        raise SocError("INVALID_POLICY", 409)
+    return manifest_from_row(candidate, "candidate_manifest", "candidate_digest")
+
+
+def candidate_tracks_breakers(repository, session):
+    candidate = repository.run(Statement.ACTIVE_POLICY_SHADOW, (session["agent_id"], session["policy_version"])).fetchone()
+    if candidate is None:
+        return False
+    try:
+        return bool(_verified_candidate(candidate, session).circuit_breakers)
+    except (SocError, TypeError):
+        return False
+
+
+def record_evaluation(core, repository, session, action, decision, *, history=None, prior_rate=None,
+                      delegation=None, breaker_window=None):
     """Observe an eligible first decision. The return path has no authority."""
     candidate = repository.run(
         Statement.ACTIVE_POLICY_SHADOW, (decision["agent_id"], session["policy_version"])
@@ -94,20 +112,26 @@ def record_evaluation(core, repository, session, action, decision, *, history=No
     if candidate is None:
         return
     mask = decision["taint_mask"]
+    candidate_trip = None
+    tracks = False
     try:
-        if (not hmac.compare_digest(candidate["base_digest"], session["digest"])
-                or not hmac.compare_digest(candidate["selected_digest"], candidate["candidate_digest"])):
-            raise SocError("INVALID_POLICY", 409)
-        manifest = manifest_from_row(candidate, "candidate_manifest", "candidate_digest")
+        manifest = _verified_candidate(candidate, session)
     except (SocError, TypeError):
         result = "unavailable"
     else:
+        tracks = bool(manifest.circuit_breakers)
         result = _candidate_result(core, repository, manifest, session, action, mask,
                                    history or SequenceHistory(repository, session), decision, prior_rate, delegation)
+        if result == "would_allow" and tracks and breaker_window is not None:
+            candidate_trip = breaker_window.evaluate_candidate(manifest, decision)
+            if candidate_trip is not None:
+                result = "would_deny"
     core.events.append(repository, event_type="policy.shadow_evaluated", source="policy_shadow",
         actor_type="service", agent_id=decision["agent_id"], decision_id=decision["decision_id"],
         policy_version=session["policy_version"], dedup_key=f"shadow:{decision['decision_id']}",
         details={"kind": action.kind, "action": action.name, "effective_version": session["policy_version"],
                  "effective_result": decision["decision"], "effective_reason_code": decision["reason_code"],
                  "candidate_version": candidate["change_id"], "would_be_decision": result, "taint": labels(mask),
-                 **({"delegated": True} if delegation is not None else {})})
+                 **({"delegated": True} if delegation is not None else {}),
+                 **({"circuit_breaker": candidate_trip.evidence()} if candidate_trip is not None else {})})
+    return tracks

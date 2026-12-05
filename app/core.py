@@ -476,6 +476,7 @@ class SecurityCore:
                 return self._unbound_denial(c, action, "SESSION_NOT_AVAILABLE", principal)
             live = None
             private = ()
+            record = None
             if is_delegated(session):
                 try:
                     record = delegation_record(c, session)
@@ -487,9 +488,6 @@ class SecurityCore:
                                            reason_code="SENSITIVE_METADATA_BLOCKED")
                         return Authorization(PolicyDecision(request_id="redacted", decision="DENY", state="denied",
                                                             reason_code="SENSITIVE_METADATA_BLOCKED"))
-                    live = live_delegation(self, c, session, now(), record=record)
-                    if scope_for_action(action.kind, action.name) is None:
-                        raise SocError("DELEGATED_ACTION_UNSUPPORTED", 403)
                 except SocError as exc:
                     return self._unbound_denial(c, action, exc.code, principal, session)
             if action.kind == "memory" and not memory_lease_matches(
@@ -499,6 +497,13 @@ class SecurityCore:
                 contained = containment_reason(c, session, action.kind, action.name, now())
                 if contained is not None:
                     return self._unbound_denial(c, action, contained, principal, session)
+            if record is not None:
+                try:
+                    live = live_delegation(self, c, session, now(), record=record)
+                    if scope_for_action(action.kind, action.name) is None:
+                        raise SocError("DELEGATED_ACTION_UNSUPPORTED", 403)
+                except SocError as exc:
+                    return self._unbound_denial(c, action, exc.code, principal, session)
             mcp_pin = None
             if action.kind == "tool" and is_mcp_tool(action.name):
                 mcp_pin, denial = self._mcp_gate(c, session, action, mcp_observation)
