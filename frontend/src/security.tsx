@@ -2,7 +2,7 @@ import {useEffect, useState} from 'react';
 import type {FormEvent} from 'react';
 import {api,apiResponse,post,label,short,timestamp,RequestError} from './api';
 import type {OperatorIdentity} from './api';
-import type {ShadowGroup,ShadowReport,ShadowReportRow,TaintLabel} from './types';
+import type {InventoryAgent,InventoryLifecycle,InventoryMetadata,InventoryPage,ShadowGroup,ShadowReport,ShadowReportRow,TaintLabel} from './types';
 import {Badge,Empty,Panel,Metric} from './ui';
 import {Icon} from './icons';
 import type {IconName} from './icons';
@@ -75,6 +75,92 @@ function RemoteWarning({failure,onRetry}:{failure:string;onRetry:()=>void}){
 
 function EvidenceLinks({ids,onOpen}:{ids:string[];onOpen:(id:string)=>void}){
   return ids.length?<div className="evidence-links">{ids.map(id=><button key={id} className="evidence-link" onClick={()=>onOpen(id)}><Icon name="link" size={12}/>Event {short(id)}</button>)}</div>:<span className="small muted-text">No matching evidence recorded yet.</span>;
+}
+
+const INVENTORY_PATH='/admin/agent-inventory';
+type InventoryEditor={agent:InventoryAgent;metadata:InventoryMetadata;lifecycle:InventoryLifecycle};
+
+export function InventoryView(props:SharedProps&{onOpenEvent:(id:string)=>void}){
+  const canManage=props.me.capabilities.includes('manage');
+  const [after,setAfter]=useState(''),[reload,setReload]=useState(0),[busy,setBusy]=useState(false);
+  const [editor,setEditor]=useState<InventoryEditor|null>(null);
+  const {data,loading,failure}=useRemote<InventoryPage>(props,`${INVENTORY_PATH}?after=${encodeURIComponent(after)}`.replace(/\?after=$/,''),reload);
+  const current=data?.agents.find(agent=>agent.agent_id===editor?.agent.agent_id);
+  const stale=!!(current&&editor&&current.revision!==editor.agent.revision);
+
+  async function save(event:FormEvent<HTMLFormElement>){
+    event.preventDefault();
+    if(!canManage||!editor||busy||stale||failure)return;
+    if(editor.lifecycle==='retired'&&!window.confirm('Retire this agent permanently and close its active leases?'))return;
+    const {agent,metadata,lifecycle}=editor;
+    setBusy(true);
+    try{
+      await api(props.adminKey,`${INVENTORY_PATH}/${agent.agent_id}`,{method:'PATCH',body:JSON.stringify({
+        expected_revision:agent.revision,metadata,...(lifecycle!==agent.lifecycle?{lifecycle}:{}),
+      })});
+      setEditor(null);setReload(value=>value+1);props.onNotice('Agent inventory updated.');
+      await props.onRefresh();
+    }catch(error){report(props,error);setReload(value=>value+1);}
+    finally{setBusy(false);}
+  }
+
+  const updateMetadata=(changes:Partial<InventoryMetadata>)=>setEditor(value=>value&&({...value,metadata:{...value.metadata,...changes}}));
+  return <div data-testid="agent-inventory">
+    <RemoteWarning failure={failure} onRetry={()=>setReload(value=>value+1)}/>
+    <Panel title="Registered agents" icon="agent" action={<>
+      {after&&<button className="secondary" disabled={loading||busy} onClick={()=>{setAfter('');setEditor(null);}}>First page</button>}
+      {data?.next_after&&<button className="secondary" disabled={loading||busy} onClick={()=>{setAfter(data.next_after??'');setEditor(null);}}>Next page</button>}
+    </>}>
+      {data?.agents.length?<div className="table-scroll"><table><thead><tr>
+        <th>Agent and policy</th><th>Risk tier</th><th>Ownership</th><th>Lifecycle and containment</th>{canManage&&<th>Action</th>}
+      </tr></thead><tbody>{data.agents.map(agent=><tr key={agent.agent_id} data-testid="inventory-agent-row">
+        <td><strong>{agent.name}</strong><div className="small muted-text">{agent.framework} · Policy v{agent.policy_version}</div>
+          <details><summary>Capabilities and usage</summary><div>{agent.capabilities?.join(', ')||'No declared capabilities'}</div>
+            {!!agent.mcp_servers?.length&&<div>MCP {agent.mcp_servers.join(', ')}</div>}
+            {agent.observed_obo&&<div>Delegated leases observed</div>}
+            {!!agent.largest_budget&&<div>Largest lease budget {agent.largest_budget}</div>}
+          </details></td>
+        <td>{agent.risk?<><Badge value={agent.risk.tier}/><details><summary>Score {agent.risk.score}</summary>
+            {agent.risk.factors.map(factor=><div key={factor.code}>{label(factor.code)} +{factor.points}</div>)}
+            {agent.risk.minimum_tier!=='low'&&<div>Policy floor {agent.risk.minimum_tier}</div>}
+          </details></>:<Badge value="unavailable"/>}</td>
+        <td><strong>{agent.metadata?.owner_ref||agent.metadata?.team_ref||'Unassigned'}</strong>
+          {agent.metadata?.owner_ref&&agent.metadata.team_ref&&<div>{agent.metadata.team_ref}</div>}
+          {agent.metadata&&<div className="small muted-text">{label(agent.metadata.environment)} · {label(agent.metadata.data_sensitivity)}</div>}</td>
+        <td><Badge value={agent.lifecycle||'unmanaged'}/>{agent.circuit_breaker_active&&<div>Active circuit breaker</div>}
+          {agent.frozen_session&&<div>Frozen lease or conversation</div>}
+          {agent.gate_reason&&<div className="warning-text small">{label(agent.gate_reason)}</div>}</td>
+        {canManage&&<td>{agent.metadata&&agent.lifecycle&&agent.lifecycle!=='retired'&&
+          <button className="secondary" disabled={busy} onClick={()=>setEditor({agent,metadata:agent.metadata!,lifecycle:agent.lifecycle!})}>Edit inventory</button>}</td>}
+      </tr>)}</tbody></table></div>:<Empty>{loading?'Loading inventory':'No registered agents on this page.'}</Empty>}
+      {editor&&canManage&&<form className="security-body" onSubmit={save} data-testid="inventory-editor">
+        <h3>{editor.agent.name}</h3>
+        <div className="chip-row">
+          <label>Owner reference <input aria-label="Owner reference" maxLength={80} value={editor.metadata.owner_ref??''} onChange={event=>updateMetadata({owner_ref:event.target.value||null})}/></label>
+          <label>Team reference <input aria-label="Team reference" maxLength={80} value={editor.metadata.team_ref??''} onChange={event=>updateMetadata({team_ref:event.target.value||null})}/></label>
+          <label>Environment <select aria-label="Agent environment" value={editor.metadata.environment} onChange={event=>updateMetadata({environment:event.target.value as InventoryMetadata['environment']})}>
+            {['unknown','development','staging','production'].map(value=><option key={value}>{value}</option>)}
+          </select></label>
+          <label>Data sensitivity <select aria-label="Data sensitivity" value={editor.metadata.data_sensitivity} onChange={event=>updateMetadata({data_sensitivity:event.target.value as InventoryMetadata['data_sensitivity']})}>
+            {['public','internal','confidential','restricted'].map(value=><option key={value}>{value}</option>)}
+          </select></label>
+          <label>Lifecycle <select aria-label="Agent lifecycle" value={editor.lifecycle} onChange={event=>setEditor({...editor,lifecycle:event.target.value as InventoryLifecycle})}>
+            {['active','suspended','retired'].map(value=><option key={value}>{value}</option>)}
+          </select></label>
+        </div>
+        {stale&&<p className="warning-text" role="alert">Inventory changed. Reopen the editor to use the latest revision.</p>}
+        <div className="card-actions"><button className="primary" disabled={busy||stale||!!failure}>Save inventory</button>
+          <button type="button" className="secondary" disabled={busy} onClick={()=>setEditor(null)}>Cancel</button></div>
+      </form>}
+    </Panel>
+    <Panel title="Unmanaged activity" subtitle="Gateway and operator-reported triage signals" icon="incident">
+      {data?.signals.length?<div className="table-scroll"><table><thead><tr><th>Signal</th><th>Source</th><th>Time</th><th>Evidence</th></tr></thead>
+        <tbody>{data.signals.map(event=><tr key={event.event_id} data-testid="inventory-signal-row">
+          <td>{label(event.reason_code??'review_requested')}</td><td>{label(String(event.details.channel??event.source))}</td>
+          <td>{timestamp(event.occurred_at)}</td><td><button className="evidence-link" onClick={()=>props.onOpenEvent(event.event_id)}>Event {short(event.event_id)}</button></td>
+        </tr>)}</tbody></table></div>:<Empty>No unmanaged activity recorded.</Empty>}
+    </Panel>
+  </div>;
 }
 
 function DlpPolicyPanel(props:SharedProps){

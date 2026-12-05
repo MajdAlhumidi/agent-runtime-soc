@@ -8,6 +8,7 @@ from .mcp_registry import invalidate_unclaimed, injection_signals, verified_desc
 from .errors import SocError
 from .guardrails import inspect_dlp, inspect_for_core
 from .identity import CAPABILITIES, require_capability
+from .inventory import link_policy
 from .schemas import PolicyManifest
 from .security import canonical_json, fingerprint, new_id, now
 from .storage.statements import Statement
@@ -130,6 +131,10 @@ def rule_diff(base, candidate):
     after = {(r.kind,r.name):r.model_dump(mode="json") for r in candidate.rules}
     before.update({("circuit_breaker", rule.id): rule.model_dump(mode="json") for rule in base.circuit_breakers})
     after.update({("circuit_breaker", rule.id): rule.model_dump(mode="json") for rule in candidate.circuit_breakers})
+    if base.risk_controls is not None:
+        before[("risk_controls", "inventory")] = base.risk_controls.model_dump(mode="json")
+    if candidate.risk_controls is not None:
+        after[("risk_controls", "inventory")] = candidate.risk_controls.model_dump(mode="json")
     changes = []
     for kind,name in sorted(set(before) | set(after)):
         old,new = before.get((kind,name)),after.get((kind,name))
@@ -271,6 +276,7 @@ def activate_draft(core, operator, change_id, data):
         next_version = base["version"] + 1
         c.run(Statement.INSERT_POLICY, (row["agent_id"], next_version,
                   canonical_json(manifest.model_dump(mode="json")), row["candidate_digest"], now()))
+        risk = link_policy(core, c, row["agent_id"], base["version"], next_version, manifest, reviewed=True)
         c.run(Statement.SET_POLICY_VERSION, (next_version, row["agent_id"]))
         c.run(Statement.ACTIVATE_POLICY_CHANGE,
                   (operator.operator_id, now(), next_version, change_id))
@@ -278,6 +284,8 @@ def activate_draft(core, operator, change_id, data):
         details = {"change_id": change_id, "candidate_digest": row["candidate_digest"],
                    "reviewed_by": row["reviewed_by"], "previous_version": base["version"],
                    "source_version": row["source_version"]}
+        if risk is not None:
+            details["risk"] = risk.evidence()
         if data.reason is not None:
             details["reason"] = data.reason
         core.events.append(c, event_type="policy.activated", source="governance", actor_type="operator", actor_id=operator.operator_id,

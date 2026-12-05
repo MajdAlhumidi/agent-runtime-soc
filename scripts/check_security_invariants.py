@@ -115,11 +115,12 @@ def check_shadow_evidence(module):
     event = {argument.arg: argument.value for argument in append.keywords}
     fields = {ast.literal_eval(key) for key in event["details"].keys if key is not None}
     extra = [value for key, value in zip(event["details"].keys, event["details"].values) if key is None]
-    if (len(extra) != 2 or not all(isinstance(item, ast.IfExp) and ast.literal_eval(item.orelse) == {}
+    if (len(extra) != 3 or not all(isinstance(item, ast.IfExp) and ast.literal_eval(item.orelse) == {}
                                    for item in extra)
             or ast.literal_eval(extra[0].body) != {"delegated": True}
-            or ast.unparse(extra[1].body) != "{'circuit_breaker': candidate_trip.evidence()}"):
-        raise ValueError("Shadow extras must be limited to the delegation marker and numeric breaker evidence")
+            or ast.unparse(extra[1].body) != "{'candidate_risk': candidate_risk}"
+            or ast.unparse(extra[2].body) != "{'circuit_breaker': candidate_trip.evidence()}"):
+        raise ValueError("Shadow extras must be limited to delegation, tier, and breaker evidence")
     if (ast.literal_eval(event["event_type"]) != "policy.shadow_evaluated"
             or ast.literal_eval(event["source"]) != "policy_shadow"
             or ast.literal_eval(event["actor_type"]) != "service"
@@ -523,7 +524,8 @@ def check_encryption_at_rest(root, modules):
                             "tests/test_encryption_at_rest.py::test_all_registered_fields_are_ciphertext",
                             "tests/test_delegated_identity.py::test_migration_0012_encrypts_new_fields_and_restores_wal",
                             "tests/test_memory_lifecycle.py::test_migration_0013_encrypts_new_provenance_and_restores_wal",
-                            "tests/test_circuit_breakers.py::test_migration_0014_encrypted_wal_restore_and_key_rotation"],
+                            "tests/test_circuit_breakers.py::test_migration_0014_encrypted_wal_restore_and_key_rotation",
+                            "tests/test_agent_inventory.py::test_migration_0015_inventory_ciphertext_wal_restore_and_rotation"],
                            cwd=root, timeout=90, check=False)
     if probe.returncode != 0:
         raise ValueError("Raw SQLite encryption coverage failed for the sensitive column registry")
@@ -612,6 +614,32 @@ def check_circuit_breakers(modules):
     print("Circuit-breaker policy checks precede the claim and containment has transaction-bound evidence and release")
 
 
+def check_agent_inventory(modules):
+    migrations = migration_registrations(modules)
+    if len(migrations) < 15 or (ast.literal_eval(migrations[14].elts[0]),
+                                ast.unparse(migrations[14].elts[2])) != ("0015", "v0015.apply"):
+        raise ValueError("Agent inventory requires migration 0015")
+    for call in ("register_live_views", "register_ciphertext_guards"):
+        check_call(modules, "app/storage/migrations/v0015.py", "apply", call, None)
+    core = "app/core.py"
+    claim = next(node for node in ast.walk(modules[core]) if isinstance(node, ast.FunctionDef) and node.name == "authorize")
+    tx = next((node for node in claim.body if isinstance(node, ast.With)
+               and ast.unparse(node.items[0].context_expr) == "self.db.write_store()"), None)
+    profile = find_call(modules[core], "authorize", "self._session_inventory", None)
+    approval = check_call(modules, core, "authorize", "tier_review_required", None)
+    if tx is None or profile is None or profile not in set(ast.walk(tx)) or approval >= statement_line(claim, "CHARGE_ACTIVE_SESSION"):
+        raise ValueError("Inventory risk and tier review must gate the atomic claim before budget or approval consumption")
+    for stage in ("_claimed_row", "read_outcome", "mcp_tools_for_lease", "approve"):
+        check_call(modules, core, stage, "self._session_inventory", None)
+    check_call(modules, core, "create_session", "inventory.context_for", None)
+    authorization = find_call(modules["app/inventory.py"], "update_inventory", "require_capability", None)
+    if authorization is None or ast.literal_eval(authorization.args[2]) != "manage":
+        raise ValueError("Agent inventory mutations require an authorized owner")
+    check_call(modules, "app/governance.py", "activate_draft", "link_policy", None)
+    check_call(modules, "app/shadow.py", "record_evaluation", "_candidate_tier", None)
+    print("Inventory links reviewed policy versions and checks tenant-scoped posture before lease, claim, and dispatch")
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     modules = {path.relative_to(root).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
@@ -641,6 +669,7 @@ def main() -> int:
         check_delegated_identity(modules)
         check_memory_boundaries(modules)
         check_circuit_breakers(modules)
+        check_agent_inventory(modules)
         check_encryption_at_rest(root, modules)
     except (ValueError, subprocess.TimeoutExpired) as exc:
         print(exc)

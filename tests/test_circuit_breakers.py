@@ -284,7 +284,7 @@ def test_migration_0014_encrypted_wal_restore_and_key_rotation(tmp_path, monkeyp
                 "--to-key", "breaker-restore-2", "--operation-id", "breaker-rotation-2", "--create-key")
         assert journal_identity(cli("verify_audit", "--db", restored, "--key-dir", keys.directory)) == expected
         with closing(sqlite3.connect(restored)) as raw:
-            assert raw.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == ("0014",)
+            assert raw.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == ("0015",)
             assert raw.execute("PRAGMA foreign_key_check").fetchall() == []
             for table in ("circuit_breaker_states", "circuit_breaker_counters"):
                 for column in SENSITIVE_COLUMNS[table]:

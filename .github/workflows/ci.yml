@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      benchmark_base:
+        description: Accepted ancestor commit for the same-runner benchmark
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -120,8 +125,14 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          MANUAL_BASE: ${{ inputs.benchmark_base }}
         run: |
           base_sha="$PR_BASE"
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && -n "$MANUAL_BASE" ]]; then
+            [[ "$MANUAL_BASE" =~ ^[0-9a-f]{40}$ ]]
+            git merge-base --is-ancestor "$MANUAL_BASE" HEAD
+            base_sha="$MANUAL_BASE"
+          fi
           if [[ -z "$base_sha" && "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]]; then
             base_sha="$(git merge-base HEAD "origin/$DEFAULT_BRANCH")"
           fi
@@ -216,7 +227,7 @@ jobs:
           rotation_cli = [sys.executable, "scripts/rotate_data_keys.py", "--db", str(source), *key_args]
           with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as connection:
               assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal", "Source must be in WAL mode"
-              assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0014"
+              assert connection.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0015"
               assert connection.execute("SELECT DISTINCT typeof(payload) FROM events").fetchall() == [("blob",)]
               memory_fields = connection.execute(
                   "SELECT namespace,item_key,value,write_provenance FROM memory_entries"

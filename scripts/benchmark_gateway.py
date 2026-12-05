@@ -61,7 +61,8 @@ def install_mcp_pin(client, admin):
     return draft["descriptor_digest"]
 
 
-def provision(client, admin, *, shadow, sequence, sequence_history_rows, parameters, mcp, memory=False, breakers=False):
+def provision(client, admin, *, shadow, sequence, sequence_history_rows, parameters, mcp,
+              memory=False, breakers=False, inventory=False):
     rules = [
         {"kind": "tool", "name": "catalog_lookup", "targets": ["SKU-100"], "tasks": ["sales"], "cost_units": 1},
         {"kind": "tool", "name": "discount_apply", "targets": ["SKU-100"], "tasks": ["sales"], "cost_units": 3,
@@ -93,10 +94,13 @@ def provision(client, admin, *, shadow, sequence, sequence_history_rows, paramet
         {"id": "spend-window", "detector": "cost_velocity", "scope": "agent", "action": "freeze",
          "window_seconds": 300, "threshold": 200_000},
     ] if breakers else []
+    risk_controls = {"minimum_tier": "critical", "budget_ceiling": 200_000} if inventory else None
     response = client.post("/admin/agents", headers=admin, json={
         "name": "Fixture sales agent", "framework": "python",
         "integrations": ["mcp_stdio", "llm_proxy", "runtime_sdk"],
-        "policy": {"rules": rules, **({"circuit_breakers": breaker_rules} if breakers else {})},
+        "policy": {"rules": rules, **({"circuit_breakers": breaker_rules} if breakers else {}),
+                   **({"risk_controls": risk_controls} if inventory else {})},
+        **({"inventory": {"owner_ref": "benchmark-owner", "data_sensitivity": "restricted"}} if inventory else {}),
     })
     require(response.status_code == 201, f"Agent setup returned HTTP {response.status_code}")
     agent = response.json()
@@ -114,11 +118,12 @@ def provision(client, admin, *, shadow, sequence, sequence_history_rows, paramet
             candidate_rules[-1] = {**rules[-1], "parameter_policy": {
                 **parameter_policy, "rate_limit": {"max_calls": 1, "window_seconds": 86400},
             }}
-        if breakers:
+        if breakers or inventory:
             candidate_rules = rules
         draft = client.post(f"{agent_path}/policy-drafts", headers=admin, json={
             "expected_version": 1, "policy": {"rules": candidate_rules,
-                **({"circuit_breakers": [{**breaker_rules[1], "threshold": 1}]} if breakers else {})},
+                **({"circuit_breakers": [{**breaker_rules[1], "threshold": 1}]} if breakers else {}),
+                **({"risk_controls": {**risk_controls, "review_from": "high"}} if inventory else {})},
         })
         require(draft.status_code == 201, f"Shadow draft returned HTTP {draft.status_code}")
         change = draft.json()
@@ -141,7 +146,7 @@ def provision(client, admin, *, shadow, sequence, sequence_history_rows, paramet
     return headers
 
 
-def measure(db_path, *, shadow, sequence, parameters, mcp, breakers=False):
+def measure(db_path, *, shadow, sequence, parameters, mcp, breakers=False, inventory=False):
     import httpx
     from fastapi.testclient import TestClient
     from app.config import Settings
@@ -245,7 +250,8 @@ def measure(db_path, *, shadow, sequence, parameters, mcp, breakers=False):
 
         pin_digest = install_mcp_pin(client, admin) if mcp else None
         headers = provision(client, admin, shadow=shadow, sequence=sequence_rules,
-                            sequence_history_rows=seed_count, parameters=parameters, mcp=mcp, breakers=breakers)
+                            sequence_history_rows=seed_count, parameters=parameters, mcp=mcp,
+                            breakers=breakers, inventory=inventory)
         tool_body = {"name": MCP_TOOL if mcp else CATALOGUE_TOOL, "arguments": {"sku": "SKU-100"}, "session_id": headers["X-SOC-Session"]}
         for index in range(-seed_count, WARMUP + SAMPLES):
             if sequence:
@@ -283,8 +289,12 @@ def measure(db_path, *, shadow, sequence, parameters, mcp, breakers=False):
             (row,) = report.json()["rows"]
             candidate_allows = 1 if parameters else seed_count
             total = seed_count + WARMUP + SAMPLES
-            require(row["would_allow"] == candidate_allows and row["would_deny"] == total - candidate_allows
-                    and row["effective_allow"] == total, "Unexpected Shadow report totals")
+            if inventory:
+                require(row["would_require_approval"] == total and row["effective_allow"] == total,
+                        "Candidate tier review must leave live authorization unchanged")
+            else:
+                require(row["would_allow"] == candidate_allows and row["would_deny"] == total - candidate_allows
+                        and row["effective_allow"] == total, "Unexpected Shadow report totals")
         with app.state.core.db.read() as connection:
             require(connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal", "SQLite WAL unavailable")
             decisions, charge = connection.execute(
@@ -312,6 +322,7 @@ def measure(db_path, *, shadow, sequence, parameters, mcp, breakers=False):
             "decisions_and_outcomes": decisions, "shadow_enabled": shadow,
             **({"parameter_policy": True, "rate_charges": claims} if parameters else {}),
             **({"mcp_registry": True, "pinned_claims": bound} if mcp else {}),
+            **({"inventory_risk_controls": True} if inventory else {}),
             **({"sequence_window_seconds": window, "sequence_history_rows": seed_count,
                 "sequence_predicates_per_policy": len(predicates)} if sequence else {})}
 
@@ -364,7 +375,8 @@ def measure_memory(db_path, *, shadow):
             "operations": operations, "decisions_and_outcomes": len(decisions), "shadow_enabled": shadow}
 
 
-def suite(repo, db_dir, revision, *, shadow=False, sequence=False, parameters=False, mcp=False, memory=False, breakers=False):
+def suite(repo, db_dir, revision, *, shadow=False, sequence=False, parameters=False, mcp=False,
+          memory=False, breakers=False, inventory=False):
     if revision is None:
         revision = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     # Choose the checked-out implementation before importing the app.
@@ -376,7 +388,8 @@ def suite(repo, db_dir, revision, *, shadow=False, sequence=False, parameters=Fa
             if memory:
                 runs.append(measure_memory(path, shadow=shadow))
             else:
-                runs.append(measure(path, shadow=shadow, sequence=sequence, parameters=parameters, mcp=mcp, breakers=breakers))
+                runs.append(measure(path, shadow=shadow, sequence=sequence, parameters=parameters, mcp=mcp,
+                                    breakers=breakers, inventory=inventory))
     return {
         "revision": revision,
         "environment": {
@@ -402,10 +415,11 @@ def main():
     workload.add_argument("--mcp", action="store_true", help="Exercise verified MCP metadata, tool pins and dispatch")
     workload.add_argument("--memory", action="store_true", help="Exercise encrypted delegated memory writes and reads")
     workload.add_argument("--breakers", action="store_true", help="Exercise enabled circuit windows and durable counters")
+    workload.add_argument("--inventory", action="store_true", help="Exercise encrypted ownership, versioned tier controls and inventory scoring")
     parser.add_argument("--db-dir", type=Path, help="Parent of isolated, temporary SQLite directories")
     parser.add_argument("--revision", help="Image's source revision when running outside a Git worktree")
     args = parser.parse_args()
-    if (args.sequence or args.parameters or args.mcp or args.memory or args.breakers) and args.baseline:
+    if (args.sequence or args.parameters or args.mcp or args.memory or args.breakers or args.inventory) and args.baseline:
         parser.error("The selected workload compares against the strict budget only")
 
     repo = args.repo.resolve(strict=True)
@@ -418,7 +432,8 @@ def main():
         baseline = json.loads(subprocess.check_output(command, cwd=base, text=True))
 
     candidate = suite(repo, args.db_dir, args.revision, shadow=args.shadow, sequence=args.sequence,
-                      parameters=args.parameters, mcp=args.mcp, memory=args.memory, breakers=args.breakers)
+                      parameters=args.parameters, mcp=args.mcp, memory=args.memory, breakers=args.breakers,
+                      inventory=args.inventory)
     if baseline is not None:
         require(baseline["environment"] == candidate["environment"], "Runner or dependency environment changed")
         relative_delta = 100 * (candidate["p95_ms"] / baseline["p95_ms"] - 1)

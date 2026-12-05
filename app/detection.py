@@ -34,6 +34,10 @@ def evaluate_event(event: SecurityEvent) -> Signal | None:
             return Signal("authorization_review", 35, 1.0, "The security core recorded a rejected action or invalid authorization context.")
     if event.event_type == "circuit_breaker.triggered" and event.source == "circuit_breakers":
         return Signal("circuit_breaker", 35, 1.0, "A recorded policy circuit breaker contained the selected scope.")
+    if event.event_type == "inventory.shadow_signal" and event.source == "agent_inventory":
+        reported = event.details.get("channel") == "operator_egress_report"
+        return Signal("unmanaged_agent_review", 25, 0.4 if reported else 0.8,
+                      "Inventory could not establish a managed agent profile or received an operator egress report.")
     if event.source == "mcp_registry":
         if event.event_type == "mcp.tool_quarantined":
             return Signal("mcp_descriptor_drift", 55, 1.0, "A live MCP identity or descriptor failed its approved pin and the tool was quarantined.")

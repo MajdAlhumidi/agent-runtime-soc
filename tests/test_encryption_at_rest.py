@@ -101,7 +101,7 @@ def assert_ciphertext_registry(path):
                 values = raw.execute(f"SELECT {column} FROM {table} WHERE {column} IS NOT NULL").fetchall()
                 assert values, f"Fixture did not exercise {table}.{column}"
                 assert all(is_envelope(row[0]) for row in values), f"Unencrypted storage for {table}.{column}"
-        assert raw.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0014"
+        assert raw.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0015"
         assert raw.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
@@ -356,7 +356,7 @@ def test_committed_backfill_resumes_cleanup_before_serving(tmp_path, monkeypatch
         patch.setattr("app.db.cleanup_backfill", interrupted)
         with pytest.raises(StoreUnavailable, match="PLAINTEXT_WAL_CLEANUP_PENDING"):
             Database(path).initialize()
-    assert read_cell(path, "SELECT MAX(version) FROM schema_migrations") == "0014"
+    assert read_cell(path, "SELECT MAX(version) FROM schema_migrations") == "0015"
     assert read_cell(path, "SELECT cleanup_pending FROM storage_keys") == 1
     assert cli("verify_audit", "--db", path, code=1)["status"] == "failed"
     cli("rotate_data_keys", "--db", path, "backfill")

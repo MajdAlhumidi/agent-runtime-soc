@@ -84,6 +84,42 @@ class Statement(Enum):
             AND agent_id=?2
         ORDER BY created_at DESC"""
     AGENT_POLICY_VERSION = "SELECT policy_version FROM soc_read_agents WHERE tenant_id=?1 AND agent_id=?2"
+    INVENTORY_IDENTITY = """SELECT a.agent_id,a.status,a.policy_version AS effective_version,i.policy_version,i.lifecycle,
+        p.version IS NOT NULL AS policy_exists FROM agents a LEFT JOIN agent_inventory i USING(tenant_id,agent_id)
+        LEFT JOIN policies p ON p.tenant_id=a.tenant_id AND p.agent_id=a.agent_id AND p.version=a.policy_version
+        WHERE a.tenant_id=?1 AND a.agent_id=?2"""
+    INVENTORY_SNAPSHOT = """SELECT a.agent_id,a.status,a.policy_version AS effective_version,i.policy_version,i.lifecycle,
+        i.revision,i.metadata,i.reviewed_policy_version,i.largest_budget,i.observed_obo,i.observed_sensitive,
+        p.version IS NOT NULL AS policy_exists,
+        EXISTS(SELECT 1 FROM circuit_breaker_states b WHERE b.tenant_id=a.tenant_id AND b.agent_id=a.agent_id
+          AND b.triggered_at>=?3) AS recent_containment
+        FROM agents a LEFT JOIN soc_read_agent_inventory i USING(tenant_id,agent_id)
+        LEFT JOIN policies p ON p.tenant_id=a.tenant_id AND p.agent_id=a.agent_id AND p.version=a.policy_version
+        WHERE a.tenant_id=?1 AND a.agent_id=?2"""
+    INVENTORY_LIST = """SELECT a.agent_id,a.name,a.framework,a.integrations,a.status,a.policy_version AS effective_version,
+        i.policy_version,i.lifecycle,i.revision,i.metadata,i.reviewed_policy_version,i.largest_budget,
+        i.observed_obo,i.observed_sensitive,p.manifest,p.digest,p.version IS NOT NULL AS policy_exists,
+        EXISTS(SELECT 1 FROM circuit_breaker_states b WHERE b.tenant_id=a.tenant_id AND b.agent_id=a.agent_id
+          AND b.triggered_at>=?3) AS recent_containment,
+        EXISTS(SELECT 1 FROM circuit_breaker_states b WHERE b.tenant_id=a.tenant_id AND b.agent_id=a.agent_id
+          AND b.released_at IS NULL AND (b.cooldown_until IS NULL OR b.cooldown_until>?4)) AS breaker_active,
+        EXISTS(SELECT 1 FROM sessions s WHERE s.tenant_id=a.tenant_id AND s.agent_id=a.agent_id
+          AND s.status='frozen' AND (s.expires_at>?4 OR s.conversation_digest IS NOT NULL)) AS frozen_session
+        FROM soc_read_agents a LEFT JOIN soc_read_agent_inventory i USING(tenant_id,agent_id)
+        LEFT JOIN soc_read_policies p ON p.tenant_id=a.tenant_id AND p.agent_id=a.agent_id AND p.version=a.policy_version
+        WHERE a.tenant_id=?1 AND a.agent_id>?2 ORDER BY a.agent_id LIMIT ?5"""
+    INVENTORY_INSERT = """INSERT INTO agent_inventory(tenant_id,agent_id,policy_version,metadata,lifecycle)
+        VALUES(?1,?2,?3,soc_seal(?1,'agent_inventory','metadata',?4),?5)"""
+    INVENTORY_LINK_POLICY = """UPDATE agent_inventory SET policy_version=?3,reviewed_policy_version=?4,revision=revision+1
+        WHERE tenant_id=?1 AND agent_id=?2 AND policy_version=?5"""
+    INVENTORY_UPDATE = """UPDATE agent_inventory SET metadata=soc_seal(?1,'agent_inventory','metadata',?3),
+        lifecycle=?4,revision=revision+1 WHERE tenant_id=?1 AND agent_id=?2 AND revision=?5"""
+    INVENTORY_CLOSE_LEASES = "UPDATE sessions SET status='closed' WHERE tenant_id=?1 AND agent_id=?2 AND status='active'"
+    INVENTORY_OBSERVE_LEASE = """UPDATE agent_inventory SET largest_budget=MAX(largest_budget,?3),
+        observed_obo=MAX(observed_obo,?4) WHERE tenant_id=?1 AND agent_id=?2 AND (largest_budget<?3 OR observed_obo<?4)"""
+    INVENTORY_OBSERVE_SENSITIVE = "UPDATE agent_inventory SET observed_sensitive=1 WHERE tenant_id=?1 AND agent_id=?2 AND observed_sensitive=0"
+    INVENTORY_SIGNALS = """SELECT seq,payload FROM soc_read_events WHERE tenant_id=?1 AND event_type='inventory.shadow_signal'
+        ORDER BY seq DESC LIMIT ?2"""
     AGENT_STATUS = "SELECT status FROM soc_read_agents WHERE tenant_id=?1 AND agent_id=?2"
     LATEST_CONVERSATION_SESSION = """SELECT * FROM soc_read_sessions WHERE tenant_id=?1 AND session_id=(
         SELECT session_id FROM sessions WHERE tenant_id=?1 AND agent_id=?2 AND substr(conversation_digest,22,32)=soc_token(?1,'sessions','conversation_digest',?3) ORDER BY rowid DESC LIMIT 1)"""

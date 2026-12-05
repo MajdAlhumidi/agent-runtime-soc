@@ -63,13 +63,28 @@ export type CircuitBreaker = {
   evidence: { detector?: string; observed?: number; threshold?: number; window_seconds?: number };
 };
 export type CircuitSnapshot = {server_time: number;items: CircuitBreaker[]};
+export type InventoryMetadata = {
+  owner_ref: string|null; team_ref: string|null;
+  environment: 'unknown'|'development'|'staging'|'production';
+  data_sensitivity: 'public'|'internal'|'confidential'|'restricted';
+};
+export type InventoryLifecycle = 'active'|'suspended'|'retired';
+export type InventoryAgent = {
+  agent_id: string; name: string; framework: string; integrations: string[]; policy_version: number;
+  lifecycle: InventoryLifecycle|null; revision: number|null; circuit_breaker_active: boolean; frozen_session: boolean;
+  metadata?: InventoryMetadata; risk?: {tier: 'low'|'medium'|'high'|'critical';score: number;
+    minimum_tier: string; factors: {code: string;points: number}[]};
+  capabilities?: string[]; mcp_servers?: string[]; observed_obo?: boolean; largest_budget?: number;
+  reviewed_policy?: boolean; gate_reason: string|null;
+};
+export type InventoryPage = {agents: InventoryAgent[];next_after: string|null;signals: EventRecord[]};
 
 export type ConsoleData = {
   breakers: CircuitSnapshot;
   agents: Agent[]; sessions: Session[]; events: EventRecord[]; pending: Pending[];
   incidents: Incident[]; decisions: Decision[]; health: Health | null; me: OperatorIdentity | null;
 };
-export type Tab = 'Overview' | 'Security Posture' | 'Agents' | 'Governance' | 'Identity' | 'Events' | 'Incidents' | 'Approvals' | 'Decisions' | 'Shadow Report';
+export type Tab = 'Overview' | 'Security Posture' | 'Agents' | 'Inventory' | 'Governance' | 'Identity' | 'Events' | 'Incidents' | 'Approvals' | 'Decisions' | 'Shadow Report';
 export type ShadowGroup = 'policy' | 'tool' | 'agent';
 export type ShadowReportRow = {
   agent_id: string | null; kind: string | null; action: string | null;

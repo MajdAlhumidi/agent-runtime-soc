@@ -80,6 +80,8 @@ Migration `0013` adds encrypted lease-private memory with bounded expiry, revisi
 
 Migration `0014` adds policy-bound scoped circuit breakers for retries, spend velocity, and behavioral drift. See the [circuit breaker guide](docs/circuit-breakers.md).
 
+Migration `0015` adds authoritative agent inventory, lifecycle controls, deterministic risk tiers, and unmanaged-agent triage. See the [agent inventory guide](docs/agent-inventory.md).
+
 In another PowerShell terminal:
 
 ```powershell

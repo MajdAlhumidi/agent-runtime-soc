@@ -78,6 +78,8 @@ For migration `0013`, follow the [memory upgrade and recovery procedure](memory-
 
 For migration `0014`, follow the [circuit breaker recovery procedure](circuit-breakers.md#storage-performance-and-recovery).
 
+For migration `0015`, verify encrypted inventory metadata, last known ownership and lifecycle, and reviewed policy linkage after restoring. [Agent inventory recovery](agent-inventory.md#upgrade-verification-and-rollback)
+
 For a V1 database without an audit checkpoint, keep a protected copy with
 SQLite's online backup API. Before relying on a journal-verified backup,
 start the last compatible V2 release on a separate copy to establish the

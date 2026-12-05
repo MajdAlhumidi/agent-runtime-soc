@@ -7,7 +7,8 @@ from .errors import SocError
 from .delegation import execution_authority
 from .governance import _base, manifest_from_row, require_shadow_binding, require_supported, shadow_candidate_view
 from .identity import require_capability
-from .provenance import external_egress, labels, policy_restriction
+from .provenance import SENSITIVE, external_egress, labels, policy_restriction
+from .risk_tiering import requires_review
 from .security import now
 from .sequence_policy import SequenceHistory
 from .storage.statements import Statement
@@ -103,8 +104,22 @@ def candidate_tracks_breakers(repository, session):
         return False
 
 
+def _candidate_tier(core, context, manifest, session, action, mask, delegation, effective_risk):
+    risk = context.assess(manifest, budget=session["budget_limit"], delegated=delegation is not None,
+                          sensitive=bool(mask & SENSITIVE))
+    denial = context.denial(risk, production=core.settings.production,
+                            budget=session["budget_limit"], prospective=True)
+    review = requires_review(risk, production=core.settings.production, kind=action.kind,
+                             name=action.name, target=action.target)
+    evidence = None
+    if risk != effective_risk or manifest.risk_controls is not None or denial or review:
+        evidence = {**risk.evidence(), "gate_reason": denial, "requires_action_review": review,
+                    "requires_owner_and_reviewed_policy": core.settings.production and risk.elevated}
+    return denial, review, evidence
+
+
 def record_evaluation(core, repository, session, action, decision, *, history=None, prior_rate=None,
-                      delegation=None, breaker_window=None):
+                      delegation=None, breaker_window=None, inventory_context=None, effective_risk=None):
     """Observe an eligible first decision. The return path has no authority."""
     candidate = repository.run(
         Statement.ACTIVE_POLICY_SHADOW, (decision["agent_id"], session["policy_version"])
@@ -113,6 +128,7 @@ def record_evaluation(core, repository, session, action, decision, *, history=No
         return
     mask = decision["taint_mask"]
     candidate_trip = None
+    candidate_risk = None
     tracks = False
     try:
         manifest = _verified_candidate(candidate, session)
@@ -122,6 +138,13 @@ def record_evaluation(core, repository, session, action, decision, *, history=No
         tracks = bool(manifest.circuit_breakers)
         result = _candidate_result(core, repository, manifest, session, action, mask,
                                    history or SequenceHistory(repository, session), decision, prior_rate, delegation)
+        if inventory_context is not None:
+            reason, review, candidate_risk = _candidate_tier(core, inventory_context, manifest, session, action,
+                                                             mask, delegation, effective_risk)
+            if reason is not None:
+                result = "would_deny"
+            elif review and result == "would_allow":
+                result = "would_require_approval"
         if result == "would_allow" and tracks and breaker_window is not None:
             candidate_trip = breaker_window.evaluate_candidate(manifest, decision)
             if candidate_trip is not None:
@@ -133,5 +156,6 @@ def record_evaluation(core, repository, session, action, decision, *, history=No
                  "effective_result": decision["decision"], "effective_reason_code": decision["reason_code"],
                  "candidate_version": candidate["change_id"], "would_be_decision": result, "taint": labels(mask),
                  **({"delegated": True} if delegation is not None else {}),
+                 **({"candidate_risk": candidate_risk} if candidate_risk is not None else {}),
                  **({"circuit_breaker": candidate_trip.evidence()} if candidate_trip is not None else {})})
     return True if tracks and breaker_window is not None else None

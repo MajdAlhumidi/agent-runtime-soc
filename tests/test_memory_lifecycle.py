@@ -279,7 +279,7 @@ def test_shadow_compares_delegated_memory_policy_without_changing_access(environ
 def assert_memory_ciphertext(path, *, require_attribution=True):
     with closing(sqlite3.connect(path)) as raw:
         assert raw.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert raw.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == ("0014",)
+        assert raw.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == ("0015",)
         for column in SENSITIVE_COLUMNS["memory_entries"]:
             cells = raw.execute(f"SELECT {column} FROM memory_entries WHERE {column} IS NOT NULL").fetchall()
             if column != "write_provenance" or require_attribution:

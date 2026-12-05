@@ -329,7 +329,7 @@ def test_migration_0012_encrypts_new_fields_and_restores_wal(tmp_path, monkeypat
             assert journal_identity(backup_database(settings.db_path, snapshot)) == expected
         with closing(sqlite3.connect(settings.db_path)) as raw:
             assert raw.execute("SELECT 1 FROM schema_migrations WHERE version='0012'").fetchone() == (1,)
-            assert raw.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0014"
+            assert raw.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0] == "0015"
             for table, column in (("session_delegations", "grant"), ("decisions", "delegation_binding")):
                 assert column in SENSITIVE_COLUMNS[table]
                 protected, = raw.execute(f"SELECT {column} FROM {table} WHERE {column} IS NOT NULL").fetchone()

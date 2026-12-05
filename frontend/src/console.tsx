@@ -4,7 +4,7 @@ import type {OperatorIdentity} from './api';
 import {Brand,Icon} from './icons';
 import type {IconName} from './icons';
 import {Badge,Empty,Panel} from './ui';
-import {PostureView,GovernanceView,IdentityView,ShadowReportView} from './security';
+import {PostureView,GovernanceView,IdentityView,InventoryView,ShadowReportView} from './security';
 import {Overview} from './overview';
 import {AgentsView,ApprovalsView,DecisionsView,EventsView,IncidentsView} from './views';
 import {EvidenceDrawer} from './evidence';
@@ -13,7 +13,7 @@ import type {Agent,Session,EventRecord,Pending,Incident,IncidentDetail,Decision,
 const EMPTY:ConsoleData={breakers:{server_time:0,items:[]},agents:[],sessions:[],events:[],pending:[],incidents:[],decisions:[],health:null,me:null};
 const GROUPS:{name:string;items:{tab:Tab;icon:IconName}[]}[]=[
   {name:'Operations',items:[{tab:'Overview',icon:'overview'},{tab:'Events',icon:'events'},{tab:'Incidents',icon:'incident'},{tab:'Decisions',icon:'decisions'}]},
-  {name:'Protection',items:[{tab:'Agents',icon:'agent'},{tab:'Security Posture',icon:'shield'},{tab:'Approvals',icon:'approval'},{tab:'Shadow Report',icon:'scope'}]},
+  {name:'Protection',items:[{tab:'Agents',icon:'agent'},{tab:'Inventory',icon:'server'},{tab:'Security Posture',icon:'shield'},{tab:'Approvals',icon:'approval'},{tab:'Shadow Report',icon:'scope'}]},
   {name:'Administration',items:[{tab:'Governance',icon:'governance'},{tab:'Identity',icon:'identity'}]},
 ];
 const PAGES:Record<Tab,{title:string;description:string;group:string;icon:IconName}>={
@@ -22,6 +22,7 @@ const PAGES:Record<Tab,{title:string;description:string;group:string;icon:IconNa
   Incidents:{title:'Incident management',description:'Prioritize evidence-linked cases and review documented security signals.',group:'Operations',icon:'incident'},
   Decisions:{title:'Decisions & outcomes',description:'Trace authorization decisions to independently recorded execution outcomes.',group:'Operations',icon:'decisions'},
   Agents:{title:'Agents & sessions',description:'Inspect the agent registry, protected paths, budgets and scoped session controls.',group:'Protection',icon:'agent'},
+  Inventory:{title:'Agent inventory & risk tiers',description:'Track agent ownership, effective capabilities, lifecycle, and unmanaged activity.',group:'Protection',icon:'server'},
   'Security Posture':{title:'Security posture',description:'Assess the seven defensive control pillars against observed evidence and residual risk.',group:'Protection',icon:'shield'},
   Approvals:{title:'Action approvals',description:'Review exact pending operations before authorizing execution.',group:'Protection',icon:'approval'},
   'Shadow Report':{title:'Shadow report',description:'Compare recorded candidate policy evaluations with live authorization decisions.',group:'Protection',icon:'scope'},
@@ -147,6 +148,7 @@ export function Console({adminKey,logout}:{adminKey:string;logout:()=>void}) {
             {tab==='Incidents'&&<IncidentsView incidents={data.incidents} onOpen={id=>void openIncident(id)}/>}
             {tab==='Approvals'&&<ApprovalsView pending={data.pending} busy={busy} canRespond={canRespond} onApprove={p=>void approve(p)} onReject={p=>void reject(p)} onTrace={id=>void openTrace(id)}/>}
             {securityProps&&tab==='Security Posture'&&<PostureView {...securityProps} onOpenEvent={id=>void openEventId(id)}/>}
+            {securityProps&&tab==='Inventory'&&<InventoryView {...securityProps} onOpenEvent={id=>void openEventId(id)}/>}
             {securityProps&&tab==='Governance'&&<GovernanceView {...securityProps}/>}
             {securityProps&&tab==='Shadow Report'&&<ShadowReportView {...securityProps}/>}
             {securityProps&&tab==='Identity'&&<IdentityView {...securityProps}/>}

@@ -44,6 +44,8 @@ from .shadow import select_candidate, stop_candidate
 from .shadow_report import ShadowGroup, ShadowReport, build_shadow_report, shadow_report_csv
 from .response import list_circuit_breakers, release_circuit_breaker, set_response_policy
 from .posture import build_posture
+from .inventory import LEASE_SIGNAL_REASONS, ingest_signal, list_inventory, record_signal, update_inventory
+from .schemas import InventorySignalIntake, InventoryUpdate
 import json
 from .storage.statements import Statement
 
@@ -212,6 +214,9 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
             try:
                 core = core_for(request)
                 with core.db.write_store() as c:
+                    if (route_name(request) == "make_session" and core.db.agent_inventory
+                            and exc.code in LEASE_SIGNAL_REASONS):
+                        record_signal(core, c, exc.code, "lease_issuance", operator=operator)
                     core.events.append(c,event_type="admin.action_rejected",source="security_core",
                         actor_type="operator" if exc.code != "AUTH_REQUIRED" else "unauthenticated",
                         actor_id=operator.operator_id if exc.code != "AUTH_REQUIRED" else None,reason_code=exc.code)
@@ -318,6 +323,19 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
     @app.get("/admin/agents/{agent_id}/credentials")
     def agent_credentials(agent_id: str, request: Request, operator: Owner):
         return core_for(request).list_credentials(agent_id, operator)
+
+    @app.get("/admin/agent-inventory")
+    def agent_inventory(request: Request, operator: Reader, after: Identifier | None = None,
+                        limit: int = Query(default=50, ge=1, le=100)):
+        return list_inventory(core_for(request), operator, after or "", limit)
+
+    @app.patch("/admin/agent-inventory/{agent_id}")
+    def update_agent_inventory(agent_id: Identifier, data: InventoryUpdate, request: Request, operator: Owner):
+        return update_inventory(core_for(request), operator, agent_id, data)
+
+    @app.post("/admin/agent-inventory/signals", status_code=202)
+    def inventory_signal(data: InventorySignalIntake, request: Request, operator: Owner):
+        return ingest_signal(core_for(request), operator, data)
 
     @app.post("/admin/credentials/{key_id}/rotate", status_code=201)
     def rotate(key_id: str, data: CredentialCreate, request: Request, operator: Owner):
@@ -525,6 +543,7 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
             row = core._session(c, principal.agent_id, session_id)
             if not row or not core._principal_active(c, principal):
                 raise SocError("SESSION_NOT_AVAILABLE", 403)
+            core._session_inventory(c, row)
             return core._context(c, row)
 
     @app.get("/v1/tools")
