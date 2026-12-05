@@ -128,6 +128,8 @@ def _base(c, agent_id, version, digest=None):
 def rule_diff(base, candidate):
     before = {(r.kind,r.name):r.model_dump(mode="json") for r in base.rules}
     after = {(r.kind,r.name):r.model_dump(mode="json") for r in candidate.rules}
+    before.update({("circuit_breaker", rule.id): rule.model_dump(mode="json") for rule in base.circuit_breakers})
+    after.update({("circuit_breaker", rule.id): rule.model_dump(mode="json") for rule in candidate.circuit_breakers})
     changes = []
     for kind,name in sorted(set(before) | set(after)):
         old,new = before.get((kind,name)),after.get((kind,name))

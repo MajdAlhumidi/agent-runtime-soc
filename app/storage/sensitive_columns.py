@@ -41,4 +41,11 @@ SENSITIVE_COLUMNS_V0013 = {
 }
 
 
-SENSITIVE_COLUMNS = SENSITIVE_COLUMNS_V0013
+SENSITIVE_COLUMNS_V0014 = {
+    **SENSITIVE_COLUMNS_V0013,
+    "circuit_breaker_counters": frozenset({"scope_key", "signature"}),
+    "circuit_breaker_states": frozenset({"scope_key"}),
+}
+
+
+SENSITIVE_COLUMNS = SENSITIVE_COLUMNS_V0014

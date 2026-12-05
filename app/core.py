@@ -19,9 +19,10 @@ from .guardrails import inspect_dlp, inspect_for_core
 from .identity import authenticate_operator, require_capability, require_session_scope, credential_status
 from .mcp_registry import configured_endpoint, pin_for_tool, quarantine_tool
 from .memory_provenance import memory_lease_matches, memory_lease_token, requires_memory_lease
-from .response import apply_budget_containment
+from .circuit_breakers import CircuitWindow, containment_reason, record_failure
+from .response import apply_budget_containment, apply_circuit_containment, set_session_state
 from .governance import inspect_manifest, shadowed_digest, verified_manifest
-from .shadow import record_evaluation
+from .shadow import candidate_tracks_breakers, record_evaluation
 from .provenance import (ALL_TAINT, Source, evidence, external_egress, labels, policy_restriction,
                          request_evidence, scope_key, session_mask, store_evidence, taint_context_changed, taint_relevance)
 from .schemas import (ActionRequest, AgentCreate, AgentSecurityContext, PolicyDecision,
@@ -316,26 +317,8 @@ class SecurityCore:
                     session_id=session_id, task_id=session["task_id"], reason_code="DELEGATION_REVOKED")
         return {"session_id": session_id, "revoked": True}
 
-    def change_session(self, session_id, state, operator):
-        with self.db.write_store() as c:
-            require_capability(c, operator, "respond")
-            row = c.run(Statement.SESSION_BY_ID, (session_id,)).fetchone()
-            if not row:
-                raise SocError("SESSION_NOT_FOUND", 404)
-            if row["status"] == "closed":
-                raise SocError("SESSION_CLOSED", 409)
-            if row["expires_at"] <= now():
-                if not (state == "active" and row["status"] == "frozen" and row["conversation_digest"] is not None):
-                    raise SocError("SESSION_CLOSED", 409)
-                # Clear the conversation freeze without reactivating an expired lease.
-                state = "closed"
-            if row["status"] != state:
-                reason = "SESSION_UNFROZEN" if row["status"] == "frozen" else "SESSION_FROZEN"
-                c.run(Statement.SET_SESSION_STATUS, (state, session_id))
-                self.events.append(c, event_type="session.state_changed", source="response", actor_type="operator",
-                    actor_id=operator.operator_id, agent_id=row["agent_id"], session_id=session_id, task_id=row["task_id"],
-                    reason_code=reason, details={"previous_state": row["status"], "state": state})
-        return {"session_id": session_id, "status": state}
+    def change_session(self, session_id, state, operator, justification=None):
+        return set_session_state(self, session_id, state, operator, justification)
 
     @staticmethod
     def _manifest(session):
@@ -371,12 +354,15 @@ class SecurityCore:
             mcp=mcp_pin.stamp() if mcp_pin is not None else None)
 
     def _decision_event(self, c, row, principal, session, *, shadow_action=None, history=None, intake=None,
-                        prior_rate=None, mcp_pin=None, delegation=None):
+                        prior_rate=None, mcp_pin=None, delegation=None, breaker_window=None,
+                        breaker_rules=(), breaker_trip=None):
+        shadow_tracks = False
         if shadow_action is not None:
             # A candidate-only rule can load history here. It sees the same
             # pre-decision steps as the effective rule even for this first claim.
-            record_evaluation(self, c, session, shadow_action, row, history=history,
-                              prior_rate=prior_rate, delegation=delegation)
+            shadow_tracks = record_evaluation(self, c, session, shadow_action, row, history=history,
+                                              prior_rate=prior_rate, delegation=delegation,
+                                              breaker_window=breaker_window)
         event_id = self.events.append(c, event_type="policy.decision", source="security_core", actor_type="agent", actor_id=principal.key_id,
             agent_id=row["agent_id"], session_id=row["session_id"], task_id=row["task_id"], request_id=row["request_id"],
             decision_id=row["decision_id"], policy_version=row["policy_version"], decision=row["decision"], reason_code=row["reason_code"],
@@ -388,6 +374,14 @@ class SecurityCore:
                      **self.events.provenance_details(row["taint_mask"], intake)})
         if intake is not None:
             store_evidence(c, session, intake, event_id)
+        if breaker_window is not None and row["decision"] in {"ALLOW", "DENY"}:
+            if breaker_trip is None and breaker_rules and row["decision"] == "DENY":
+                breaker_trip = breaker_window.evaluate(breaker_rules, decision_id=row["decision_id"], denied=True)
+            if breaker_rules or shadow_tracks or (
+                    shadow_action is None and candidate_tracks_breakers(c, session)):
+                breaker_window.record(row)
+            if breaker_trip is not None:
+                apply_circuit_containment(self, c, row, session, breaker_window, breaker_trip, event_id)
         return event_id
 
     def _create_decision(self, c, principal, session, action, digest, *, decision, reason, state,
@@ -422,7 +416,8 @@ class SecurityCore:
                      **({"decision_event_id": decision_event_id} if decision_event_id else {})})
 
     def _deny(self, c, principal, session, action, digest, existing, reason, *, inspection=None, shadow_action=None,
-              history=None, intake=None, mcp_pin=None, delegation=None):
+              history=None, intake=None, mcp_pin=None, delegation=None, breaker_window=None,
+              breaker_rules=(), breaker_trip=None):
         if existing is None:
             row = self._create_decision(c, principal, session, action, digest, decision="DENY", reason=reason,
                                         state="denied", intake=intake, mcp_pin=mcp_pin)
@@ -433,7 +428,8 @@ class SecurityCore:
                       (reason, now(), existing["decision_id"]))
             row = c.run(Statement.DECISION_BY_ID, (existing["decision_id"],)).fetchone()
         event_id = self._decision_event(c, row, principal, session, shadow_action=shadow_action, history=history,
-                                        intake=intake, mcp_pin=mcp_pin, delegation=delegation)
+                                        intake=intake, mcp_pin=mcp_pin, delegation=delegation,
+                                        breaker_window=breaker_window, breaker_rules=breaker_rules, breaker_trip=breaker_trip)
         if inspection is not None:
             self.record_dlp(c, row, inspection, "block", direction="input", reason=reason, decision_event_id=event_id)
         if reason == "BUDGET_EXHAUSTED":
@@ -499,6 +495,10 @@ class SecurityCore:
             if action.kind == "memory" and not memory_lease_matches(
                     self._memory_lease_key, session, memory_lease, require=self.settings.production):
                 return self._unbound_denial(c, action, "MEMORY_LEASE_REQUIRED", principal, session)
+            if self.db.circuit_breakers:
+                contained = containment_reason(c, session, action.kind, action.name, now())
+                if contained is not None:
+                    return self._unbound_denial(c, action, contained, principal, session)
             mcp_pin = None
             if action.kind == "tool" and is_mcp_tool(action.name):
                 mcp_pin, denial = self._mcp_gate(c, session, action, mcp_observation)
@@ -587,14 +587,21 @@ class SecurityCore:
             if dlp_operation == "block":
                 return self._deny(c, principal, session, action, digest, existing, "SENSITIVE_CONTENT_BLOCKED",
                                   inspection=inspection, intake=intake, mcp_pin=mcp_pin)
-            if live is None:
-                try:
-                    rule = self._rule(session, action)
-                except (ValidationError, ValueError):
-                    return self._deny(c, principal, session, action, digest, existing, "INVALID_POLICY", intake=intake, mcp_pin=mcp_pin)
+            try:
+                manifest = self._manifest(session)
+                if live is None:
+                    rule = match_policy_rule(manifest, session["approved_task"], kind=action.kind,
+                                             name=action.name, target=action.target)
+            except (ValidationError, ValueError):
+                return self._deny(c, principal, session, action, digest, existing, "INVALID_POLICY", intake=intake, mcp_pin=mcp_pin)
+            breaker_rules = manifest.circuit_breakers
+            if breaker_rules and not self.db.circuit_breakers:
+                raise SocError("CIRCUIT_STORE_REQUIRED", 503)
+            breaker_window = CircuitWindow(c, session, action, safe_arguments) if self.db.circuit_breakers else None
             history = SequenceHistory(c, session)
             decision_evidence = {"shadow_action": action if existing is None else None, "history": history, "intake": intake,
-                                 "mcp_pin": mcp_pin, "delegation": live}
+                                 "mcp_pin": mcp_pin, "delegation": live,
+                                 "breaker_window": breaker_window, "breaker_rules": breaker_rules}
             if rule is None:
                 return self._deny(c, principal, session, action, digest, existing, "ACTION_NOT_PERMITTED", **decision_evidence)
             if live is None and rule.delegated_scopes:
@@ -660,6 +667,13 @@ class SecurityCore:
                     return Authorization(self._response(c, existing, replayed=bool(seen), mcp_pin=mcp_pin))
             if existing["state"] == "reserved" and not claim:
                 return Authorization(self._response(c, existing, replayed=True, mcp_pin=mcp_pin))
+            if breaker_window is not None and breaker_rules and (
+                    existing["state"] == "reserved" or cost <= session["budget_limit"] - session["budget_used"]):
+                projected_cost = 0 if existing["state"] == "reserved" else cost
+                trip = breaker_window.evaluate(breaker_rules, decision_id=existing["decision_id"], units=projected_cost)
+                if trip is not None:
+                    return self._deny(c, principal, session, action, digest, existing, trip.reason,
+                                      breaker_trip=trip, **decision_evidence)
             if existing["state"] != "reserved":
                 reserved = c.run(Statement.CHARGE_ACTIVE_SESSION,
                     (cost, session["session_id"], principal.agent_id, now(), cost)).rowcount
@@ -776,6 +790,8 @@ class SecurityCore:
         session = self._session(c, principal.agent_id, row["session_id"])
         active = (self._principal_active(c, principal) and session is not None and session["status"] == "active"
                   and session["expires_at"] > now() and session["policy_version"] == row["policy_version"])
+        if active and self.db.circuit_breakers:
+            active = containment_reason(c, session, row["kind"], row["name"], now()) is None
         if active and row["kind"] == "memory":
             active = memory_lease_matches(self._memory_lease_key, session, memory_lease, require=self.settings.production)
         if active:
@@ -808,6 +824,8 @@ class SecurityCore:
                       canonical_json(inspect_dlp(self, safe_result).value) if safe_result is not None else None, now()))
         state = {"SUCCEEDED": "succeeded", "FAILED": "failed", "UNKNOWN": "unknown"}[outcome.status]
         c.run(Statement.FINISH_DECISION, (state, now(), row["decision_id"]))
+        if self.db.circuit_breakers and outcome.status != "SUCCEEDED":
+            record_failure(c, row)
         details = {key: value for key, value in payload.items() if key not in {"schema_version", "decision_id", "request_id"}}
         if provenance is not None:
             details["provenance"] = provenance
@@ -834,6 +852,9 @@ class SecurityCore:
                     (principal.agent_id, decision_id, now())).fetchone()
             if row:
                 session = c.run(Statement.SESSION_BY_ID, (row["session_id"],)).fetchone()
+                if self.db.circuit_breakers and containment_reason(
+                        c, session, row["action_kind"], row["action_name"], now()) is not None:
+                    return None, None
                 if row["action_kind"] == "memory" and not memory_lease_matches(
                         self._memory_lease_key, session, memory_lease, require=self.settings.production):
                     return None, None
@@ -868,7 +889,8 @@ class SecurityCore:
                     for rule in manifest.rules if rule.kind == "tool" and rule.name in TOOL_MODELS
                     and session["approved_task"] in rule.tasks
                     and self._has_visible_resource(rule, live)
-                    and (rule.name != STORE_CATALOG_LOOKUP or self.settings.catalogue_url)]
+                    and (rule.name != STORE_CATALOG_LOOKUP or self.settings.catalogue_url)
+                    and (not self.db.circuit_breakers or containment_reason(c, session, "tool", rule.name, now()) is None)]
 
     def _has_visible_resource(self, rule, live):
         if live is None:
@@ -897,6 +919,8 @@ class SecurityCore:
                 route = mcp_route(rule.name) if rule.kind == "tool" else None
                 if (route is None or (name is not None and rule.name != name)
                         or route[0] not in rule.targets or session["approved_task"] not in rule.tasks):
+                    continue
+                if self.db.circuit_breakers and containment_reason(c, session, "tool", rule.name, now()) is not None:
                     continue
                 try:
                     pin = pin_for_tool(c, rule.name)

@@ -3,7 +3,7 @@ import {api, label, percent, short, timestamp, RequestError} from './api';
 import {Icon} from './icons';
 import {Badge, Callout, Empty, KeyValue, Metric, Pager, Panel, SearchField, usePage} from './ui';
 import {DecisionTable, EventTable, IncidentList, RiskScore} from './tables';
-import type {Agent, ConsoleData, Decision, EventRecord, Incident, Pending, Session} from './types';
+import type {Agent, ConsoleData, Decision, EventRecord, Incident, Pending, Session, CircuitSnapshot} from './types';
 
 const match = (value: unknown, query: string) => !query.trim() || JSON.stringify(value).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
 const PAGE_SIZE = 20;
@@ -72,9 +72,61 @@ export function DecisionsView({decisions,onTrace}: {decisions: Decision[]; onTra
   </>;
 }
 
-export function AgentsView({agents,sessions,adminKey,canRespond,busy,onState,onError}: {
+function CircuitBreakerPanel({snapshot, agents, canRespond, busy, onTrace, onRelease}: {
+  snapshot: CircuitSnapshot; agents: Agent[]; canRespond: boolean; busy: boolean;
+  onTrace: (id: string) => void; onRelease: (id: string, justification: string) => Promise<boolean>;
+}) {
+  const [selected,setSelected]=useState(''),[justification,setJustification]=useState('');
+  const [elapsed,setElapsed]=useState(0);
+  useEffect(()=>{
+    const start=Date.now();
+    setElapsed(0);
+    const timer=window.setInterval(()=>setElapsed(Math.floor((Date.now()-start)/1000)),1000);
+    return ()=>window.clearInterval(timer);
+  },[snapshot.server_time]);
+  const active=snapshot.items.filter(item=>item.cooldown_until===null||item.cooldown_until>snapshot.server_time+elapsed);
+  const selectedItem=active.find(item=>item.breaker_id===selected);
+  return <div id="active-circuit-breakers" data-testid="circuit-breakers">
+    <Panel title="Circuit breakers" subtitle="Active freezes and throttles" icon="pause">
+      {active.length?<div className="table-scroll"><table><thead><tr><th>Agent and scope</th><th>Containment</th><th>Trigger</th><th>Response</th></tr></thead>
+        <tbody>{active.map(item=>{
+          const seconds=item.cooldown_until===null?null:Math.max(0,Math.ceil(item.cooldown_until-snapshot.server_time-elapsed));
+          return <tr key={item.breaker_id} data-testid="circuit-breaker-row">
+            <td><strong>{agents.find(agent=>agent.agent_id===item.agent_id)?.name??short(item.agent_id)}</strong>
+              <div>{label(item.scope)}{item.tool_name?' · '+item.tool_name:''}</div>
+              {item.scope!=='agent'&&<code title={item.session_id}>{short(item.session_id)}</code>}</td>
+            <td><Badge value={item.action==='freeze'?'frozen':'throttled'}/>
+              <div className="small muted-text">{seconds===null?'Manual release required':seconds+' seconds remaining'}</div></td>
+            <td><strong>{label(item.evidence.detector??item.rule_id)}</strong> <span>Policy v{item.policy_version}</span>
+              {item.evidence.observed!==undefined&&<div className="small muted-text">
+                {item.evidence.observed} observed · threshold {item.evidence.threshold} · {item.evidence.window_seconds}s window
+              </div>}
+              <button className="secondary" title={item.trigger_event_id} onClick={()=>onTrace(item.decision_id)}>Trigger evidence</button></td>
+            <td>{canRespond?<button className="secondary" disabled={busy} onClick={()=>{setSelected(item.breaker_id);setJustification('');}}>Review release</button>:'Read only'}</td>
+          </tr>;
+        })}</tbody>
+      </table></div>:<Empty icon="pause">No active circuit breakers.</Empty>}
+      {canRespond&&selectedItem&&<form className="panel-inline-note" onSubmit={event=>{
+        event.preventDefault();
+        const reason=justification.trim();
+        if(!reason||busy)return;
+        void onRelease(selectedItem.breaker_id,reason).then(released=>{
+          if(released){setSelected('');setJustification('');}
+        });
+      }}>
+        <label htmlFor="circuit-justification">Release justification</label>
+        <input id="circuit-justification" required maxLength={240} value={justification} onChange={event=>setJustification(event.target.value)}/>
+        <button type="submit" className="secondary" disabled={busy||!justification.trim()}>Release circuit breaker</button>
+        <button type="button" className="secondary" onClick={()=>setSelected('')}>Cancel</button>
+      </form>}
+    </Panel>
+  </div>;
+}
+
+export function AgentsView({agents,sessions,adminKey,canRespond,busy,onState,onError,breakers,onTrace,onRelease}: {
   agents:Agent[];sessions:Session[];adminKey:string;canRespond:boolean;busy:boolean;
-  onState:(s:Session)=>void;onError:(error:unknown)=>void;
+  onState:(s:Session)=>void;onError:(error:unknown)=>void;breakers:CircuitSnapshot;
+  onTrace:(id:string)=>void;onRelease:(id:string,justification:string)=>Promise<boolean>;
 }) {
   const [query,setQuery] = useState(''),[state,setState] = useState('all');
   const [lookup,setLookup] = useState<{id:string;session:Session|null}|null>(null);
@@ -108,11 +160,13 @@ export function AgentsView({agents,sessions,adminKey,canRespond,busy,onState,onE
         <td><div className="entity-cell"><span className="agent-avatar"><Icon name="agent" size={20}/></span><div className="entity-copy"><strong>{a.name}</strong><code title={a.agent_id}>{short(a.agent_id)}</code></div></div></td><td><span className="framework-tag">{a.framework}</span></td><td><div className="chip-row">{a.integrations.length?a.integrations.map(i=><span className="chip" key={i}>{label(i)}</span>):<span className="muted-text">None declared</span>}</div></td><td><div className="chip-row">{a.observed_paths.length?a.observed_paths.map(i=><span className="chip observed-chip" key={i}>{label(i)}</span>):<span className="muted-text">Not observed</span>}</div></td><td className="number-cell">v{a.policy_version}</td><td><Badge value={a.status}/></td>
       </tr>)}</tbody></table></div>:<Empty icon="agent">No matching agents. Register through the admin API or documented demo.</Empty>}
     </Panel>
+    <CircuitBreakerPanel snapshot={breakers} agents={agents} canRespond={canRespond} busy={busy} onTrace={onTrace} onRelease={onRelease}/>
     <Panel title="Session control" subtitle="The latest 500 sessions. Search by full session ID to find an older record." icon="activity" action={<select aria-label="Session state" value={state} onChange={e=>{setState(e.target.value);page.resetPage();}}><option value="all">All session states</option><option value="active">Active</option><option value="frozen">Frozen</option><option value="closed">Closed</option></select>}>
       {!canRespond&&<div className="panel-inline-note"><Icon name="lock" size={15}/> Read-only session controls for this operator role.</div>}
       {page.rows.length?<div className="table-scroll"><table className="session-table"><thead><tr><th>Agent / session</th><th>State</th><th>Budget credits</th><th>Heuristic risk</th><th>Confidence</th><th>Response</th></tr></thead><tbody>{page.rows.map(s=>{
         const usage=s.budget_limit>0?Math.max(0,Math.min(100,s.budget_used/s.budget_limit*100)):0;
         const frozen=s.status==='frozen';
+        const breakerFreeze=breakers.items.some(item=>item.scope==='session'&&item.action==='freeze'&&item.session_id===s.session_id);
         return <tr key={s.session_id}>
           <td><strong>{s.agent_name}</strong><div className="small muted-text">{s.approved_task} · <code title={s.session_id}>{short(s.session_id)}</code></div></td>
           <td><Badge value={s.status}/>{frozen&&s.expires_at<=Date.now()/1000&&<div className="small muted-text">Lease expired</div>}
@@ -120,9 +174,10 @@ export function AgentsView({agents,sessions,adminKey,canRespond,busy,onState,onE
           <td><div className={`budget ${usage>=100?'exhausted':''}`}><span>{s.budget_used.toLocaleString()} / {s.budget_limit.toLocaleString()}</span><div className="bar" role="progressbar" aria-label="Session budget used" aria-valuenow={usage} aria-valuemin={0} aria-valuemax={100}><span style={{width:`${usage}%`}}/></div></div></td>
           <td><RiskScore score={s.risk_score}/></td>
           <td className="number-cell">{percent(s.confidence)}</td>
-          <td><button disabled={busy||!canRespond||s.status==='closed'} className={frozen?'secondary':'danger-outline'} onClick={()=>onState(s)}>
-            <Icon name={frozen?'play':'pause'} size={14}/>{frozen?'Unfreeze session':'Freeze session'}
-          </button></td>
+          <td>{breakerFreeze?<a href="#active-circuit-breakers">Review circuit breaker</a>:
+            <button disabled={busy||!canRespond||s.status==='closed'} className={frozen?'secondary':'danger-outline'} onClick={()=>onState(s)}>
+              <Icon name={frozen?'play':'pause'} size={14}/>{frozen?'Unfreeze session':'Freeze session'}
+            </button>}</td>
         </tr>;
       })}</tbody></table></div>:<Empty>{lookupId&&lookup?.id!==lookupId?'Looking up session…':'No matching session records.'}</Empty>}
       <Pager count={visibleSessions.length} page={page.page} pageSize={PAGE_SIZE} onPage={page.setPage}/>

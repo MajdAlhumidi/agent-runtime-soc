@@ -32,6 +32,8 @@ def evaluate_event(event: SecurityEvent) -> Signal | None:
         if event.reason_code in {"ACTION_NOT_PERMITTED", "INVALID_OR_UNSUPPORTED_ACTION", "REQUEST_CONFLICT",
                                  "REQUEST_BOUND_TO_PREVIOUS_SESSION", "SESSION_NOT_AVAILABLE", "INVALID_POLICY"}:
             return Signal("authorization_review", 35, 1.0, "The security core recorded a rejected action or invalid authorization context.")
+    if event.event_type == "circuit_breaker.triggered" and event.source == "circuit_breakers":
+        return Signal("circuit_breaker", 35, 1.0, "A recorded policy circuit breaker contained the selected scope.")
     if event.source == "mcp_registry":
         if event.event_type == "mcp.tool_quarantined":
             return Signal("mcp_descriptor_drift", 55, 1.0, "A live MCP identity or descriptor failed its approved pin and the tool was quarantined.")
@@ -100,6 +102,8 @@ class DetectionEngine:
             risk = min(100, sum(row["weight"] for row in weights))
             confidence = max(row["confidence"] for row in weights)
             contained = c.run(Statement.INCIDENT_CONTAINED, (incident_id,)).fetchone()
+            if contained is None and self.core.db.circuit_breakers:
+                contained = c.run(Statement.BREAKER_INCIDENT_CONTAINED, (incident_id,)).fetchone()
             response = "POLICY_CONTAINMENT_RECORDED" if contained else "REVIEW_REQUIRED"
             c.run(Statement.UPDATE_INCIDENT_RISK,
                       (risk, confidence, now(), response, incident_id))

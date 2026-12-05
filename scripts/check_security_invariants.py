@@ -115,9 +115,11 @@ def check_shadow_evidence(module):
     event = {argument.arg: argument.value for argument in append.keywords}
     fields = {ast.literal_eval(key) for key in event["details"].keys if key is not None}
     extra = [value for key, value in zip(event["details"].keys, event["details"].values) if key is None]
-    if (len(extra) != 1 or not isinstance(extra[0], ast.IfExp)
-            or ast.literal_eval(extra[0].body) != {"delegated": True} or ast.literal_eval(extra[0].orelse) != {}):
-        raise ValueError("Shadow delegation evidence may expose only a boolean marker")
+    if (len(extra) != 2 or not all(isinstance(item, ast.IfExp) and ast.literal_eval(item.orelse) == {}
+                                   for item in extra)
+            or ast.literal_eval(extra[0].body) != {"delegated": True}
+            or ast.unparse(extra[1].body) != "{'circuit_breaker': candidate_trip.evidence()}"):
+        raise ValueError("Shadow extras must be limited to the delegation marker and numeric breaker evidence")
     if (ast.literal_eval(event["event_type"]) != "policy.shadow_evaluated"
             or ast.literal_eval(event["source"]) != "policy_shadow"
             or ast.literal_eval(event["actor_type"]) != "service"
@@ -520,7 +522,8 @@ def check_encryption_at_rest(root, modules):
     probe = subprocess.run([sys.executable, "-m", "pytest", "-q",
                             "tests/test_encryption_at_rest.py::test_all_registered_fields_are_ciphertext",
                             "tests/test_delegated_identity.py::test_migration_0012_encrypts_new_fields_and_restores_wal",
-                            "tests/test_memory_lifecycle.py::test_migration_0013_encrypts_new_provenance_and_restores_wal"],
+                            "tests/test_memory_lifecycle.py::test_migration_0013_encrypts_new_provenance_and_restores_wal",
+                            "tests/test_circuit_breakers.py::test_migration_0014_encrypted_wal_restore_and_key_rotation"],
                            cwd=root, timeout=90, check=False)
     if probe.returncode != 0:
         raise ValueError("Raw SQLite encryption coverage failed for the sensitive column registry")
@@ -588,6 +591,27 @@ def check_memory_boundaries(modules):
     print("Memory access uses a committed lease-bound claim, indexed expiry, revision checks and audit-linked taint")
 
 
+def check_circuit_breakers(modules):
+    migrations = migration_registrations(modules)
+    if len(migrations) < 14 or (ast.literal_eval(migrations[13].elts[0]),
+                                ast.unparse(migrations[13].elts[2])) != ("0014", "v0014.apply"):
+        raise ValueError("Circuit breakers require migration 0014")
+    check_call(modules, "app/storage/migrations/v0014.py", "apply", "register_ciphertext_guards", None)
+    core = "app/core.py"
+    claim = next(node for node in ast.walk(modules[core]) if isinstance(node, ast.FunctionDef) and node.name == "authorize")
+    evaluate = check_call(modules, core, "authorize", "breaker_window.evaluate", None)
+    if evaluate >= statement_line(claim, "CHARGE_ACTIVE_SESSION"):
+        raise ValueError("Circuit thresholds must run before budget charge and approval consumption")
+    for stage in ("authorize", "_claimed_row", "read_outcome"):
+        check_call(modules, core, stage, "containment_reason", None)
+    check_call(modules, core, "_decision_event", "apply_circuit_containment", None)
+    check_call(modules, "app/response.py", "apply_circuit_containment", "core.events.append", None)
+    check_call(modules, "app/response.py", "_release_breaker", "require_capability", None)
+    check_call(modules, "app/response.py", "_release_breaker", "_operator_justification", None)
+    check_call(modules, "app/shadow.py", "record_evaluation", "breaker_window.evaluate_candidate", None)
+    print("Circuit-breaker policy checks precede the claim and containment has transaction-bound evidence and release")
+
+
 def main() -> int:
     root = Path(__file__).resolve().parents[1]
     modules = {path.relative_to(root).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
@@ -616,6 +640,7 @@ def main() -> int:
         check_mcp_boundaries(modules)
         check_delegated_identity(modules)
         check_memory_boundaries(modules)
+        check_circuit_breakers(modules)
         check_encryption_at_rest(root, modules)
     except (ValueError, subprocess.TimeoutExpired) as exc:
         print(exc)

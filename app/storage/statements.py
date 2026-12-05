@@ -338,6 +338,65 @@ class Statement(Enum):
     INSERT_RESPONSE_ACTION = """INSERT INTO response_actions(tenant_id,response_id,triggering_event_id,agent_id,session_id,decision_id,policy_version,response_version,action,executed_at,event_id)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"""
 
+    # Circuit breakers
+    BREAKER_AGENT_WINDOW = """SELECT decision_id,kind,name,units,denied,failed,
+        substr(signature,22,32)=soc_token(?1,'circuit_breaker_counters','signature',?5) AS identical
+        FROM circuit_breaker_counters WHERE tenant_id=?1 AND agent_id=?2 AND recorded_at>?3 AND recorded_at<=?4
+        ORDER BY recorded_at DESC,decision_id DESC LIMIT 513"""
+    BREAKER_SESSION_WINDOW = """SELECT decision_id,kind,name,units,denied,failed,
+        substr(signature,22,32)=soc_token(?1,'circuit_breaker_counters','signature',?5) AS identical
+        FROM circuit_breaker_counters WHERE tenant_id=?1 AND agent_id=?2 AND recorded_at>?3 AND recorded_at<=?4
+        AND substr(scope_key,22,32)=soc_token(?1,'circuit_breaker_counters','scope_key',?6) ORDER BY recorded_at DESC,decision_id DESC LIMIT 513"""
+    BREAKER_TOOL_WINDOW = """SELECT decision_id,kind,name,units,denied,failed,
+        substr(signature,22,32)=soc_token(?1,'circuit_breaker_counters','signature',?5) AS identical
+        FROM circuit_breaker_counters WHERE tenant_id=?1 AND agent_id=?2 AND recorded_at>?3 AND recorded_at<=?4
+        AND substr(scope_key,22,32)=soc_token(?1,'circuit_breaker_counters','scope_key',?6) AND kind='tool' AND name=?7 ORDER BY recorded_at DESC,decision_id DESC LIMIT 513"""
+    BREAKER_INSERT_COUNTER = """INSERT INTO circuit_breaker_counters
+        (tenant_id,agent_id,decision_id,scope_key,signature,kind,name,recorded_at,units,denied)
+        VALUES(?1,?2,?3,soc_seal(?1,'circuit_breaker_counters','scope_key',?4),
+        soc_seal(?1,'circuit_breaker_counters','signature',?5),?6,?7,?8,?9,?10)
+        ON CONFLICT(tenant_id,decision_id) DO NOTHING"""
+    BREAKER_FAILURE = """UPDATE circuit_breaker_counters SET failed=1
+        WHERE tenant_id=?1 AND decision_id=?2 AND agent_id=?3 AND denied=0 AND failed=0
+        RETURNING recorded_at"""
+    BREAKER_ADD_BASELINE = """INSERT INTO circuit_breaker_baselines(tenant_id,agent_id,bucket,samples,denials)
+        VALUES(?1,?2,?3,1,?4) ON CONFLICT(tenant_id,agent_id,bucket)
+        DO UPDATE SET samples=samples+1,denials=denials+excluded.denials"""
+    BREAKER_BASELINE_FAILURE = """UPDATE circuit_breaker_baselines SET failures=failures+1
+        WHERE tenant_id=?1 AND agent_id=?2 AND bucket=?3"""
+    BREAKER_BASELINE = """SELECT bucket,samples,denials,failures FROM circuit_breaker_baselines
+        WHERE tenant_id=?1 AND agent_id=?2 AND bucket>=?3 AND bucket<=?4 ORDER BY bucket DESC LIMIT 60"""
+    BREAKER_PRUNE_COUNTERS = """DELETE FROM circuit_breaker_counters WHERE tenant_id=?1 AND rowid IN
+        (SELECT rowid FROM circuit_breaker_counters WHERE tenant_id=?1 AND agent_id=?2 AND recorded_at<=?3 LIMIT 32)"""
+    BREAKER_PRUNE_BASELINE = """DELETE FROM circuit_breaker_baselines
+        WHERE tenant_id=?1 AND agent_id=?2 AND bucket<?3"""
+    BREAKER_ACTIVE = """SELECT breaker_id,scope,action,cooldown_until FROM circuit_breaker_states
+        WHERE tenant_id=?1 AND agent_id=?2 AND released_at IS NULL AND (cooldown_until IS NULL OR cooldown_until>?3)
+        AND (scope='agent' OR (substr(scope_key,22,32)=soc_token(?1,'circuit_breaker_states','scope_key',?4)
+        AND (scope='session' OR (scope='tool' AND tool_name=?5))))
+        ORDER BY (scope='session' AND action='freeze') DESC,(action='freeze') DESC,triggered_at,breaker_id LIMIT 1"""
+    BREAKER_LATEST_TRIP = """SELECT MAX(triggered_at) FROM circuit_breaker_states
+        WHERE tenant_id=?1 AND agent_id=?2 AND scope=?3 AND rule_id=?4
+        AND (scope='agent' OR substr(scope_key,22,32)=soc_token(?1,'circuit_breaker_states','scope_key',?5))
+        AND (scope!='tool' OR tool_name=?6)"""
+    BREAKER_SESSION_FREEZE = """SELECT breaker_id FROM circuit_breaker_states
+        WHERE tenant_id=?1 AND agent_id=?2 AND session_id=?3 AND scope='session'
+        AND action='freeze' AND released_at IS NULL LIMIT 1"""
+    BREAKER_INSERT_STATE = """INSERT INTO circuit_breaker_states
+        (tenant_id,breaker_id,agent_id,session_id,scope,scope_key,tool_name,action,cooldown_until,policy_version,
+         rule_id,decision_id,trigger_event_id,triggered_at)
+        VALUES(?1,?2,?3,?4,?5,soc_seal(?1,'circuit_breaker_states','scope_key',?6),?7,?8,?9,?10,?11,?12,?13,?14)"""
+    BREAKER_STATE = """SELECT breaker_id,agent_id,session_id,scope,tool_name,action,cooldown_until,policy_version,
+        rule_id,decision_id,trigger_event_id,triggered_at,released_at FROM circuit_breaker_states
+        WHERE tenant_id=?1 AND breaker_id=?2"""
+    BREAKER_ACTIVE_STATES = """SELECT b.breaker_id,b.agent_id,b.session_id,b.scope,b.tool_name,b.action,b.cooldown_until,
+        b.policy_version,b.rule_id,b.decision_id,b.trigger_event_id,b.triggered_at,e.payload AS evidence
+        FROM circuit_breaker_states b JOIN soc_read_events e ON b.tenant_id=e.tenant_id AND b.trigger_event_id=e.event_id
+        WHERE b.tenant_id=?1 AND b.released_at IS NULL AND (b.cooldown_until IS NULL OR b.cooldown_until>?2)
+        ORDER BY b.triggered_at DESC,b.breaker_id LIMIT 250"""
+    BREAKER_RELEASE = """UPDATE circuit_breaker_states SET released_at=?2
+        WHERE tenant_id=?1 AND breaker_id=?3 AND released_at IS NULL"""
+
     # Policy shadow selection and reports
     ACTIVE_POLICY_SHADOW = """SELECT p.*,s.selected_at,s.candidate_digest AS selected_digest
         FROM policy_shadow_candidates s
@@ -382,6 +441,9 @@ class Statement(Enum):
         GROUP BY signal"""
     INCIDENT_CONTAINED = """SELECT 1 FROM soc_read_incident_evidence i
         JOIN response_actions r ON r.tenant_id=i.tenant_id AND r.triggering_event_id=i.event_id
+        WHERE i.tenant_id=?1 AND i.incident_id=?2 LIMIT 1"""
+    BREAKER_INCIDENT_CONTAINED = """SELECT 1 FROM incident_evidence i
+        JOIN circuit_breaker_states b ON b.tenant_id=i.tenant_id AND b.trigger_event_id=i.event_id
         WHERE i.tenant_id=?1 AND i.incident_id=?2 LIMIT 1"""
     UPDATE_INCIDENT_RISK = """UPDATE incidents SET risk_score=?2,confidence=?3,updated_at=?4,response_policy=?5,status=CASE WHEN status='resolved' THEN 'open' ELSE status END
         WHERE tenant_id=?1

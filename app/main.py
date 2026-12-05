@@ -20,7 +20,7 @@ from .ops_log import operational_error
 from .provenance import labels, session_mask
 from .schemas import (ActionRequest, AgentCreate, ApprovalRequest, AuditVerification, CredentialCreate, PolicyManifest,
                       DLPPolicyUpdate, DLPPolicyView,
-                      SessionCreate, SessionStateRequest, ToolCall, Identifier, IncidentStatusRequest,
+                      CircuitBreakerReleaseRequest, SessionCreate, SessionStateRequest, ToolCall, Identifier, IncidentStatusRequest,
                       MemoryDeleteRequest, MemoryReadRequest, MemoryWriteRequest, RuntimeObservation, RuntimeIngest,
                       ProvenanceReceipt, AnalystRequest, OperatorCreate,
                       PolicyDraftRequest, PolicyFileDraft, PolicyFilePreview, PolicyFilePreviewResult, PolicyRollbackRequest, PolicyReviewRequest, PolicyActivateRequest, ResponsePolicyRequest,
@@ -42,7 +42,7 @@ from .mcp_registry import MCPPinProposal, MCPPublishRequest
 from .policy_files import load_policy_file, preview_policy
 from .shadow import select_candidate, stop_candidate
 from .shadow_report import ShadowGroup, ShadowReport, build_shadow_report, shadow_report_csv
-from .response import set_response_policy
+from .response import list_circuit_breakers, release_circuit_breaker, set_response_policy
 from .posture import build_posture
 import json
 from .storage.statements import Statement
@@ -442,7 +442,16 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
 
     @app.post("/admin/sessions/{session_id}/state")
     def session_state(session_id: str, data: SessionStateRequest, request: Request, operator: Responder):
-        return core_for(request).change_session(session_id, data.state, operator)
+        return core_for(request).change_session(session_id, data.state, operator, data.justification)
+
+    @app.get("/admin/circuit-breakers", summary="List active scoped circuit breakers")
+    def circuit_breakers(request: Request, operator: Reader):
+        return list_circuit_breakers(core_for(request), operator)
+
+    @app.post("/admin/circuit-breakers/{breaker_id}/release", summary="Release a circuit breaker with an audited justification")
+    def circuit_release(breaker_id: Identifier, data: CircuitBreakerReleaseRequest, request: Request,
+                        operator: Responder):
+        return release_circuit_breaker(core_for(request), operator, breaker_id, data.justification)
 
     @app.post("/admin/sessions/{session_id}/delegation/revoke", summary="Revoke a conversation's delegation")
     def revoke_delegation(session_id: Identifier, request: Request, operator: Responder):
@@ -497,9 +506,17 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
             data = export_events_csv(core.events.page(c, after=after, limit=limit))
         return Response(data, media_type="text/csv", headers={"Content-Disposition":"attachment; filename=agent-soc-events.csv"})
 
+    def gateway_result(result):
+        if isinstance(result, dict):
+            decision = result.get("decision")
+            reason = decision.get("reason_code") if isinstance(decision, dict) else result.get("reason_code")
+        else:
+            reason = result.reason_code
+        return error_response(reason, 409) if reason == "SESSION_FROZEN" else result
+
     @app.post("/v1/decisions")
     def evaluate(data: ActionRequest, request: Request, principal: Agent):
-        return request.app.state.tool_gateway.evaluate(principal, data)
+        return gateway_result(request.app.state.tool_gateway.evaluate(principal, data))
 
     @app.get("/v1/context/{session_id}")
     def context(session_id: str, request: Request, principal: Agent):
@@ -516,21 +533,21 @@ def create_app(settings: Settings | None = None, *, broker: CredentialBroker | N
 
     @app.post("/v1/tools/call")
     def call_tool(data: ToolCall, request: Request, principal: Agent):
-        return request.app.state.tool_gateway.call(principal, data)
+        return gateway_result(request.app.state.tool_gateway.call(principal, data))
 
     MemoryLease = Annotated[str | None, Header(alias="X-SOC-Memory-Lease", max_length=80)]
 
     @app.post("/v1/memory/read")
     def memory_read(data: MemoryReadRequest, request: Request, principal: Agent, memory_lease: MemoryLease = None):
-        return request.app.state.memory_gateway.access(principal, data, memory_lease=memory_lease)
+        return gateway_result(request.app.state.memory_gateway.access(principal, data, memory_lease=memory_lease))
 
     @app.post("/v1/memory/write")
     def memory_write(data: MemoryWriteRequest, request: Request, principal: Agent, memory_lease: MemoryLease = None):
-        return request.app.state.memory_gateway.access(principal, data, operation="write", memory_lease=memory_lease)
+        return gateway_result(request.app.state.memory_gateway.access(principal, data, operation="write", memory_lease=memory_lease))
 
     @app.post("/v1/memory/delete")
     def memory_delete(data: MemoryDeleteRequest, request: Request, principal: Agent, memory_lease: MemoryLease = None):
-        return request.app.state.memory_gateway.access(principal, data, operation="delete", memory_lease=memory_lease)
+        return gateway_result(request.app.state.memory_gateway.access(principal, data, operation="delete", memory_lease=memory_lease))
 
     @app.post("/v1/runtime/observe")
     def runtime_observe(data: RuntimeObservation, request: Request, principal: Agent):

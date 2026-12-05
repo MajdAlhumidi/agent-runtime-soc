@@ -12,6 +12,8 @@ from .tenant import DEFAULT_TENANT
 
 # Only equality lookups backed by database indexes expose a keyed token.
 LOOKUP_COLUMNS = {
+    "circuit_breaker_counters": {"scope_key", "signature"},
+    "circuit_breaker_states": {"scope_key"},
     "decisions": {"request_id", "rate_scope"},
     "events": {"dedup_key", "sequence_scope"},
     "incidents": {"group_key"},

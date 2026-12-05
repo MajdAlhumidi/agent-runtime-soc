@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Phase 2.7c circuit breakers
+
+- Add immutable policy rules for repeated operations, spend velocity, and per-agent behavioral drift.
+- Apply scoped throttles and freezes with transactional audit evidence. Require responder or owner justification for breaker release and show scope, trigger, and cooldown in the console.
+- Add encrypted counters and containment state in migration `0014`, plus enabled-path benchmarks and WAL recovery verification. [Circuit breaker guide](docs/circuit-breakers.md)
+
 ### Phase 2.7b memory security
 
 - Bind memory to the tenant and session lease and require a lease proof for delegated access. Derive write provenance at the gateway and commit read taint before releasing values.

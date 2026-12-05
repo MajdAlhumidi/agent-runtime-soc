@@ -85,7 +85,7 @@ class LLMGateway:
         decision = auth.decision
         if not auth.dispatch:
             raise SocError("REQUEST_ALREADY_CLAIMED" if decision.decision == "ALLOW" else decision.reason_code,
-                           409 if decision.decision == "ALLOW" else 403)
+                           409 if decision.decision == "ALLOW" or decision.reason_code == "SESSION_FROZEN" else 403)
         body = auth.action.arguments["body"]
         dlp_policy = auth.dlp_policy
         start = time.monotonic()
