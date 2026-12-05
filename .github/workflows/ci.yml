@@ -119,8 +119,13 @@ jobs:
         shell: bash
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          base_sha="${PR_BASE:-$(git rev-parse HEAD~1)}"
+          base_sha="$PR_BASE"
+          if [[ -z "$base_sha" && "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]]; then
+            base_sha="$(git merge-base HEAD "origin/$DEFAULT_BRANCH")"
+          fi
+          base_sha="${base_sha:-$(git rev-parse HEAD~1)}"
           base_tree="$(mktemp -d "$RUNNER_TEMP/soc-benchmark-base.XXXXXX")"
           git worktree add --detach "$base_tree" "$base_sha"
           trap 'git worktree remove "$base_tree"' EXIT
