@@ -419,7 +419,8 @@ def test_tenant_schema_constraints_and_sensitive_registry(environment):
     with core.db.read() as connection:
         tables = domain_columns(connection)
         assert "tenant_id" not in tables.pop("schema_migrations")
-        assert len(tables) == 35 and SENSITIVE_COLUMNS.keys() <= tables.keys()
+        assert len(tables) == 38 and SENSITIVE_COLUMNS.keys() <= tables.keys()
+        assert {"circuit_breaker_counters", "circuit_breaker_baselines", "circuit_breaker_states"} <= tables.keys()
         for name, columns in tables.items():
             tenant = next(col for col in connection.execute(f"PRAGMA table_info({name})") if col["name"] == "tenant_id")
             assert (tenant["type"], tenant["notnull"], tenant["dflt_value"], tenant["pk"]) == ("TEXT", 1, "'default'", 1)

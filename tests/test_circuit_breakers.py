@@ -230,7 +230,7 @@ def test_release_requires_responder_and_nonempty_bounded_justification(environme
     for role in ("viewer", "session_issuer"):
         issuer_field = {"allowed_agent_ids": [agent["agent_id"]]} if role == "session_issuer" else {}
         operator = client.post("/admin/operators", headers=admin, json={
-            "role": role, "label": "Release fixture", **issuer_field,
+            "role": role, "label": "release-fixture", **issuer_field,
         }).raise_for_status().json()
         headers = {"Authorization": f"Bearer {operator['operator_token']}"}
         assert release(client, headers, state, justification="Verified").status_code == 403
@@ -239,7 +239,7 @@ def test_release_requires_responder_and_nonempty_bounded_justification(environme
         assert release(client, admin, state, **body).status_code == 422
     assert active(client, admin)[0]["breaker_id"] == state["breaker_id"]
     responder = client.post("/admin/operators", headers=admin, json={
-        "role": "responder", "label": "Responder fixture",
+        "role": "responder", "label": "responder-fixture",
     }).raise_for_status().json()
     headers = {"Authorization": f"Bearer {responder['operator_token']}"}
     assert release(client, headers, state, justification="Checked the protected tool").raise_for_status().json()["released"]
