@@ -28,6 +28,7 @@ class Database:
         self._key_cache = KeyCache(self.key_provider)
         self._encrypted = None
         self.memory_lifecycle = False
+        self.circuit_breakers = False
         self._connections = None
 
     def _open(self, *, configure=True, shared=False):
@@ -78,6 +79,9 @@ class Database:
                 self._encrypted = encrypted
                 self.memory_lifecycle = connection.execute(
                     "SELECT 1 FROM schema_migrations WHERE version='0013'"
+                ).fetchone() is not None
+                self.circuit_breakers = connection.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version='0014'"
                 ).fetchone() is not None
             except KeyUnavailable as exc:
                 operational_error("STORAGE_KEY_OR_BACKFILL_UNAVAILABLE")

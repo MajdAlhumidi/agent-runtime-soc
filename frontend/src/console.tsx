@@ -8,9 +8,9 @@ import {PostureView,GovernanceView,IdentityView,ShadowReportView} from './securi
 import {Overview} from './overview';
 import {AgentsView,ApprovalsView,DecisionsView,EventsView,IncidentsView} from './views';
 import {EvidenceDrawer} from './evidence';
-import type {Agent,Session,EventRecord,Pending,Incident,IncidentDetail,Decision,Timeline,Summary,Health,ConsoleData,Tab,Drawer} from './types';
+import type {Agent,Session,EventRecord,Pending,Incident,IncidentDetail,Decision,Timeline,Summary,Health,ConsoleData,Tab,Drawer,CircuitSnapshot} from './types';
 
-const EMPTY:ConsoleData={agents:[],sessions:[],events:[],pending:[],incidents:[],decisions:[],health:null,me:null};
+const EMPTY:ConsoleData={breakers:{server_time:0,items:[]},agents:[],sessions:[],events:[],pending:[],incidents:[],decisions:[],health:null,me:null};
 const GROUPS:{name:string;items:{tab:Tab;icon:IconName}[]}[]=[
   {name:'Operations',items:[{tab:'Overview',icon:'overview'},{tab:'Events',icon:'events'},{tab:'Incidents',icon:'incident'},{tab:'Decisions',icon:'decisions'}]},
   {name:'Protection',items:[{tab:'Agents',icon:'agent'},{tab:'Security Posture',icon:'shield'},{tab:'Approvals',icon:'approval'},{tab:'Shadow Report',icon:'scope'}]},
@@ -65,10 +65,10 @@ export function Console({adminKey,logout}:{adminKey:string;logout:()=>void}) {
   const refresh=useCallback(async()=>{
     const sequence=++refreshSequence.current;setRefreshing(true);
     try {
-      const [agents,sessions,events,pending,incidents,decisions,health,me]=await Promise.all([
-        api<Agent[]>(adminKey,'/admin/agents'),api<Session[]>(adminKey,'/admin/sessions'),api<EventRecord[]>(adminKey,'/admin/events?limit=250'),api<Pending[]>(adminKey,'/admin/approvals/pending'),api<Incident[]>(adminKey,'/admin/incidents'),api<Decision[]>(adminKey,'/admin/decisions'),api<Health>(adminKey,'/health'),api<OperatorIdentity>(adminKey,'/admin/me')]);
+      const [agents,sessions,events,pending,incidents,decisions,health,me,breakers]=await Promise.all([
+        api<Agent[]>(adminKey,'/admin/agents'),api<Session[]>(adminKey,'/admin/sessions'),api<EventRecord[]>(adminKey,'/admin/events?limit=250'),api<Pending[]>(adminKey,'/admin/approvals/pending'),api<Incident[]>(adminKey,'/admin/incidents'),api<Decision[]>(adminKey,'/admin/decisions'),api<Health>(adminKey,'/health'),api<OperatorIdentity>(adminKey,'/admin/me'),api<CircuitSnapshot>(adminKey,'/admin/circuit-breakers')]);
       if(!alive.current||sequence!==refreshSequence.current)return;
-      setData({agents,sessions,events,pending,incidents,decisions,health,me});setLoaded(true);setLastSync(Date.now());setSyncError('');
+      setData({agents,sessions,events,pending,incidents,decisions,health,me,breakers});setLoaded(true);setLastSync(Date.now());setSyncError('');
       const selected=drawerRef.current,selection=detailSequence.current;
       if(selected?.kind==='timeline'||selected?.kind==='incident') {
         try {
@@ -140,7 +140,9 @@ export function Console({adminKey,logout}:{adminKey:string;logout:()=>void}) {
           {!loaded?<><div className="metrics skeleton-metrics" aria-hidden="true">{[0,1,2,3].map(index=><div className="skeleton-card" key={index}><div/><span/></div>)}</div><Panel title={syncError?'Security records unavailable':'Loading security records'}><Empty icon="server">{syncError?'The service did not return a complete snapshot. Refresh to reconnect.':'Synchronizing the authenticated runtime workspace…'}</Empty></Panel></>:<>
             {tab==='Overview'&&<Overview data={data} snapshot={(lastSync||Date.now())/1000} onNavigate={navigate} onEvent={openEvent} onTrace={id=>void openTrace(id)} onIncident={id=>void openIncident(id)}/>}
             {tab==='Events'&&<EventsView events={data.events} agents={data.agents} adminKey={adminKey} onOpen={openEvent} onTrace={id=>void openTrace(id)} onError={report}/>}
-            {tab==='Agents'&&<AgentsView agents={data.agents} sessions={data.sessions} adminKey={adminKey} canRespond={canRespond} busy={busy} onState={s=>void changeSession(s)} onError={report}/>}
+            {tab==='Agents'&&<AgentsView agents={data.agents} sessions={data.sessions} adminKey={adminKey} canRespond={canRespond} busy={busy} onState={s=>void changeSession(s)} onError={report}
+              breakers={data.breakers} onTrace={id=>void openTrace(id)}
+              onRelease={(id,justification)=>act('/admin/circuit-breakers/'+id+'/release',{justification},'Circuit breaker released.')}/>}
             {tab==='Decisions'&&<DecisionsView decisions={data.decisions} onTrace={id=>void openTrace(id)}/>}
             {tab==='Incidents'&&<IncidentsView incidents={data.incidents} onOpen={id=>void openIncident(id)}/>}
             {tab==='Approvals'&&<ApprovalsView pending={data.pending} busy={busy} canRespond={canRespond} onApprove={p=>void approve(p)} onReject={p=>void reject(p)} onTrace={id=>void openTrace(id)}/>}

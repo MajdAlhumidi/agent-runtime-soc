@@ -43,6 +43,14 @@ proof. Reads check expiration in the storage transaction and register taint
 before release. Writes commit encrypted attribution with their outcomes.
 [Memory architecture and operations](memory-security.md)
 
+## Circuit containment
+
+The gateway checks scoped containment before charging or dispatching.
+Immutable rules evaluate persisted window counters and a bounded per-agent
+baseline. Trigger evidence and the transition share the authorization
+transaction. Responders can inspect the state and record their reason when
+lifting it. [Circuit breaker architecture and operations](circuit-breakers.md)
+
 ## Credential brokering
 
 Phase 1.2 introduces an execution-only credential boundary for configured LLM requests, the optional analyst and the read-only store catalogue. The tool and model gateways require a committed claim and a current session before resolving a server-side reference. Named providers issue a scope- and audience-bound lease. The broker enforces expiry, and the gateway injects the credential only at the configured HTTPS destination. Provider details and values stay outside events and responses. The existing synthetic tools use their local fixture path. See [credential brokering](credential-brokering.md) and [network enforcement limits](../deploy/README.md#limits).

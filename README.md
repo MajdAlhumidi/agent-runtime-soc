@@ -78,6 +78,8 @@ Migration `0012` adds issuer-verified catalogue delegation. Configure exact reso
 
 Migration `0013` adds encrypted lease-private memory with bounded expiry, revision checks and server-derived provenance. See the [memory security operator guide](docs/memory-security.md).
 
+Migration `0014` adds policy-bound scoped circuit breakers for retries, spend velocity, and behavioral drift. See the [circuit breaker guide](docs/circuit-breakers.md).
+
 In another PowerShell terminal:
 
 ```powershell

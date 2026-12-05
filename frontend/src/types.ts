@@ -47,7 +47,25 @@ export type Outcome = {
 export type Timeline = {decision: Decision; approvals: Approval[]; outcome: Outcome | null; events: EventRecord[]; confirmed_mock_executions: number | null};
 export type Summary = {source: string; summary: string; uncertainty: string; citations: string[]};
 export type Health = {status: string; mode: string; external_analyst: boolean; release: string};
+export type CircuitBreaker = {
+  breaker_id: string;
+  agent_id: string;
+  session_id: string;
+  scope: 'tool' | 'session' | 'agent';
+  tool_name: string | null;
+  action: 'throttle' | 'freeze';
+  cooldown_until: number | null;
+  policy_version: number;
+  rule_id: string;
+  decision_id: string;
+  trigger_event_id: string;
+  triggered_at: number;
+  evidence: { detector?: string; observed?: number; threshold?: number; window_seconds?: number };
+};
+export type CircuitSnapshot = {server_time: number;items: CircuitBreaker[]};
+
 export type ConsoleData = {
+  breakers: CircuitSnapshot;
   agents: Agent[]; sessions: Session[]; events: EventRecord[]; pending: Pending[];
   incidents: Incident[]; decisions: Decision[]; health: Health | null; me: OperatorIdentity | null;
 };

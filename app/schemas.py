@@ -65,8 +65,38 @@ class PolicyRule(Contract):
         return self
 
 
+class CircuitBreakerRule(Contract):
+    id: Identifier
+    detector: Literal["loop", "cost_velocity", "behavioral_drift"]
+    scope: Literal["tool", "session", "agent"]
+    action: Literal["throttle", "freeze"]
+    window_seconds: Annotated[int, Field(strict=True, ge=1, le=300)]
+    threshold: Budget
+    tool_name: Identifier | None = None
+    cooldown_seconds: Annotated[int, Field(strict=True, ge=1, le=3600)] | None = None
+    loop_match: Literal["identical", "operation", "failures"] = "identical"
+    drift_metric: Literal["denials", "failures"] = "denials"
+    drift_ratio: Annotated[int, Field(strict=True, ge=2, le=20)] = 2
+    minimum_baseline: Annotated[int, Field(strict=True, ge=5, le=512)] = 8
+
+    @model_validator(mode="after")
+    def validate_action(self):
+        if (self.action == "throttle") != (self.cooldown_seconds is not None):
+            raise ValueError("Only throttles require a cooldown")
+        if self.detector != "cost_velocity" and not 2 <= self.threshold <= 512:
+            raise ValueError("Count thresholds must be between 2 and 512")
+        return self
+
+
 class PolicyManifest(Contract):
     rules: list[PolicyRule] = Field(max_length=64)
+    circuit_breakers: tuple[CircuitBreakerRule, ...] = Field(default=(), max_length=6, exclude_if=lambda value: not value)
+
+    @model_validator(mode="after")
+    def unique_breakers(self):
+        if len({rule.id for rule in self.circuit_breakers}) != len(self.circuit_breakers):
+            raise ValueError("Circuit-breaker IDs must be unique")
+        return self
 
     @model_validator(mode="after")
     def unique_rules(self):
@@ -159,11 +189,11 @@ class PolicyPreviewValidation(BaseModel):
 
 
 class PolicyRuleChange(BaseModel):
-    kind: Kind
+    kind: Kind | Literal["circuit_breaker"]
     name: str
     change: Literal["added", "removed", "modified"]
-    before: PolicyRule | None
-    after: PolicyRule | None
+    before: PolicyRule | CircuitBreakerRule | None
+    after: PolicyRule | CircuitBreakerRule | None
 
 
 class PolicyReplayCounts(BaseModel):
@@ -310,8 +340,23 @@ class ApprovalRequest(Contract):
     action_fingerprint: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
+def _justification(value: str) -> str:
+    value = value.strip()
+    if not value or not value.isprintable():
+        raise ValueError("Use a printable operator justification")
+    return value
+
+
+Justification = Annotated[str, Field(strict=True, min_length=1, max_length=240), AfterValidator(_justification)]
+
+
 class SessionStateRequest(Contract):
     state: Literal["active", "frozen"]
+    justification: Justification | None = None
+
+
+class CircuitBreakerReleaseRequest(Contract):
+    justification: Justification
 
 
 class SecurityEvent(Contract):

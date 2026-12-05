@@ -134,8 +134,8 @@ def _replay_result(core, repository, manifest, row, agent_id):
             if window.historical_count(parameters.rate_limit, excluding=row["decision_id"],
                                        before_seq=row["seq"]) >= parameters.rate_limit.max_calls:
                 return "would_deny"
-    if rule.sequence_policy is not None:
-        return "unavailable"  # Historical sequence context is not reconstructed.
+    if rule.sequence_policy is not None or manifest.circuit_breakers:
+        return "unavailable"  # Historical sequence and circuit windows are not reconstructed.
     return "would_require_approval" if restriction is not None or rule.require_approval else "would_allow"
 
 
