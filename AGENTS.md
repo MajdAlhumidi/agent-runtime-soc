@@ -136,3 +136,52 @@ approve for production pilots and enterprise rollouts.
 2. Implementation (commits)
 3. Test evidence
 4. Risks and open questions
+
+
+## Code Review Rules
+
+These rules apply to Codex pull-request reviews as well as human reviews.
+Review the proposed diff in context of the accepted base branch, the relevant
+phase specification, and the invariants above. Report only concrete,
+actionable regressions with an affected file or line, impact, and a minimal
+remediation recommendation. Distinguish confirmed findings from concerns
+that still need evidence; avoid speculative flags and style-only comments.
+
+- **Authorization and isolation:** Preserve server-derived identity and
+  tenant context, minimum privileges, role boundaries, deterministic
+  policy decisions, and the scope of approvals. Flag changes that weaken
+  enforcement or rely on client or model assertions for authority.
+- **Accounting and audit:** Preserve transactional consistency, request
+  idempotency, fail-closed audit guarantees, journal verification, and
+  the distinction between authorization decisions and execution outcomes.
+- **Sensitive data:** Review changes to data storage, logging, fixtures,
+  schema migrations, key handling and telemetry for compliance with the
+  existing sensitive-column registry and encryption guarantees. Never
+  include actual secrets or sensitive records in review comments.
+- **Agent and model behavior:** Preserve the read-only analyst boundary,
+  untrusted-input handling, and human approval requirements. Model output
+  must not substitute for deterministic enforcement.
+- **Architecture and compatibility:** Flag breaking unversioned API
+  changes, storage-layer violations, unreviewed migrations, regressions
+  across existing integrations, and changes outside the requested
+  sub-phase. Governance-only changes must not change runtime behavior.
+- **Correctness and verification:** Require relevant regression coverage
+  for changed behavior, including negative cases for security-sensitive
+  paths. Flag weakened tests, skipped checks, unverified migration or
+  restore paths, and material performance regressions against the
+  documented budgets.
+
+### Pull-request review workflow
+
+- Make changes on a feature branch and open a PR against `main`; describe
+  the scope, relevant phase, risks, required tests, and rollback plan.
+- Request Codex review (automatically when enabled, otherwise with the
+  `@codex review` PR comment). Treat automated findings as an additional
+  review signal, not a substitute for engineering verification.
+- Resolve material findings, rerun affected checks, and review the final
+  diff. Do not claim CI succeeded unless the actual run is green.
+- Before merging, verify the existing CI checks, including Backend Tests
+  & Security Invariants, Frontend Build & UI Smoke, Gateway Performance
+  Regression, and Docker Build & Live Linux Verification. The repository
+  maintainer makes the final merge decision; never enable automatic merge
+  as part of an AI-initiated task.
